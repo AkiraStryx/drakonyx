@@ -28,7 +28,8 @@
     const event = { addListener() {}, removeListener() {}, hasListener: () => false };
     const setting = { get: both(() => ({ value: false, levelOfControl: 'not_controllable' })), set: both(() => {}), clear: both(() => {}), onChange: event };
     const any = new Proxy({}, { get: (_, n) => typeof n === 'string' && n !== 'then' ? setting : undefined });
-    try { C.privacy = { network: any, services: any, websites: any, IPHandlingPolicy: {} } } catch {}
+    // Newer engines have the same things in a second object, "browser".
+    for (const o of [C, globalThis.browser]) try { o.privacy ??= { network: any, services: any, websites: any, IPHandlingPolicy: {} } } catch {}
   }
 
   // The pop-up is a page like any other to the engine, but is never the tab that is meant.
