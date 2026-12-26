@@ -38,7 +38,7 @@ impl Default for Addons {
 }
 
 fn shop(s: Store) -> &'static str {
-    match s { Store::Chrome => "Chrome Web Store", Store::Opera => "Opera add-ons" }
+    match s { Store::Chrome => "the Chrome Web Store", Store::Opera => "Opera add-ons" }
 }
 
 /// Whoever made the extension chose this text, so it stays on one line and in order.
@@ -65,7 +65,7 @@ fn warning<'a>(may: impl IntoIterator<Item = &'a String>) -> &'static str {
 /// The question before one is added.
 fn question(e: &Extension) -> String {
     let may = if e.may.is_empty() { "It asks for nothing special.".into() } else { format!("What it may do:\n{}", list(&e.may)) };
-    format!("Version {} from the {}.\n\n{may}{}", e.version, shop(e.store), warning(&e.may))
+    format!("Version {} from {}.\n\n{may}{}", e.version, shop(e.store), warning(&e.may))
 }
 
 /// The settings of all extensions, for the rows of the page: (name, what is known about it, whether it is on).
@@ -73,7 +73,7 @@ pub(super) fn described(all: &[Extension]) -> impl Iterator<Item = (&str, String
     all.iter().map(|e| {
         let news = if more(e).is_empty() { "" } else { "A newer version waits for your answer. " };
         let may = if e.may.is_empty() { "It asks for nothing special".into() } else { e.may.iter().map(|m| plain(m, 200)).collect::<Vec<_>>().join(", ") };
-        (e.name.as_str(), format!("{news}Version {} from the {}. {may}", e.version, shop(e.store)), e.on)
+        (e.name.as_str(), format!("{news}Version {} from {}. {may}", e.version, shop(e.store)), e.on)
     })
 }
 
