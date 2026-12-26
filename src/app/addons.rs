@@ -47,32 +47,42 @@ fn plain(s: &str, most: usize) -> String {
     s.replace(odd, " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
-/// What a newer version wants beyond what the user agreed to.
-fn more<'a>(e: &'a Extension) -> Vec<&'a String> {
-    e.waiting.iter().flat_map(|w| &w.may).filter(|m| !e.may.contains(m)).collect()
+/// Whether a newer version waits for the user's answer.
+fn asks(e: &Extension) -> bool {
+    e.waiting.as_ref().is_some_and(|w| extensions::wants_more(e, w))
 }
 
-fn list<'a>(may: impl IntoIterator<Item = &'a String>) -> String {
-    may.into_iter().map(|m| format!("•  {}", plain(m, 200))).collect::<Vec<_>>().join("\n")
+/// These say something else than what it may do from the start.
+fn is_remark(may: &str) -> bool {
+    may.starts_with("May ask later") || may.starts_with("Won't work")
 }
 
-/// Said in addition, if it may use all sites and nothing else in the list makes that clear.
-fn warning<'a>(may: impl IntoIterator<Item = &'a String>) -> &'static str {
-    let all = may.into_iter().map(|m| m.to_lowercase()).any(|m| ["all ", "every", "any "].iter().any(|w| m.contains(w)) && ["site", "page", "web"].iter().any(|w| m.contains(w)));
+/// What it may do, and below that the remarks.
+fn list(may: &[&String]) -> String {
+    let (remarks, may): (Vec<_>, Vec<_>) = may.iter().map(|m| plain(m, 400)).partition(|m| is_remark(m));
+    let may = may.iter().map(|m| format!("•  {m}")).collect::<Vec<_>>().join("\n");
+    std::iter::once(may).filter(|m| !m.is_empty()).chain(remarks).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Said in addition, if it may use all sites.
+fn warning(may: &[&String]) -> &'static str {
+    let all = may.iter().filter(|m| !is_remark(m)).map(|m| m.to_lowercase()).any(|m| ["all ", "every", "any "].iter().any(|w| m.contains(w)) && ["site", "page", "web"].iter().any(|w| m.contains(w)));
     if all { "\n\nThat means it can see everything you do on websites, including passwords and everything else you type. Only go ahead if you trust whoever made it." } else { "" }
 }
 
 /// The question before one is added.
 fn question(e: &Extension) -> String {
-    let may = if e.may.is_empty() { "It asks for nothing special.".into() } else { format!("What it may do:\n{}", list(&e.may)) };
-    format!("Version {} from {}.\n\n{may}{}", e.version, shop(e.store), warning(&e.may))
+    let all: Vec<_> = e.may.iter().collect();
+    let what = Some(plain(&e.description, 200)).filter(|d| !d.is_empty()).map(|d| d + "\n\n").unwrap_or_default();
+    let may = if all.iter().all(|m| is_remark(m)) { "It asks for nothing special.\n\n" } else { "What it may do:\n" };
+    format!("{what}Version {} from {}.\n\n{}{}", e.version, shop(e.store), format!("{may}{}", list(&all)).trim_end(), warning(&all))
 }
 
 /// The settings of all extensions, for the rows of the page: (name, what is known about it, whether it is on).
 pub(super) fn described(all: &[Extension]) -> impl Iterator<Item = (&str, String, bool)> {
     all.iter().map(|e| {
-        let news = if more(e).is_empty() { "" } else { "A newer version waits for your answer. " };
-        let may = if e.may.is_empty() { "It asks for nothing special".into() } else { e.may.iter().map(|m| plain(m, 200)).collect::<Vec<_>>().join(", ") };
+        let news = if asks(e) { "A newer version waits for your answer. " } else { "" };
+        let may = if e.may.is_empty() { "It asks for nothing special".into() } else { e.may.iter().map(|m| plain(m, 400)).collect::<Vec<_>>().join(". ") };
         (e.name.as_str(), format!("{news}Version {} from {}. {may}", e.version, shop(e.store)), e.on)
     })
 }
@@ -84,14 +94,17 @@ fn replace(e: &mut Extension) {
     }
 }
 
-/// Notes newer versions. A later one takes the place of one that still waits.
-fn note_updates(all: &mut [Extension], found: Vec<Extension>) {
+/// Notes newer versions. A later one takes the place of one that still waits. Returns those that nobody needs.
+fn note_updates(all: &mut [Extension], found: Vec<Extension>) -> Vec<Extension> {
+    let mut left = vec![];
     for mut new in found {
         (new.name, new.waiting) = (plain(&new.name, 60), None);
-        if let Some(e) = all.iter_mut().find(|e| e.id == new.id && e.version != new.version) {
-            e.waiting = Some(Box::new(new));
+        match all.iter_mut().find(|e| e.id == new.id && e.version != new.version) {
+            Some(e) => e.waiting = Some(Box::new(new)),
+            None => left.push(new),
         }
     }
+    left
 }
 
 impl App {
@@ -137,7 +150,7 @@ impl App {
         let all = &self.state.extensions;
         AddonsView {
             any: !all.is_empty(),
-            news: all.iter().any(|e| !more(e).is_empty()),
+            news: all.iter().any(asks),
             private: t.private,
             pinned: if t.private { vec![] } else { self.pinned().into_iter().map(|i| (all[i].name.clone(), self.addon_picture(&all[i]))).collect() },
             offer: self.addons.offered.as_ref().map(|o| if self.addons.adding.iter().any(|a| a.offer == *o) { Offering::Adding }
@@ -177,7 +190,10 @@ impl App {
             self.addons.untidy = true;
             match n {
                 News::Fetched(number, result) => {
-                    let Some(at) = self.addons.adding.iter().position(|a| a.number == number && self.index(a.tab).is_some()) else { continue };
+                    let Some(at) = self.addons.adding.iter().position(|a| a.number == number && self.index(a.tab).is_some()) else {
+                        result.iter().for_each(|e| self.discard(e));
+                        continue;
+                    };
                     let offer = self.addons.adding.remove(at).offer;
                     match result {
                         Ok(e) => self.ask_to_add(e, offer),
@@ -188,10 +204,18 @@ impl App {
                     self.addons.looking = false;
                     self.state.extensions_checked = history::now();
                     self.changed = true;
-                    note_updates(&mut self.state.extensions, found);
+                    let left = note_updates(&mut self.state.extensions, found);
+                    left.iter().for_each(|e| self.discard(e));
                     self.settle_updates();
                 }
             }
+        }
+    }
+
+    /// Deletes one that was fetched for nothing, unless the same version is installed already.
+    fn discard(&self, e: &Extension) {
+        if !self.state.extensions.iter().flat_map(|o| std::iter::once(o).chain(o.waiting.as_deref())).any(|o| o.folder == e.folder) {
+            extensions::discard(&self.dir, e);
         }
     }
 
@@ -199,7 +223,7 @@ impl App {
         e.name = plain(&e.name, 60);
         (e.store, e.slug, e.on, e.pinned, e.waiting) = (offer.store, offer.slug, true, true, None);
         if !dialog::agree(self.hwnd, "Add an extension", &format!("Add “{}” to Ember?", e.name), &question(&e), "Add") {
-            return;
+            return self.discard(&e);
         }
         match self.state.extensions.iter_mut().find(|o| o.id == e.id) {
             Some(old) => *old = e,
@@ -224,7 +248,7 @@ impl App {
             return;
         }
         let mut any = false;
-        for e in self.state.extensions.iter_mut().filter(|e| e.waiting.is_some() && more(e).is_empty()) {
+        for e in self.state.extensions.iter_mut().filter(|e| e.waiting.is_some() && !asks(e)) {
             replace(e);
             any = true;
         }
@@ -240,9 +264,9 @@ impl App {
             return;
         }
         if std::mem::take(&mut self.addons.untidy) {
-            let used: Vec<Extension> = self.state.extensions.iter().flat_map(|e| std::iter::once(e).chain(e.waiting.as_deref())).cloned().collect();
-            self.addons.pictures.borrow_mut().retain(|folder, _| used.iter().any(|e| e.folder == *folder));
-            extensions::tidy(&self.dir, &used);
+            let all = &self.state.extensions;
+            self.addons.pictures.borrow_mut().retain(|folder, _| all.iter().any(|e| e.folder == *folder));
+            extensions::tidy(&self.dir, all);
         }
         // A time in the future means that the clock was wrong once.
         let recent = history::now().checked_sub(self.state.extensions_checked).is_some_and(|t| t < DAY);
@@ -250,10 +274,8 @@ impl App {
             return;
         }
         self.addons.looking = true;
-        // One that waits already needn't be fetched again.
-        let newest: Vec<Extension> = self.state.extensions.iter().map(|e| e.waiting.as_deref().unwrap_or(e).clone()).collect();
-        let (dir, proxy) = (self.dir.clone(), self.proxy().filter(|p| p.1).map(|p| p.0));
-        self.addons_work(move || News::Updates(extensions::updates(&dir, &newest, proxy)));
+        let (all, dir, proxy) = (self.state.extensions.clone(), self.dir.clone(), self.proxy().filter(|p| p.1).map(|p| p.0));
+        self.addons_work(move || News::Updates(extensions::updates(&dir, &all, proxy)));
     }
 
     // Menus and commands
@@ -295,7 +317,7 @@ impl App {
             line(menu);
         }
         let mut news = false;
-        for (i, e) in all.iter().enumerate().filter(|(_, e)| !more(e).is_empty()) {
+        for (i, e) in all.iter().enumerate().filter(|(_, e)| asks(e)) {
             item(menu, &format!("Update {}: it wants to do more…", e.name), Cmd::UpdateAddon(i), false);
             picture(menu, "\u{E7BA}");
             news = true;
@@ -327,7 +349,7 @@ impl App {
 
     fn fill_addon(&self, i: usize, menu: HMENU, item: Items) {
         let e = &self.state.extensions[i];
-        if !more(e).is_empty() {
+        if asks(e) {
             item(menu, "Update: it wants to do more…", Cmd::UpdateAddon(i), false);
         }
         if e.on && (e.popup.is_some() || e.clickable) && !self.tabs[self.active].private {
@@ -379,8 +401,11 @@ impl App {
             }
             _ => {
                 let Some(w) = &e.waiting else { return };
-                let new = more(e);
-                let text = format!("The version you have is {}. The newer one also wants this:\n{}{}\n\nIf you cancel, the version you have stays.", e.version, list(new.iter().copied()), warning(new.iter().copied()));
+                let mut new: Vec<_> = w.may.iter().filter(|m| !e.may.contains(m)).collect();
+                if new.is_empty() {
+                    new = w.may.iter().collect();
+                }
+                let text = format!("The version you have is {}. The newer one also wants this:\n{}{}\n\nIf you cancel, the version you have stays.", e.version, list(&new), warning(&new));
                 if dialog::agree(self.hwnd, "Update an extension", &format!("Update “{}” to version {}?", e.name, w.version), &text, "Update") {
                     replace(e);
                     self.addons_changed();
@@ -441,18 +466,19 @@ mod tests {
     use super::*;
 
     fn one(version: &str, may: &[&str]) -> Extension {
-        Extension { id: "a".repeat(32), slug: "s".into(), name: "One".into(), version: version.into(), folder: format!("one_{version}"), on: true, may: may.iter().map(|m| m.to_string()).collect(), ..Default::default() }
+        Extension { id: "a".repeat(32), slug: "s".into(), name: "One".into(), version: version.into(), folder: format!("one_{version}"), on: true, may: may.iter().map(|m| m.to_string()).collect(), asks: may.iter().map(|m| m.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
     fn updates_that_want_more_wait() {
         let mut all = [Extension { pinned: true, on: false, ..one("1", &["Read a.com"]) }];
-        note_updates(&mut all, vec![one("1", &["Everything"]), Extension { id: "b".repeat(32), ..one("2", &[]) }]);
+        let left = note_updates(&mut all, vec![one("1", &["Everything"]), Extension { id: "b".repeat(32), ..one("2", &[]) }]);
+        assert_eq!(left.len(), 2);
         assert!(all[0].waiting.is_none()); // the same version, and another extension
         note_updates(&mut all, vec![Extension { slug: "other".into(), ..one("2", &["Read a.com", "Read b.com"]) }]);
-        assert_eq!(more(&all[0]), ["Read b.com"]);
+        assert!(asks(&all[0]));
         note_updates(&mut all, vec![one("3", &["Read a.com"])]); // the next one no longer does
-        assert!(more(&all[0]).is_empty());
+        assert!(all[0].waiting.is_some() && !asks(&all[0]));
         replace(&mut all[0]);
         assert_eq!(all[0], Extension { pinned: true, on: false, ..one("3", &["Read a.com"]) });
         replace(&mut all[0]);
@@ -465,6 +491,11 @@ mod tests {
         assert!(question(&one("1", &["Read and change your data on every site"])).contains("passwords"));
         assert!(!question(&one("1", &["See and change a.com", "Show notifications"])).contains("passwords"));
         assert!(question(&one("1", &[])).contains("nothing special"));
+        let later = question(&one("1", &["May ask later to: read and change everything on all websites", "Won't work in Ember: a side panel"]));
+        assert!(later.contains("nothing special") && later.ends_with("websites\n\nWon't work in Ember: a side panel"), "{later}");
+        // The words that the store's side uses.
+        assert!(question(&one("1", &["Read and change everything on all websites"])).contains("passwords"));
+        assert!(question(&one("1", &["Take full control of every page, and of files"])).contains("passwords"));
         assert_eq!(plain("A\n\n\u{202e}B\t C", 60), "A B C");
         assert_eq!(plain(&"x".repeat(99), 60).len(), 60);
     }
