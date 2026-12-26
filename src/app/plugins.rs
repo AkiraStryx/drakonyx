@@ -95,10 +95,11 @@ pub(super) struct Plugins {
 
 impl Plugins {
     pub(super) fn holding(&self) -> bool { self.until.is_some() }
+    pub(super) fn is_busy(&self) -> bool { self.busy.is_some() }
 
     /// Nothing that the old engine was asked will be answered.
     pub(super) fn engine_gone(&mut self) {
-        (self.busy, self.until, self.again) = (None, None, false);
+        (self.busy, self.until, self.again, self.restart) = (None, None, false, false);
         self.steps.clear();
         self.found.clear();
     }
@@ -130,16 +131,16 @@ impl App {
         self.press(id, None);
     }
 
-    /// Closes the pop-up, if there is one.
-    pub(super) fn close_popup(&mut self) {
-        if let Some(b) = self.plugins.bubble.take() {
-            if self.plugins.press.as_ref().is_some_and(|p| p.id == b.id) {
-                self.drop_press();
-            }
-            self.plugins.left = Some((b.id.clone(), Instant::now()));
-            drop(b.live);
-            unsafe { let _ = DestroyWindow(b.hwnd); }
+    /// Closes the pop-up. Returns whether there was one.
+    pub(super) fn close_popup(&mut self) -> bool {
+        let Some(b) = self.plugins.bubble.take() else { return false };
+        if self.plugins.press.as_ref().is_some_and(|p| p.id == b.id) {
+            self.drop_press();
         }
+        self.plugins.left = Some((b.id.clone(), Instant::now()));
+        drop(b.live);
+        unsafe { let _ = DestroyWindow(b.hwnd); }
+        true
     }
 
     pub(super) fn extension_options(&mut self, id: &str) {
@@ -170,7 +171,7 @@ impl App {
     }
 
     fn finds_ways(&self, e: &Extension) -> bool {
-        webext::ROUTES.iter().any(|r| e.asks.iter().any(|a| a == r) || self.plugins.granted.get(&e.id).is_some_and(|g| g.permissions.contains(*r)))
+        e.asks.iter().any(|a| a == webext::ROUTE) || self.plugins.granted.get(&e.id).is_some_and(|g| g.permissions.contains(webext::ROUTE))
     }
 
     fn extension(&self, id: &str) -> Option<&Extension> {
@@ -193,7 +194,7 @@ impl App {
         let stops = on && self.state.nord.as_ref().is_some_and(|n| !n.on) && self.state.extensions.iter().any(|e| e.on && self.finds_ways(e));
         // They may have connections open that don't use the VPN. Only the engine's end is sure to be theirs as well.
         if stops && self.env.is_some() && self.loses_something() && !dialog::confirm(self.hwnd, "NordVPN",
-            "An extension that could go around the VPN is switched off for this, and open pages will reload once. Private tabs lose their data, and so does text you have typed but not sent.\n\nGo ahead?") {
+            "An extension that could go around the VPN is switched off for this, and open pages will reload once. Downloads stop, a few sites may ask you to sign in again, private tabs lose their data, and so does text you have typed but not sent.\n\nGo ahead?") {
             return;
         }
         let Some(n) = &mut self.state.nord else { return };
@@ -204,7 +205,7 @@ impl App {
     }
 
     fn loses_something(&self) -> bool {
-        self.tabs.iter().any(|t| t.live().is_some() && (t.private || t.shared.typed.get()))
+        !self.fetching.is_empty() || self.tabs.iter().any(|t| t.live().is_some())
     }
 
     /// Starts the engine again. Extensions that must not run with the VPN are switched off before, so that they don't start with it.
@@ -334,7 +335,14 @@ impl App {
                 let has: Vec<_> = found.iter().map(|f| (f.id.clone(), f.on)).collect();
                 let ready = self.plugins.ready.iter().filter(|r| !self.plugins.broken.contains_key(r.0)).map(|(id, r)| (id.clone(), r.stamp.clone())).collect();
                 let wanted: Vec<_> = self.state.extensions.iter().map(|e| (e.id.clone(), e.on && !self.held_for_vpn(e))).collect();
-                self.plugins.steps = webext::plan(&wanted, &has, &webext::loaded(&self.dir), &ready).into();
+                let mut loaded = webext::loaded(&self.dir);
+                self.plugins.steps = webext::plan(&wanted, &has, &loaded, &ready).into();
+                // Removed ones that the engine no longer knows either.
+                let before = loaded.len();
+                loaded.retain(|id, _| wanted.iter().any(|w| w.0 == *id) || has.iter().any(|h| h.0 == *id));
+                if loaded.len() < before {
+                    webext::keep_loaded(&self.dir, &loaded);
+                }
                 self.plugins.found = found;
                 self.next_step();
             },
@@ -435,10 +443,16 @@ impl App {
             }
             // Not over what the user does in another program.
             "popup" => if unsafe { GetForegroundWindow() } == self.hwnd && self.plugins.bubble.is_none() && !self.tabs[self.active].private {
-                self.press(id, None);
+                // The user hasn't clicked, so this doesn't give it the page.
+                let Some(e) = self.extension(id) else { return };
+                let popup = self.plugins.buttons.get(id).map(|b| b.popup.clone()).unwrap_or_else(|| e.popup.clone().unwrap_or_default());
+                if !popup.is_empty() {
+                    self.drop_press();
+                    self.open_popup(id, Some(popup), true);
+                }
             },
             "typed" => if let Some(tab) = tab { self.with(tab, |t| t.shared.typed.set(true)) },
-            "close" if in_popup => self.close_popup(),
+            "close" if in_popup => { self.close_popup(); }
             "size" if in_popup => {
                 let n = |name: &str, max| m[name].as_i64().unwrap_or(0).clamp(25, max) as i32;
                 self.place_bubble(n("width", 800), n("height", 600));
@@ -453,7 +467,7 @@ impl App {
                 let color: Vec<u8> = m["color"].as_array().into_iter().flatten().filter_map(|c| c.as_u64().map(|c| c.min(255) as u8)).collect();
                 let own = format!("chrome-extension://{id}/");
                 let icon = text("icon").strip_prefix(&own).map(|p| p.split(['?', '#']).next().unwrap_or_default().to_string())
-                    .filter(|p| !p.is_empty() && !p.contains(['\\', ':', '%']) && !p.split('/').any(|x| x == ".."))
+                    .filter(|p| crate::crx::is_safe(p))
                     .and_then(|p| Some(extensions::folder(&self.dir, self.extension(id)?).join(p)));
                 let popup = Some(text("popup")).filter(|p| p.starts_with(&own)).unwrap_or_default();
                 self.plugins.buttons.insert(id.into(), Button { text: short(text("text"), 8), color: color.try_into().unwrap_or([0; 4]), title: short(text("title"), 200), icon, popup });
@@ -543,7 +557,7 @@ impl App {
         if !worker || shows && !asks {
             return;
         }
-        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, asked: Instant::now(), since: Instant::now(), item: format!("Ember {n} {:x}", history::now()), over });
+        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, asked: Instant::now(), since: Instant::now(), item: format!("Ember {}", webext::new_key()), over });
         self.tick_soon();
         if self.plugins.bubble.as_ref().is_some_and(|b| b.path.is_none()) {
             return; // `open_bubble` continues
@@ -669,7 +683,7 @@ impl App {
                     self.sync_extensions(); // the engine has only just started
                 }
             }
-            Err(_) => self.close_popup(),
+            Err(_) => { self.close_popup(); }
         }
     }
 
@@ -728,7 +742,7 @@ impl App {
     /// What the address field shows for the tab in front: for pages of extensions, whose they are.
     pub(super) fn shown_address(&self) -> String {
         let url = &self.tabs[self.active].url;
-        address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| url.clone(), |e| format!("{} (extension)", e.name))
+        address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| url.clone(), |e| format!("Extension: {}", e.name))
     }
 }
 

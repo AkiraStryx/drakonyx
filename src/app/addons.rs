@@ -43,7 +43,7 @@ fn shop(s: Store) -> &'static str {
 
 /// Whoever made the extension chose this text, so it stays on one line and in order.
 fn plain(s: &str, most: usize) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}');
     s.replace(odd, " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
@@ -59,7 +59,7 @@ fn is_remark(may: &str) -> bool {
 
 /// What it may do, and below that the remarks.
 fn list(may: &[&String]) -> String {
-    let (remarks, may): (Vec<_>, Vec<_>) = may.iter().map(|m| plain(m, 400)).partition(|m| is_remark(m));
+    let (remarks, may): (Vec<_>, Vec<_>) = may.iter().map(|m| plain(m, 1000)).partition(|m| is_remark(m));
     let may = may.iter().map(|m| format!("•  {m}")).collect::<Vec<_>>().join("\n");
     std::iter::once(may).filter(|m| !m.is_empty()).chain(remarks).collect::<Vec<_>>().join("\n\n")
 }
@@ -82,7 +82,7 @@ fn is_picture(data: &[u8]) -> bool {
 /// The question before one is added.
 fn question(e: &Extension) -> String {
     let all: Vec<_> = e.may.iter().collect();
-    let what = Some(plain(&e.description, 200)).filter(|d| !d.is_empty()).map(|d| d + "\n\n").unwrap_or_default();
+    let what = Some(plain(&e.description, 200)).filter(|d| !d.is_empty()).map(|d| format!("Its maker says: “{d}”\n\n")).unwrap_or_default();
     let may = if all.iter().all(|m| is_remark(m)) { "It asks for nothing special.\n\n" } else { "What it may do:\n" };
     let signed = if e.store == Store::Opera { " Ember checked that its maker signed it. Opera, unlike Chrome's store, doesn't sign its files as well." } else { "" };
     format!("{what}Version {} from {}.{signed}\n\n{}{}", e.version, shop(e.store), format!("{may}{}", list(&all)).trim_end(), warning(&all))
@@ -268,7 +268,9 @@ impl App {
             return;
         }
         let mut any = false;
-        for e in self.state.extensions.iter_mut().filter(|e| e.waiting.is_some() && !asks(e)) {
+        // A page of its own that the user has typed into would be loaded anew.
+        let typed: Vec<_> = self.tabs.iter().filter(|t| t.live().is_some() && t.shared.typed.get()).filter_map(|t| address::extension(&t.url)).map(String::from).collect();
+        for e in self.state.extensions.iter_mut().filter(|e| e.waiting.is_some() && !asks(e) && !typed.contains(&e.id)) {
             replace(e);
             any = true;
         }
@@ -283,7 +285,10 @@ impl App {
         if self.addons.busy > 0 {
             return;
         }
-        if std::mem::take(&mut self.addons.untidy) {
+        // The engine still needs the files of a version until it has the next one, and to delete what a removed one saved.
+        let in_use = || self.plugins.is_busy() || webext::loaded(&self.dir).keys().any(|id| !self.state.extensions.iter().any(|e| e.id == *id));
+        if self.addons.untidy && !in_use() {
+            self.addons.untidy = false;
             let all = &self.state.extensions;
             self.addons.pictures.borrow_mut().retain(|folder, _| all.iter().any(|e| e.folder == *folder));
             extensions::tidy(&self.dir, all);
@@ -299,6 +304,11 @@ impl App {
     }
 
     // Menus and commands
+
+    /// What is still being fetched isn't wanted any more.
+    pub(super) fn stop_adding(&mut self) {
+        self.addons.adding.clear();
+    }
 
     pub(super) fn addon_clicked(&mut self, h: Hit) {
         match h {
@@ -422,6 +432,11 @@ impl App {
             Cmd::RemoveAddon(_) => {
                 if dialog::agree(self.hwnd, "Remove an extension", &format!("Remove “{}” from Ember?", e.name), "What it has saved, such as its settings, is deleted too.", "Remove") {
                     self.state.extensions.remove(i);
+                    // Added again, it starts with what it asks for then.
+                    let mut granted = webext::granted(&self.dir);
+                    if granted.remove(&id).is_some() {
+                        webext::keep_granted(&self.dir, &granted);
+                    }
                     self.addons_changed();
                 }
             }

@@ -249,7 +249,7 @@ fn entries(zip: &[u8]) -> Result<Vec<Entry<'_>>, String> {
             return Err(TOO_BIG.into());
         }
         let folder = entry.name.strip_suffix('/');
-        if !plain || !is_safe(folder.unwrap_or(entry.name)) || folder.is_some() && entry.size > 0 || !names.insert(folder.unwrap_or(entry.name).to_lowercase()) {
+        if !plain || !is_safe(folder.unwrap_or(entry.name)) || crate::webext::is_reserved(folder.unwrap_or(entry.name)) || folder.is_some() && entry.size > 0 || !names.insert(folder.unwrap_or(entry.name).to_lowercase()) {
             return Err(UNSAFE.into());
         }
         all.push(entry);
@@ -261,7 +261,7 @@ fn entries(zip: &[u8]) -> Result<Vec<Entry<'_>>, String> {
 }
 
 /// Whether Windows takes the name for a file below the folder, called just like that.
-fn is_safe(name: &str) -> bool {
+pub fn is_safe(name: &str) -> bool {
     let part = |p: &str| {
         let stem = p.split('.').next().unwrap_or(p).trim_end().to_uppercase();
         let numbered = stem.strip_prefix("COM").or(stem.strip_prefix("LPT")).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c)));

@@ -391,6 +391,7 @@ struct App {
     closed: Vec<Page>,
     env: Option<ICoreWebView2Environment>,
     env_pending: bool,
+    engine_tries: u8,
     /// The proxy the engine was started with, and whether nothing may go around it.
     env_proxy: Option<(u16, bool)>,
     /// Set while the engine shuts down to be started again: how long to wait for that at most.
@@ -658,7 +659,7 @@ pub fn run() -> Result<()> {
         let mut app = App {
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
-            env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
+            env: None, env_pending: false, engine_tries: 0, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
             cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
         };
@@ -1048,6 +1049,7 @@ impl App {
                         }
                         self.start_bubble();
                     }
+                    Err(e) if self.engine_busy(&e) => {}
                     Err(e) => {
                         self.closing = None;
                         self.close_popup();
@@ -1289,6 +1291,8 @@ impl App {
                 }
             }
             Ev::Nord => self.nord_news(),
+            // Nothing may open any more, or it would seem to hold what keeps the user signed in.
+            Ev::Plugins(_) if self.ending.is_some() || self.quitting || self.leaving => return,
             Ev::Plugins(news) => {
                 let quiet = matches!(news, News::Time | News::Told(..));
                 self.plugin_news(news);
@@ -1486,6 +1490,7 @@ impl App {
             Ev::Close if self.ending.is_some() || self.quitting || self.leaving && !self.parting.is_empty() => return,
             Ev::Close => {
                 update::stop();
+                self.stop_adding();
                 self.close_popup();
                 if self.clear_before_exit() {
                     return; // `Ev::Cleared` continues
@@ -1897,9 +1902,9 @@ impl App {
 
     /// Closes the engine and starts it again with the proxy that is needed now.
     fn restart_engine(&mut self) {
-        self.close_popup();
+        let popup = self.close_popup();
         self.plugins.engine_gone();
-        let any = !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
+        let any = popup || !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
         let last = self.tabs.iter().position(|t| !t.private && t.live().is_some());
         let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty)).or_else(|| self.page_without_tab());
         self.fetching.clear();
@@ -1918,6 +1923,17 @@ impl App {
             self.load(i);
         }
         self.place_all();
+    }
+
+    /// The engine of an Ember that has just ended, such as the version before an update, may take a moment to go, and
+    /// lets nobody in who wants other options. Returns whether it is tried again, by `engine_gone`.
+    fn engine_busy(&mut self, e: &windows::core::Error) -> bool {
+        let again = e.code() == windows::Win32::Foundation::ERROR_INVALID_STATE.to_hresult() && self.engine_tries < 6;
+        if again {
+            self.engine_tries += 1;
+            self.closing = Some(Instant::now() + Duration::from_secs(1));
+        }
+        again
     }
 
     fn engine_gone(&mut self) {
@@ -2220,7 +2236,12 @@ impl App {
                     self.focus_page();
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                if self.engine_busy(&e) {
+                    self.env = None;
+                    return;
+                }
+                let t = &mut self.tabs[i];
                 t.unload();
                 t.crashed = true;
             }

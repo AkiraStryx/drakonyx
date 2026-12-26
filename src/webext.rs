@@ -1,7 +1,7 @@
 //! What the engine is told of extensions: their files made ready for it, loading them, messages from them, and the
 //! page in a pop-up. app/plugins.rs decides what happens when.
 
-use crate::{address, app::{post, News, Ev}, security::Guard, tools, web::{string, Live}};
+use crate::{address, crx, app::{post, News, Ev}, security::Guard, tools, web::{string, Live}};
 use serde_json::{json, Map, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::Path, rc::Rc};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 /// The files that Ember adds to its copy of an extension, and the manifest as its maker wrote it.
 const WORKER: &str = "ember-worker.js";
 const SHIM: &str = "ember-shim.js";
-const ORIGINAL: &str = "ember-original.json";
+pub const ORIGINAL: &str = "ember-original.json";
 const PAGE: &str = "ember-background.html";
 /// Which versions the engine has, so that nothing is loaded again without need: the engine tells extensions of that as an update.
 const LOADED: &str = "loaded.json";
@@ -89,6 +89,13 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
     };
     let manifest = parse(&text).filter(Value::is_object).ok_or_else(bad)?;
     let (new, worker) = adapt(&manifest, granted, held);
+    // The maker chose this name, and what it names is read, and written next to.
+    if let Some((place, Some(name))) = &worker {
+        let file = format!("{place}{name}");
+        if !crx::is_safe(&file) || is_reserved(&file) || !folder.join(&file).is_file() {
+            return Err(bad());
+        }
+    }
     let mut ready = Ready { worker: worker.is_some(), asks_page: asks_page(&new), shortcuts: shortcuts(&manifest, id), ..Default::default() };
     if let Some((place, theirs)) = &worker {
         let place = folder.join(place);
@@ -114,7 +121,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
     Ok(ready)
 }
 
-fn new_key() -> String {
+pub fn new_key() -> String {
     let mut k = [0u8; 16];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut k);
     k.iter().map(|b| format!("{b:02x}")).collect()
@@ -153,8 +160,8 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
     if page {
         permissions.push("contextMenus".into()); // see `offer` in plugin.js
     }
-    // They would go before the way out that Ember has chosen.
-    let loose = |p: &str| held && ROUTES.contains(&p);
+    // It would go before the way out that Ember has chosen.
+    let loose = |p: &str| REFUSED.contains(&p) || held && p == ROUTE;
     permissions.retain(|p| !loose(p));
     permissions.sort();
     permissions.dedup();
@@ -199,8 +206,19 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
     (m, Some((place, name)))
 }
 
-/// Permissions to change how the engine reaches the internet.
-pub const ROUTES: [&str; 2] = ["proxy", "privacy"];
+/// The permission to choose another way to the internet.
+pub const ROUTE: &str = "proxy";
+
+/// Nobody gets these. What an extension sets with "privacy" stays set, and can show the real address in spite of the VPN
+/// (blockers ask for it, but do without). "debugger" and "pageCapture" would reach every file of this PC, as unpacked
+/// extensions may open them. "management" would switch others on that Ember has switched off.
+const REFUSED: [&str; 4] = ["privacy", "debugger", "pageCapture", "management"];
+
+/// Names of files that only Ember may add to an extension.
+pub fn is_reserved(name: &str) -> bool {
+    let last = name.rsplit('/').next().unwrap_or(name).to_uppercase();
+    [WORKER, SHIM, ORIGINAL, PAGE].iter().any(|n| n.to_uppercase() == last)
+}
 
 /// Whether the manifest says that the extension may ask for these sites.
 fn covers(may: &[&str], origin: &str) -> bool {
@@ -230,7 +248,9 @@ fn shortcuts(m: &Value, id: &str) -> Vec<Shortcut> {
                 k => s.key = key_code(k)?,
             }
         }
-        (s.key != 0 && (s.ctrl != s.alt)).then_some(s) // both is what AltGr is
+        // Copying and the like stay what they are. Both Ctrl and Alt is what AltGr is.
+        let taken = s.ctrl && !s.shift && b"ACVXYZ".contains(&(s.key as u8)) && s.key < 256;
+        (s.key != 0 && s.ctrl != s.alt && !taken).then_some(s)
     }).collect()
 }
 
@@ -364,7 +384,8 @@ pub fn heard(args: &ICoreWebView2WebMessageReceivedEventArgs, guard: &Guard, tab
 /// The same for a window that isn't one: the service worker has messages, which `view` is to get from it.
 pub fn heard_worker(url: &str, guard: &Guard, view: &ICoreWebView2) -> bool {
     let Some(key) = url.strip_prefix(SAYS) else { return false };
-    if let Some(id) = guard.workers.borrow().get(key) {
+    let id = guard.workers.borrow().get(key).cloned();
+    if let Some(id) = &id {
         let from = id.clone();
         tell(view, id, "ember.said()", false, move |r| {
             let all = r.ok().and_then(|v| serde_json::from_str::<Vec<Value>>(v.as_str()?).ok()).unwrap_or_default();
@@ -553,7 +574,10 @@ mod tests {
         assert_eq!(w, Some(("js/".into(), Some("bg.js".into()))));
         assert_eq!((&m["permissions"], &m["optional_permissions"]), (&json!(["storage"]), &json!(["tabs"])));
         assert_eq!(adapt(&json!({ "permissions": ["proxy"] }), &none, false).0["permissions"], json!(["proxy"]));
-        assert_eq!(adapt(&json!({ "manifest_version": 3, "permissions": ["privacy", "tabs"] }), &none, true).0["permissions"], json!(["tabs"]));
+        for held in [true, false] {
+            let m = adapt(&json!({ "manifest_version": 3, "permissions": ["privacy", "tabs"], "optional_permissions": ["privacy"] }), &none, held).0;
+            assert_eq!((&m["permissions"], &m["optional_permissions"]), (&json!(["tabs"]), &json!([])));
+        }
         // Version 2.
         let (m, w) = adapt(&json!({ "manifest_version": 2, "background": { "scripts": ["a.js"], "persistent": false }, "permissions": ["*://*/*"] }), &none, false);
         assert_eq!((&m["background"], &m["permissions"], w), (&json!({ "scripts": [SHIM, "a.js"], "persistent": true }), &json!(["*://*/*"]), Some((String::new(), None))));
@@ -570,10 +594,39 @@ mod tests {
     }
 
     #[test]
+    fn workers_stay_in_their_folder() {
+        let top = std::env::temp_dir().join(format!("ember-webext-out-{}", std::process::id()));
+        let (dir, other) = (top.join("ext"), top.join("other"));
+        fs::create_dir_all(dir.join("x")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(top.join("state.json"), "secret").unwrap();
+        fs::write(other.join("bg.js"), "").unwrap();
+        let full = top.join("state.json").display().to_string();
+        for name in ["..\\state.json", "../state.json", "x/../../state.json", "x/../../other/bg.js", "/x/..\\..\\other\\bg.js", full.as_str(), "\\\\127.0.0.1\\share\\a.js", "//127.0.0.1/share/a.js", "ember-shim.js", "none.js"] {
+            for m in [json!({ "manifest_version": 2, "background": { "page": name } }), json!({ "manifest_version": 3, "background": { "service_worker": name } })] {
+                let _ = fs::remove_file(dir.join(ORIGINAL));
+                fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+                assert!(prepare(&dir, "id", &Granted::default(), false).is_err(), "{name}");
+                assert!(!dir.join(PAGE).exists() && !dir.join(SHIM).exists(), "{name}");
+            }
+        }
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn copying_stays_copying() {
+        let of = |keys: &str| shortcuts(&json!({ "commands": { "a": { "suggested_key": keys } } }), "id").len();
+        assert_eq!(["Ctrl+C", "Ctrl+V", "Ctrl+A", "Ctrl+Shift+C", "Alt+C", "Ctrl+Alt+K", "Ctrl+K"].map(of), [0, 0, 0, 1, 1, 0, 1]);
+    }
+
+    #[test]
     fn folders_are_made_ready_once() {
         let dir = std::env::temp_dir().join(format!("ember-webext-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("manifest.json"), b"\xEF\xBB\xBF{\"name\":\"x\",\"background\":{\"service_worker\":\"bg.js\"},\"commands\":{\"go\":{\"suggested_key\":{\"default\":\"Alt+Shift+K\"}}}}").unwrap();
+        assert!(prepare(&dir, "id", &Granted::default(), false).is_err()); // its worker isn't there
+        fs::write(dir.join("bg.js"), "").unwrap();
         let a = prepare(&dir, "id", &Granted::default(), false).unwrap();
         let b = prepare(&dir, "id", &Granted::default(), false).unwrap();
         assert!(a == b && a.key.len() == 32 && a.worker && !a.asks_page, "{a:?}");

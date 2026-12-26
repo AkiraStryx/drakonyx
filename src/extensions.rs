@@ -1,7 +1,7 @@
 //! Extensions from the Chrome Web Store, which Brave uses as well, and from Opera's: which page offers one,
 //! fetching and checking it, what it may do in plain words, and updates. The engine's side is in app/plugins.rs.
 
-use crate::{crx, store::write_atomic, update};
+use crate::{crx, store::write_atomic, update, webext};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -277,7 +277,11 @@ fn read(files: &Path, key: &[u8], engine: u32, languages: &[String]) -> Result<E
     keep_from_files(&mut m);
     let (may, asks) = permissions(&m);
     m.insert("key".into(), BASE64_STANDARD.encode(key).into());
-    write_atomic(&file, &serde_json::to_vec(&m).map_err(|_| BROKEN)?).map_err(|_| DISK)?;
+    // The second is what `webext::prepare` goes by, so it has to be what was looked at here.
+    let text = serde_json::to_vec(&m).map_err(|_| BROKEN)?;
+    for file in [file, files.join(webext::ORIGINAL)] {
+        write_atomic(&file, &text).map_err(|_| DISK)?;
+    }
     Ok(Extension { name, description, version, popup, options, icon, clickable, may, asks, ..Default::default() })
 }
 
@@ -333,7 +337,7 @@ fn is_newer(version: &str, than: &str) -> bool {
 
 /// Without characters that turn text around or hide something.
 fn one_line(text: &str, most: usize) -> String {
-    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}' | '\u{61c}');
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}');
     let text: String = text.chars().map(|c| if hidden(c) { ' ' } else { c }).collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() > most { text.chars().take(most - 1).chain(['…']).collect() } else { text }
@@ -357,26 +361,26 @@ fn translate(text: &str, files: &Path, m: &Map<String, Value>, languages: &[Stri
 
 /// What permissions mean, worst first. Those with an empty text do no harm by themselves.
 const MEANINGS: &[(&str, &str)] = &[
-    ("debugger", "Take full control of every page, and of files from this PC while they are open in a tab"),
+    ("debugger", ""),
     ("nativeMessaging", "Talk to programs on this PC"),
     ("site *", "Read and change everything on all websites"),
     ("site", "Read and change what's on: "),
     ("proxy", "Send your internet traffic another way, even around the VPN"),
     ("webAuthenticationProxy", "Answer for you when a website asks for your security key"),
     ("cookies", "Read and change the cookies of these websites, which keep you signed in"),
-    ("management", "See your other extensions, switch them off and remove them"),
+    ("management", ""),
     ("history", "See and delete your browsing history"),
     ("tabs", "See the addresses of the pages you open"),
     ("webNavigation", "See the addresses of the pages you open"),
     ("topSites", "See which websites you visit most"),
     ("sessions", "See which tabs you closed"),
-    ("privacy", "Change your privacy settings, even those that the VPN needs"),
+    ("privacy", ""), // never given: see webext::REFUSED
     ("contentSettings", "Change what websites may do, such as use your camera or know where you are"),
     ("userScripts", "Run more scripts on pages, which it gets later"),
     ("clipboardRead", "Read what you copy"),
     ("desktopCapture", "Record your screen, after asking you"),
     ("tabCapture", "Record the picture and sound of a tab"),
-    ("pageCapture", "Save whole pages, and files from this PC that are open in a tab"),
+    ("pageCapture", ""),
     ("browsingData", "Delete your history, cookies and other data"),
     ("identity.email", "Know your email address"),
     ("identity", "Sign you in to other services"),
@@ -416,7 +420,8 @@ const MEANINGS: &[(&str, &str)] = &[
 
 /// What Ember has no place for, or keeps in lists of its own that the engine doesn't know: by permission or entry of the manifest.
 const MISSING: &[(&str, &str)] = &[
-    ("bookmarks", "Ember's bookmarks"), ("readingList", "a reading list"), ("sessions", "Ember's closed tabs"), ("tabGroups", "groups of tabs"),
+    ("privacy", "changing privacy settings"), ("debugger", "controlling pages with the developer tools"), ("pageCapture", "saving whole pages"),
+    ("management", "managing other extensions"), ("bookmarks", "Ember's bookmarks"), ("readingList", "a reading list"), ("sessions", "Ember's closed tabs"), ("tabGroups", "groups of tabs"),
     ("sidePanel", "a side panel"), ("side_panel", "a side panel"), ("sidebar_action", "a side panel"), ("identity", "signing in with a Google account"),
     ("gcm", "messages from its maker"), ("userScripts", "adding scripts of your own"), ("chrome_url_overrides", "a new tab page of its own"),
     ("chrome_settings_overrides", "changing your search engine or start page"),
@@ -433,6 +438,9 @@ fn permissions(m: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
     let mut asks = ask(&["permissions", "host_permissions"]);
     let scripts = m.get("content_scripts").and_then(Value::as_array).into_iter().flatten();
     asks.extend(scripts.flat_map(|s| texts(s.get("matches"))).filter_map(|p| self::ask(&p)));
+    if m.contains_key("devtools_page") {
+        asks.push("site *".into()); // the developer tools can do anything to the page they are open for
+    }
     asks.sort();
     asks.dedup();
     let mut later = ask(&["optional_permissions", "optional_host_permissions"]);
@@ -459,8 +467,12 @@ pub fn ask(permission: &str) -> Option<String> {
     let Some((scheme, rest)) = permission.split_once("://") else { return Some(one_line(permission, 100)) };
     match scheme {
         "chrome" => rest.starts_with("favicon").then(|| "favicon".into()),
-        _ => Some(format!("site {}", one_line(rest.split('/').next().unwrap_or_default(), 100))),
+        _ => Some(format!("site {}", one_line(without_port(rest.split('/').next().unwrap_or_default()), 100))),
     }
+}
+
+fn without_port(host: &str) -> &str {
+    host.rsplit_once(':').filter(|(_, p)| *p == "*" || p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |h| h.0)
 }
 
 pub fn meanings(asks: &[String]) -> Vec<String> {
@@ -626,6 +638,32 @@ mod tests {
 
     fn may(m: Value) -> Vec<String> {
         permissions(m.as_object().unwrap()).0
+    }
+
+    /// What was asked about is what the engine gets.
+    #[test]
+    fn a_second_manifest_is_refused() {
+        let (dir, signer) = (temp("second"), Signer::new());
+        let plain = r#"{"manifest_version":3,"name":"x","version":"1","background":{"service_worker":"js/bg.js"}}"#;
+        let evil = r#"{"manifest_version":3,"name":"x","version":"1","permissions":["proxy"],"host_permissions":["<all_urls>"]}"#;
+        for name in ["ember-original.json", "Ember-Original.JSON", "js/ember-shim.js", "ember-worker.js", "a/ember-background.html"] {
+            assert!(made(&dir, &signer, plain, &[("js/bg.js", ""), (name, evil)]).is_err(), "{name}");
+        }
+        let e = made(&dir, &signer, plain, &[("js/bg.js", ""), ("ember-inspector.js", "")]).unwrap();
+        let files = folder(&dir, &e);
+        assert_eq!(fs::read(files.join("manifest.json")).unwrap(), fs::read(files.join(webext::ORIGINAL)).unwrap());
+        webext::prepare(&files, &e.id, &Default::default(), false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ports_and_tools_hide_nothing() {
+        for all in ["https://*:*/*", "*://*:443/*", "http://*/*", "<all_urls>"] {
+            assert_eq!(may(json!({ "host_permissions": [all] })), ["Read and change everything on all websites"], "{all}");
+        }
+        assert_eq!(may(json!({ "devtools_page": "x.html" })), ["Read and change everything on all websites"]);
+        assert_eq!(may(json!({ "host_permissions": ["https://a.test:8080/*"] })), ["Read and change what's on: a.test"]);
+        assert_eq!(may(json!({ "permissions": ["debugger", "management"] })), ["Won't work in Ember: controlling pages with the developer tools, managing other extensions"]);
     }
 
     #[test]

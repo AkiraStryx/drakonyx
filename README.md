@@ -61,6 +61,18 @@ The very first time, unless a link starts it, Ember opens with a welcome page (`
 - **Search tabs** (Ctrl+Shift+A) finds open tabs in every workspace and those you closed since Ember started.
 - **Tabs on the left** is in the same menu.
 
+## Extensions
+
+Open an extension's page in the [Chrome Web Store](https://chromewebstore.google.com) or in [Opera add-ons](https://addons.opera.com) and press **Add to Ember** in the toolbar. Ember downloads it, checks its signature and shows what it may do before anything is added. The puzzle button has the menu of all extensions: switch them off, unpin them, open their options or remove them. **Settings > Extensions** has the same.
+
+- **Updates:** Ember looks once a day. A new version that wants to do more than before waits for your answer.
+- **Not in private tabs:** extensions get nothing there, and nothing of the files on your PC.
+- **With the VPN on,** extensions that choose their own way to the internet are off.
+- **What no extension gets:** the developer tools' control over pages, managing other extensions, saving whole pages and the privacy settings. Side panels, new tab pages, Ember's bookmarks and signing in with a Google account don't work either. Ember says so before you add one that asks for them.
+- **Opera's files** are signed by their maker only, not by the store as well.
+
+An extension that may change all websites can see everything you do there, passwords included. Add only those whose makers you trust.
+
 ## Page tools
 
 Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what you see (Ctrl+Shift+S) or the whole page, and dark pages. Screenshots are copied and saved in `Pictures\Ember screenshots`. Pop-out doesn't reach videos in frames from other sites, and not every page has an article for the reading view.
