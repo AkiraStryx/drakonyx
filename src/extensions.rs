@@ -370,7 +370,7 @@ const MEANINGS: &[(&str, &str)] = &[
     ("webNavigation", "See the addresses of the pages you open"),
     ("topSites", "See which websites you visit most"),
     ("sessions", "See which tabs you closed"),
-    ("privacy", "Change your privacy settings"),
+    ("privacy", "Change your privacy settings, even those that the VPN needs"),
     ("contentSettings", "Change what websites may do, such as use your camera or know where you are"),
     ("userScripts", "Run more scripts on pages, which it gets later"),
     ("clipboardRead", "Read what you copy"),
