@@ -419,7 +419,7 @@ impl App {
                 self.load_filters(false);
             }
         }
-        if !self.held.is_empty() && self.sweeping.is_none() && self.putting_back.is_none() {
+        if !self.held.is_empty() && self.sweeping.is_none() && self.putting_back.is_none() && self.going.is_empty() {
             self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
         }
         if Instant::now() >= self.update_at {
@@ -469,7 +469,8 @@ impl App {
         unsafe { SetTimer(Some(self.hwnd), PARTING, 2500, None); }
     }
 
-    pub(super) fn kept(&mut self, n: u32, cookies: Vec<serde_json::Value>) {
+    pub(super) fn kept(&mut self, n: u32, mut cookies: Vec<serde_json::Value>) {
+        cookies.retain(|c| !forget::takes(&self.state.forget_pending, c));
         let Some(i) = self.parting.iter().position(|p| p.1 == n) else { return };
         drop(self.parting.remove(i));
         // With another page open, the engine still has them.
@@ -527,6 +528,7 @@ impl App {
             if !found.is_empty() {
                 self.cookies = found;
             }
+            self.cookies.retain(|c| !forget::takes(&self.state.forget_pending, c));
             signin::save(&self.dir, &self.cookies);
         }
     }
@@ -897,7 +899,7 @@ impl App {
         let t = &self.tabs[self.active];
         if let Some(h) = self.site() {
             let (ads, pop_ups) = (t.shared.blocked.get() as usize, t.shared.popups.borrow().len());
-            note(menu, &format!("{h}: {} and {} blocked", count(ads, "ad or tracker").replace("ad or trackers", "ads and trackers"), count(pop_ups, "pop-up")));
+            note(menu, &format!("Ember Shield on {h}: {} and {} blocked", count(ads, "ad or tracker").replace("ad or trackers", "ads and trackers"), count(pop_ups, "pop-up")));
             line(menu);
             if self.state.block_ads {
                 item(menu, "Block ads and trackers on this site", Cmd::Shields, self.shields.enabled_for(&t.url));
@@ -914,10 +916,12 @@ impl App {
             if t.live().is_some() {
                 item(menu, "Connection and certificate…", Cmd::Certificate, false);
             }
+            self.fill_forget(menu, item);
             line(menu);
         }
         item(menu, "Block ads and trackers everywhere", Cmd::BlockAds, self.state.block_ads);
         item(menu, "Block pop-ups everywhere", Cmd::BlockPopUps, self.state.block_popups);
+        item(menu, "Skip tracking detours", Cmd::Detours, self.state.skip_detours);
         line(menu);
         item(menu, "All settings", Cmd::Settings, false);
     }
@@ -949,7 +953,7 @@ impl App {
         icon("\u{E90C}");
         sub(menu, "NordVPN", |m| self.fill_vpn(m, item));
         icon("\u{E72E}");
-        sub(menu, "Ads and pop-ups", |m| self.fill_shield(m, item));
+        sub(menu, "Ember Shield", |m| self.fill_shield(m, item));
         icon("\u{EA18}");
         line(menu);
         sub(menu, "Passwords", |m| {
@@ -1360,6 +1364,14 @@ impl App {
                 self.state.block_popups = !self.state.block_popups;
                 self.guard.block_popups.set(self.state.block_popups);
             }
+            Cmd::Detours => {
+                self.state.skip_detours = !self.state.skip_detours;
+                self.guard.detours.set(self.state.skip_detours);
+            }
+            Cmd::ForgetHere => self.forget_here(),
+            Cmd::KeepSite(n) => if let Some(s) = self.state.forget_sites.iter().nth(n).cloned() {
+                self.keep_site(&s);
+            },
             Cmd::PopUpsHere => if let Some(h) = self.site() {
                 // For a private tab only until Ember closes, like its other exceptions.
                 let allow = !self.guard.popup_sites.borrow().contains(&h);

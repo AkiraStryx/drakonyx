@@ -1,6 +1,6 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
-use crate::{address, autoplay, disguise, post, vault, security::{self, Guard, Window}, shields::{self, Shields, Verdict}, store::Permission, Cmd, Ev};
+use crate::{address, autoplay, detour, disguise, post, vault, security::{self, Guard, Window}, shields::{self, Shields, Verdict}, store::Permission, Cmd, Ev};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::Instant};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -61,6 +61,10 @@ pub struct Shared {
     pub gave_up: Cell<bool>,
     /// The last address that tracking codes were removed from, so a site that insists isn't asked forever.
     cleaned: RefCell<String>,
+    /// Where links were taken straight to since the user last did something, for the same reason.
+    detours: RefCell<Vec<String>>,
+    /// The link that was clicked last.
+    link: RefCell<String>,
     /// The address that a cancelled navigation was for. The engine asks for it anyway, before it
     /// hears of the cancelling, so that request has to be stopped as well.
     replaced: RefCell<String>,
@@ -87,23 +91,26 @@ impl Opener {
 
 /// A new window that a page asked for. It becomes a tab, which stays linked to the page: sign-in
 /// windows report back that way, and a form sent to a new window arrives whole.
-pub struct PopUp { args: ICoreWebView2NewWindowRequestedEventArgs, deferral: ICoreWebView2Deferral, from: Opener }
+pub struct PopUp { waiting: Option<(ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>, from: Opener }
 impl PopUp {
     fn new(args: &ICoreWebView2NewWindowRequestedEventArgs, from: Opener) -> Result<Self> {
         unsafe {
             // Handled without a window means none is opened, if the tab is gone before it is ready.
             args.SetHandled(true)?;
-            Ok(PopUp { args: args.clone(), deferral: args.GetDeferral()?, from })
+            Ok(PopUp { waiting: Some((args.clone(), args.GetDeferral()?)), from })
         }
     }
     /// The page opens in `view` by itself once this is dropped.
     fn open_in(&self, view: &ICoreWebView2) -> Result<()> {
-        unsafe { self.args.SetNewWindow(view) }
+        let (args, _) = self.waiting.as_ref().ok_or(E_POINTER)?;
+        unsafe { args.SetNewWindow(view) }
     }
 }
 impl Drop for PopUp {
     fn drop(&mut self) {
-        unsafe { let _ = self.deferral.Complete(); }
+        if let Some((_, deferral)) = &self.waiting {
+            unsafe { let _ = deferral.Complete(); }
+        }
     }
 }
 
@@ -132,6 +139,7 @@ impl Shared {
     pub fn fresh_start(&self) {
         self.worked.take();
         self.cleaned.borrow_mut().clear();
+        self.detours.borrow_mut().clear();
         self.replacements.set(0);
         self.from.take();
     }
@@ -145,6 +153,15 @@ impl Shared {
     /// A page opened this window, no page has arrived in it, and the user hasn't done anything in it.
     pub fn untouched_window(&self) -> bool {
         self.from.borrow().is_some() && !self.touched.get() && !self.typed.get()
+    }
+    /// A site that sends the user back to the detour gets its way, or it would go on forever.
+    fn first_time(&self, to: &String) -> bool {
+        let before = self.detours.borrow();
+        before.len() < 10 && !before.contains(to)
+    }
+    /// The hosts of the frames in this page that have another host than the page.
+    pub fn frame_hosts(&self) -> Vec<String> {
+        self.frames.borrow().keys().cloned().collect()
     }
     /// A navigation was cancelled, and the one to the better address hasn't started yet.
     pub fn being_replaced(&self) -> bool {
@@ -247,7 +264,7 @@ pub fn attach(
                         && address::without_fragment(&string(|p| args.Uri(p))) == address::without_fragment(&opened_anyway) {
                         shields.pass(&opened_anyway);
                     }
-                    if redirected_to_safety(id, &args, &shared, &shields, &guard)? {
+                    if redirected_to_safety(id, &args, &view.as_ref().map(|v| string(|p| v.Source(p))).unwrap_or_default(), &shared, &shields, &guard)? {
                         return Ok(());
                     }
                     *shared.page.borrow_mut() = string(|p| args.Uri(p));
@@ -341,6 +358,7 @@ pub fn attach(
                 shared.sent.set(None);
                 shared.calls.set(false);
                 shared.popups.borrow_mut().clear();
+                shared.link.borrow_mut().clear();
                 if let Some(view) = view {
                     let page = shared.page.borrow();
                     shared.stopped_shown.set(!page.is_empty() && *shared.stopped.borrow() == *page);
@@ -485,12 +503,19 @@ pub fn attach(
             let from = Opener { page: opener.owner(&string(|p| view.Source(p))), shared: opener.clone(), document: opener.document.get() };
             // Clicks in frames within frames aren't counted, so there only the time tells.
             let again = opener.spent.get().is_some_and(|(n, t)| n == opener.clicks.get() && t.elapsed().as_millis() < 1000);
+            // The engine asks for the first address of a new window before anyone can stop it. A link needs nothing from the page
+            // it was on, so its window can start at the destination. Others, such as for a form, are left to `redirected_to_safety`.
+            let direct = Some(&url).filter(|u| guard.detours.get() && !sized && **u == *opener.link.borrow() && shields.wanted_on(u) && shields.wanted_on(&from.page)).and_then(|u| detour::end(u));
             match security::opens(Window {
-                own: security::own(&url), ad: shields.ad_window(&url, &from.page), free: guard.free(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
+                own: security::own(&url), ad: shields.ad_window(&url, &from.page) || direct.as_ref().is_some_and(|d| shields.ad_window(d, &from.page)), free: guard.free(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
             }) {
                 Some(background) => {
                     opener.spent.set(Some((opener.clicks.get(), Instant::now())));
-                    post(Ev::PopUp { opener: id, url, private, background, sized, pop_up: PopUp::new(&args, from)? });
+                    let (url, pop_up) = match direct {
+                        Some(to) => (to, PopUp { waiting: None, from }),
+                        None => (url, PopUp::new(&args, from)?),
+                    };
+                    post(Ev::PopUp { opener: id, url, private, background, sized, pop_up });
                 }
                 None => from.refuse(url),
             }
@@ -750,7 +775,7 @@ fn stopped_page(url: &str) -> String {
 }
 
 /// Cancels a navigation that should go to a better address, and posts that address.
-fn redirected_to_safety(id: u32, args: &ICoreWebView2NavigationStartingEventArgs, shared: &Shared, shields: &Shields, guard: &Guard) -> Result<bool> {
+fn redirected_to_safety(id: u32, args: &ICoreWebView2NavigationStartingEventArgs, showing: &str, shared: &Shared, shields: &Shields, guard: &Guard) -> Result<bool> {
     unsafe {
         let url = string(|p| args.Uri(p));
         shared.replaced.borrow_mut().clear();
@@ -770,6 +795,16 @@ fn redirected_to_safety(id: u32, args: &ICoreWebView2NavigationStartingEventArgs
         // A form that was sent can't be sent again to another address.
         if args.RequestHeaders().is_ok_and(|h| flag(|b| h.Contains(w!("Content-Type"), b))) {
             return Ok(false);
+        }
+        // Before anything of the detour is asked for. The destination comes through here as well, and through every other check.
+        if guard.detours.get() && shields.wanted_on(&url) && shields.wanted_on(&shared.owner(showing)) {
+            if let Some(to) = detour::end(&url).filter(|to| shared.first_time(to)) {
+                args.SetCancel(true)?;
+                *shared.replaced.borrow_mut() = address::without_fragment(&url).to_string();
+                shared.detours.borrow_mut().push(to.clone());
+                post(Ev::Instead(id, to));
+                return Ok(true);
+            }
         }
         if guard.https.get() && address::host(&url).is_some_and(|h| !guard.plain.borrow().contains(&h)) {
             if let Some(safe) = security::upgraded(&url) {
@@ -859,8 +894,11 @@ fn watch_input(logins: bool) -> String {
         const o={capture:true,once:true,passive:true},\
         s=m=>{try{p('KEY'+m)}catch{}};addEventListener('input',()=>s('typed'),o);\
         for(const n of['pointerdown','keydown']){if(top===self)addEventListener(n,e=>{if(e.isTrusted)s('touched')},o);\
-        addEventListener(n,e=>{if(e.isTrusted&&!e.repeat)s(n==='keydown'?'key':'click')},{capture:true,passive:true})}" + ";" + &if logins { vault::capture_script("s") } else { String::new() }).replace("KEY", input_key()))
+        addEventListener(n,e=>{if(e.isTrusted&&!e.repeat)s(n==='keydown'?'key':'click')},{capture:true,passive:true})}\
+        for(const n of['click','auxclick','contextmenu'])addEventListener(n,e=>{const a=e.isTrusted&&e.composedPath().find(x=>x.tagName==='A'&&x.href);if(a&&typeof a.href==='string'&&a.href.length<8000)s('link '+a.href)},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() }).replace("KEY", input_key()))
 }
+
+const LINK: &str = "link ";
 
 /// Marks our own messages, so a website can't claim that the user clicked.
 fn input_key() -> &'static str {
@@ -879,12 +917,15 @@ fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) 
             if what == "click" {
                 shared.clicked.set(Some(Instant::now()));
             }
+            shared.detours.borrow_mut().clear(); // the same link again is a new visit
+            shared.link.borrow_mut().clear();
         }
         Some("touched") => {
             shared.touched.set(true);
             shared.replacements.set(0);
             shared.cleaned.borrow_mut().clear(); // the same link again is a new visit
         }
+        Some(m) if m.starts_with(LINK) => *shared.link.borrow_mut() = m[LINK.len()..].into(),
         Some(m) => return m.strip_prefix(vault::NOTE).and_then(vault::parse_note),
         None => {}
     }

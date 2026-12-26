@@ -21,6 +21,8 @@ pub struct Guard {
     pub autoplay_sites: RefCell<BTreeSet<String>>,
     /// Pages get slightly changed answers about this PC.
     pub disguise: Cell<bool>,
+    /// Links go straight to where they lead.
+    pub detours: Cell<bool>,
 }
 
 impl Guard {
@@ -81,6 +83,11 @@ const SIGN_IN: &[&str] = &["accounts.google.com", "login.microsoftonline.com", "
 
 pub fn sign_in(url: &str) -> bool {
     url.starts_with("https://") && address::host(url).is_some_and(|h| SIGN_IN.contains(&h.as_str()))
+}
+
+/// Whether people use this site, or an address under it, to sign in to others.
+pub fn signs_in_elsewhere(site: &str) -> bool {
+    SIGN_IN.iter().any(|h| crate::detour::site(h) == site)
 }
 
 /// A step of signing in to one of the sites whose own pages the block lists change the most. These steps show no ads,

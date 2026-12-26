@@ -306,6 +306,7 @@ dependencies = [
  "base64 0.22.1",
  "boringtun",
  "mio",
+ "psl",
  "ring",
  "serde",
  "serde_json",

@@ -4,7 +4,7 @@ use super::*;
 use ui::Control;
 
 const START: &str = "Get started";
-const BLOCKER: &str = "Ad and pop-up blocker";
+const BLOCKER: &str = "Ember Shield";
 const PRIVACY: &str = "Privacy and security";
 const PASSWORDS: &str = "Passwords";
 const SEARCH: &str = "Search engine";
@@ -29,7 +29,7 @@ pub(super) enum Choice {
     // One of several values: see `values`.
     Engine, Theme, Unload, Memory, Cpu, Network, Autoplay, Tracking,
     // Lists and actions: see `App::choose`.
-    Import, AdSites, PopUpSites, Lists, Refuse, Vpn, Workspaces, AddToSidebar, RemoveFromSidebar,
+    Import, AdSites, PopUpSites, ForgetSites, Lists, Refuse, Vpn, Workspaces, AddToSidebar, RemoveFromSidebar,
 }
 
 /// What a setting can be: (name, command that sets it, whether it is that now). Empty for the other choices.
@@ -81,10 +81,14 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     add(BLOCKER, "\u{EA18}", "Block ads and trackers", "Removes most ads, and hidden code that follows you from site to site. A few can slip through.",
         on(s.block_ads), Item::Do(Cmd::BlockAds));
     add(BLOCKER, "\u{E8A7}", "Block pop-ups", "Stops pages from opening windows you didn't ask for.", on(s.block_popups), Item::Do(Cmd::BlockPopUps));
+    add(BLOCKER, "\u{E8AD}", "Skip tracking detours", "Links that go by way of a tracker, or to Google's or Bing's copy of a page (AMP), open the real page straight away.",
+        on(s.skip_detours), Item::Do(Cmd::Detours));
     add(BLOCKER, "\u{E8FB}", "Sites where ads are allowed", "You turned the shield off on these. Click the shield next to the address of a site to add it.",
         some(s.shields_off.len(), "site"), Item::Choose(Choice::AdSites));
     add(BLOCKER, "\u{E8FB}", "Sites that may open pop-ups", "These may open windows even while pop-ups are blocked.",
         some(s.popup_sites.len(), "site"), Item::Choose(Choice::PopUpSites));
+    add(BLOCKER, "\u{E74D}", "Sites to forget when you close them", "Cookies, stored data and history go with their last tab. Click the shield on a site to add it.",
+        some(s.forget_sites.len(), "site"), Item::Choose(Choice::ForgetSites));
     add(BLOCKER, "\u{EA37}", "Extra block lists", "Also block cookie notices, social buttons, dangerous sites, or ads in other languages. More lists can break more sites.",
         some(s.lists.len(), "list"), Item::Choose(Choice::Lists));
     add(BLOCKER, "\u{E70F}", "My own rules", "For experts: a text file with rules of your own, written as for uBlock Origin.", button("Open"), Item::Do(Cmd::OwnRules));
@@ -268,6 +272,12 @@ impl App {
                     note(if s.popup_sites.is_empty() { "No sites yet" } else { "Click a site to block its pop-ups again" });
                     for (i, site) in s.popup_sites.iter().enumerate() {
                         item(menu, site, Cmd::ForgetPopUpSite(i), true);
+                    }
+                }
+                Choice::ForgetSites => {
+                    note(if s.forget_sites.is_empty() { "No sites yet" } else { "Click a site to keep its data from now on" });
+                    for (i, site) in s.forget_sites.iter().enumerate() {
+                        item(menu, site, Cmd::KeepSite(i), true);
                     }
                 }
                 Choice::Lists => {

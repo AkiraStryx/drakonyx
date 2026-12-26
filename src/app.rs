@@ -1,11 +1,12 @@
 //! The window, the tabs and the rules for putting idle tabs to sleep.
 
 mod extras;
+mod forgetting;
 mod page;
 mod settings;
 
-use crate::{signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
-use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
+use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
+use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::System::Threading;
@@ -58,7 +59,9 @@ pub enum Cmd {
     Settings, Welcome, Pin(u32), Unpin(u32),
     /// Block ads and trackers everywhere; block pop-ups everywhere, or on the active tab's site.
     Autoplay(u8), AutoplayHere, StrictTracking(bool),
-    BlockAds, BlockPopUps, PopUpsHere, OpenPopUp(usize), ForgetPopUpSite(usize), ShieldsBackOn(usize),
+    BlockAds, BlockPopUps, PopUpsHere, OpenPopUp(usize), ForgetPopUpSite(usize), Detours,
+    /// Forget the active tab's site when its last tab closes, or no longer one of those sites.
+    ForgetHere, KeepSite(usize), ShieldsBackOn(usize),
     RestoreTabs, Find, SaveAs, DevTools, CopyLink, OpenDownloads,
     /// 1 larger, -1 smaller, 0 back to 100%.
     Zoom(i32),
@@ -184,6 +187,9 @@ pub enum Ev {
     Swept(u32, bool),
     /// The data to be deleted on exit is gone, or could not be deleted.
     Cleared(bool),
+    /// The data of sites to forget is gone, or not all of it.
+    Forgotten(u32, bool),
+    ForgetLate,
     /// A site asked for a permission.
     Asked,
     Permissions(Vec<Permission>),
@@ -261,6 +267,8 @@ struct Tab {
     /// How often the engine refused to pause it since it was hidden, and when to ask again.
     refusals: (u32, Instant),
     shared: Rc<Shared>,
+    /// The origins of the pages it has shown. Never of private ones.
+    been: BTreeSet<String>,
     /// The window request this tab is still to answer.
     pop_up: Option<PopUp>,
     /// The tab whose page opened this one as a small window, such as for signing in.
@@ -439,6 +447,10 @@ struct App {
     /// The number of the last sweep, so that the answer to an older one is not taken for it.
     sweep: u32,
     held: Vec<u32>,
+    /// Sites that are being forgotten right now, and whether Ember closes after that.
+    going: Vec<forgetting::Going>,
+    goings: u32,
+    quitting: bool,
     /// A page of the sidebar that fills the screen.
     full: Option<u32>,
     /// For which tab and window size the strip was last scrolled to the active tab.
@@ -622,18 +634,19 @@ pub fn run() -> Result<()> {
         guard.popup_sites.borrow_mut().clone_from(&state.popup_sites);
         guard.autoplay.set(state.autoplay);
         guard.autoplay_sites.borrow_mut().clone_from(&state.autoplay_sites);
+        guard.detours.set(state.skip_detours);
         guard.logins.set(state.offer_passwords);
         guard.refused.borrow_mut().clone_from(&state.refused);
         let maximized = state.maximized;
         let cookies = signin::load(&dir);
         let update = update::status(&dir);
-        let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies };
+        let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies.into_iter().filter(|c| !forget::takes(&state.forget_pending, c)).collect() };
         let mut app = App {
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
-            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![],
+            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![],
         };
         app.apply_font();
         app.apply_vpn();
@@ -657,9 +670,12 @@ pub fn run() -> Result<()> {
         if app.tabs.is_empty() {
             app.add_tab(String::new(), String::new(), false);
         }
-        if std::mem::replace(&mut app.state.running, true) && app.state.clear_on_exit {
-            app.history.clear(); // Ember was ended before it could do this
-            app.state.clear_pending = true;
+        if std::mem::replace(&mut app.state.running, true) {
+            if app.state.clear_on_exit {
+                app.history.clear(); // Ember was ended before it could do this
+                app.state.clear_pending = true;
+            }
+            app.forget_what_is_gone();
         }
         app.changed = true;
         app.apply_limits();
@@ -769,6 +785,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let _ = KillTimer(Some(hwnd), PARTING);
             post(Ev::Overdue);
         }
+        WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
         WM_TIMER => post(Ev::Tick),
         WM_SIZE => post(Ev::Layout),
         WM_SETFOCUS => post(Ev::FocusPage),
@@ -788,7 +805,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 std::thread::sleep(Duration::from_millis(10));
             }
             let found = found.take().unwrap_or_default();
-            APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(a) = a.as_mut() { a.end_of_session(); a.save_signin(found); a.save(); a.history.save(&a.dir); } });
+            APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(a) = a.as_mut() { a.end_of_session(); a.forget_later(lp); a.save_signin(found); a.save(); a.history.save(&a.dir); } });
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
@@ -980,8 +997,11 @@ unsafe fn dark_menus() {
 impl App {
     fn handle(&mut self, ev: Ev) {
         match ev {
+            Ev::Loading(id, false) if self.going.iter().any(|g| g.is_waiting(id)) => return self.blanked(id),
+            Ev::Forgotten(n, ok) => return self.forgotten(n, ok),
+            Ev::ForgetLate => return self.forget_late(),
             // The page is only blank so that it can't store anything. The tab keeps its address for next time.
-            Ev::OpenTab { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Url(..) | Ev::Title(..) | Ev::Visited { .. } if self.ending.is_some() => return,
+            Ev::OpenTab { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Url(..) | Ev::Title(..) | Ev::Visited { .. } if self.ending.is_some() || self.quitting => return,
             Ev::Loading(id, false) if self.ending.is_some() => return self.emptied(id),
             Ev::Cmd(c) => self.command(c),
             Ev::PageKey(id, c) => self.page_key(id, c),
@@ -1008,7 +1028,7 @@ impl App {
             }
             Ev::Controller(id, r) => self.controller_ready(id, r),
             // Old data goes before anything opens.
-            Ev::Ready(id) if (self.sweeping.is_some() || self.putting_back.is_some()) && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
+            Ev::Ready(id) if (self.sweeping.is_some() || self.putting_back.is_some() || !self.going.is_empty()) && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
             Ev::Ready(id) if self.no_filters_yet() && self.tabs.iter().any(|t| t.id == id && !t.url.is_empty()) => self.held.push(id),
             Ev::Ready(id) => if let (Some(env), Some(i)) = (self.env.clone(), self.index(id)) {
                 let t = &mut self.tabs[i];
@@ -1061,6 +1081,9 @@ impl App {
                         unsafe { let _ = l.view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(script)); }
                     }
                 }
+                if !on {
+                    self.note_frames(id);
+                }
                 // Nothing came of an address that led to a download, or that the page held up:
                 // the address bar must show what is really on screen.
                 if let Some(i) = self.index(id).filter(|_| !on) {
@@ -1090,6 +1113,7 @@ impl App {
                 }
             }
             Ev::Url(id, url) => {
+                self.note_site(id, &url);
                 self.with(id, |t| {
                     if url != "about:blank" {
                         t.wanted = None;
@@ -1182,6 +1206,7 @@ impl App {
             Ev::EngineDied => {
                 self.env = None;
                 self.fetching.clear();
+                self.going.clear(); // `forget_late` goes on, and what is left is deleted when it runs again
                 for p in &self.parting {
                     post(Ev::Kept(p.1, vec![]));
                 }
@@ -1199,7 +1224,10 @@ impl App {
                 self.after_crash(&stopped);
             }
             Ev::EngineGone => self.engine_gone(),
-            Ev::Instead(id, url) => self.with(id, |t| if let Some(l) = t.live() { l.navigate(&url) }),
+            Ev::Instead(id, url) => self.with(id, |t| {
+                if let Some(l) = t.live() { l.navigate(&url) }
+                t.wanted = t.wanted.take().map(|_| url);
+            }),
             Ev::NoHttps { id, url } => self.offer_http(id, url),
             Ev::Notify(q) => {
                 let Some(origin) = address::origin(&q.site()) else { return };
@@ -1340,6 +1368,7 @@ impl App {
             // An answer that comes late still means that it is done.
             Ev::Swept(_, ok) => {
                 self.state.clear_pending &= !ok;
+                if ok { self.state.forget_pending.clear() }
                 self.changed = true;
                 self.sweeping = None;
                 self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
@@ -1405,11 +1434,14 @@ impl App {
                 }
                 self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
             }
-            Ev::Close if self.ending.is_some() || self.leaving && !self.parting.is_empty() => return,
+            Ev::Close if self.ending.is_some() || self.quitting || self.leaving && !self.parting.is_empty() => return,
             Ev::Close => {
                 update::stop();
                 if self.clear_before_exit() {
                     return; // `Ev::Cleared` continues
+                }
+                if self.forget_before_exit() {
+                    return; // `Ev::Forgotten` continues
                 }
                 if self.keep_before_exit() {
                     return; // `Ev::Kept` continues
@@ -1424,6 +1456,7 @@ impl App {
     fn finish(&mut self, cleared: bool) {
         if cleared {
             self.state.clear_pending = false;
+            self.state.forget_pending.clear();
         }
         if self.state.clear_on_exit {
             self.history.clear(); // pages may have reported more meanwhile
@@ -1711,7 +1744,7 @@ impl App {
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
             crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
-            pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
+            been: BTreeSet::new(), pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
             group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, reading: false, popped: false,
         });
         self.changed = true;
@@ -1743,7 +1776,8 @@ impl App {
         }
         let id = t.id;
         let content = std::mem::replace(&mut t.content, Content::Empty);
-        self.let_go(content, t.private);
+        let gone = self.closed_with(&t);
+        if gone.is_empty() { self.let_go(content, t.private) } else { self.forget(gone, &t, content) }
         drop(t);
         self.changed = true;
         self.list_version += 1;
@@ -1824,6 +1858,7 @@ impl App {
         if let Some(content) = last {
             self.let_go(content, false);
         }
+        self.going.clear(); // what is left is deleted when the engine is back
         if let Some(env) = self.env.take() {
             // Usually it says when it is gone. This is in case it doesn't.
             let told = web::watch_exit(&env).is_ok();
@@ -2110,6 +2145,7 @@ impl App {
                 if self.state.clear_pending {
                     self.cookies.clear();
                 }
+                let old = !t.private && !others && !self.state.clear_pending;
                 let first = !t.private && self.parting.is_empty();
                 t.content = Content::Live(live);
                 t.shown = true; // as the engine makes it, so that a background tab is hidden next
@@ -2118,6 +2154,9 @@ impl App {
                         self.putting_back = Some(Instant::now() + Duration::from_secs(4));
                         signin::put_back(l, std::mem::take(&mut self.cookies));
                     }
+                }
+                if old {
+                    self.forget_first(i);
                 }
                 self.send_permissions();
                 self.place_all();

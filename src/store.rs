@@ -63,6 +63,11 @@ pub struct State {
     pub autoplay_sites: BTreeSet<String>,
     /// The web engine's own tracking protection at its highest level.
     pub strict_tracking: bool,
+    /// Go straight to where a link leads, without the tracker or copied page in between.
+    pub skip_detours: bool,
+    /// Sites that are forgotten when their last tab closes, and those whose data is still to be deleted.
+    pub forget_sites: BTreeSet<String>,
+    pub forget_pending: crate::forget::Due,
     /// Open the tabs from last time. Pinned ones always come back.
     pub restore_tabs: bool,
     /// Install a downloaded update before Ember opens.
@@ -126,6 +131,9 @@ impl Default for State {
             autoplay: crate::autoplay::ALLOW,
             autoplay_sites: BTreeSet::new(),
             strict_tracking: false,
+            skip_detours: true,
+            forget_sites: BTreeSet::new(),
+            forget_pending: Default::default(),
             restore_tabs: true,
             auto_update: true,
             bookmarks: vec![],
@@ -261,6 +269,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_file_skips_detours_and_forgets_nothing() {
+        let s: State = serde_json::from_str(r#"{"https":false}"#).unwrap();
+        assert!(s.skip_detours && s.forget_sites.is_empty() && s.forget_pending.is_empty());
+    }
 
     #[test]
     fn only_the_old_search_engine_is_replaced() {
