@@ -2216,7 +2216,7 @@ impl App {
     fn may_rest(&self, i: usize) -> bool {
         let t = &self.tabs[i];
         let Some(l) = t.live() else { return false };
-        !(t.shown || t.popped || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || t.shared.uploading() || l.playing_audio() && (!t.muted || self.may_call(t))
+        !(t.shown || t.popped || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || security::awaits_approval(&t.url) && t.left_at.elapsed().as_secs() < 600 || t.shared.uploading() || l.playing_audio() && (!t.muted || self.may_call(t))
             // It waits for the answer of a sign-in window, but not for ever.
             || self.linked(i, Some(Duration::from_secs(600))))
     }

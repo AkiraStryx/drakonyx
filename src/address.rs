@@ -75,7 +75,7 @@ fn encode(s: &str) -> String {
 /// The host part of an http(s) URL, lower-cased, without credentials or port.
 pub fn host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?; // browsers take a backslash for a slash
     let h = authority.rsplit('@').next()?;
     let h = if h.starts_with('[') { h.split_inclusive(']').next()? } else { h.split(':').next()? };
     (!h.is_empty()).then(|| h.to_ascii_lowercase())

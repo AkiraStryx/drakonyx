@@ -162,6 +162,9 @@ impl Shields {
         let engine = self.engine.borrow();
         let Some(engine) = engine.as_ref().filter(|_| self.enabled_for(page)) else { return Verdict::Allow };
         let Ok(req) = Request::new(url, from, kind, method) else { return Verdict::Allow };
+        if !req.is_third_party && security::signing_in(page) {
+            return Verdict::Allow;
+        }
         // A listed site that the user opened anyway needs its own files. Others stay blocked on it.
         if !req.is_third_party && address::host(page).is_some_and(|h| self.passed.borrow().contains(&h)) {
             return Verdict::Allow;
@@ -170,6 +173,10 @@ impl Shields {
         if !r.should_block() {
             return Verdict::Allow;
         }
+        // Facebook sends these logs again every second for as long as they fail. An empty answer ends that.
+        if !req.is_third_party && address::host(url).is_some_and(|h| h.ends_with(".facebook.com")) && (url.contains(".facebook.com/ajax/bz?") || url.contains(".facebook.com/ajax/qm/")) {
+            return Verdict::Replace("text/plain".into(), vec![]);
+        }
         r.redirect.as_deref().and_then(decode_data_url).map_or(Verdict::Block, |(m, b)| Verdict::Replace(m, b))
     }
 
@@ -177,7 +184,7 @@ impl Shields {
     /// to report the names it finds, which are then for `generic_script`.
     pub fn page_script(&self, doc: &str, page: &str, send: &str) -> Option<String> {
         let engine = self.engine.borrow();
-        let engine = engine.as_ref().filter(|_| self.enabled_for(page) && address::host(doc).is_some())?;
+        let engine = engine.as_ref().filter(|_| self.enabled_for(page) && address::host(doc).is_some() && !security::signing_in(doc))?;
         let r = engine.url_cosmetic_resources(doc);
         let (mut hide, mut styles) = (String::new(), String::new());
         let mut special: Vec<[String; 3]> = vec![];
@@ -218,7 +225,7 @@ impl Shields {
 
     /// The same for a frame in `page`, such as an embedded player. Whether the shield is on goes by the page.
     pub fn frame_early_script(&self, doc: &str, page: &str) -> Option<Rc<str>> {
-        if !self.enabled_for(page) {
+        if !self.enabled_for(page) || security::signing_in(doc) {
             return None;
         }
         self.disarm(doc)

@@ -76,6 +76,24 @@ pub fn sign_in(url: &str) -> bool {
     url.starts_with("https://") && address::host(url).is_some_and(|h| SIGN_IN.contains(&h.as_str()))
 }
 
+/// A step of signing in to one of the sites whose own pages the block lists change the most. These steps show no ads,
+/// and what they send and wait for has to arrive.
+pub fn signing_in(url: &str) -> bool {
+    let of = |h: &str| ["facebook.com", "messenger.com", "instagram.com", "threads.com", "meta.com"].iter().any(|s| h.strip_suffix(s).is_some_and(|r| r.is_empty() || r.ends_with('.')));
+    if !url.starts_with("https://") || !address::host(url).is_some_and(|h| of(&h)) {
+        return false;
+    }
+    let path = url["https://".len()..].split(['?', '#']).next().unwrap_or("").split_once('/').map_or("", |p| p.1);
+    ["login", "login.php", "checkpoint", "two_step_verification", "two_factor", "auth_platform", "recover", "challenge"].contains(&path.split('/').next().unwrap_or(""))
+        || path.starts_with("accounts/login") || path.starts_with("accounts/two_factor") || path.starts_with("accounts/onetap")
+}
+
+/// A page that may be waiting for the user to approve a sign-in on their phone.
+pub fn awaits_approval(url: &str) -> bool {
+    signing_in(url) || url.starts_with("https://") && address::host(url).is_some_and(|h|
+        ["accounts.google.com", "login.microsoftonline.com", "login.live.com", "appleid.apple.com", "id.twitch.tv", "login.yahoo.com"].contains(&h.as_str()))
+}
+
 /// On this PC or the home network, where HTTPS is rarely available.
 fn local(host: &str) -> bool {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -189,6 +207,14 @@ mod tests {
     #[test]
     fn own_and_sign_in_addresses() {
         assert!(own("ember:settings") && own(" EMBER:x") && !own("https://ember:1/") && !own("embér:x") && !own(""));
+        for yes in ["https://www.facebook.com/two_step_verification/two_factor/?encrypted_context=x", "https://m.facebook.com/login.php", "https://www.facebook.com/checkpoint/?next",
+            "https://facebook.com/login", "https://www.instagram.com/accounts/login/"] {
+            assert!(signing_in(yes) && awaits_approval(yes), "{yes}");
+        }
+        for no in ["https://www.facebook.com/", "https://www.facebook.com/loginfans", "https://www.facebook.com/?u=/login/", "http://www.facebook.com/login/", "https://notfacebook.com/login/",
+            "https://www.facebook.com.ads.test/login/", "https://ads.test/login/", "https://ads.test\\www.facebook.com/login/"] {
+            assert!(!signing_in(no) && !awaits_approval(no), "{no}");
+        }
         assert!(sign_in("https://accounts.google.com/o/oauth2/auth?x"));
         assert!(!sign_in("http://accounts.google.com/") && !sign_in("https://accounts.google.com.ads.test/") && !sign_in("https://ads.test/?accounts.google.com"));
     }

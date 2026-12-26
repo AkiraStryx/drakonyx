@@ -37,7 +37,7 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 - Emptying a tab doesn't sign you out: Ember keeps the site's session cookies and what it stored for that tab, and puts both back. If tabs are reopened at the next start, session cookies are kept until then in `signin.dat`, encrypted by Windows for your account. They are never kept for private tabs, and clearing browsing data deletes them.
 - While the window is minimised, the front tab is suspended too, and all of it goes sooner: pages after 10 seconds, and the memory of background tabs after a minute.
 - The animated logo on new tabs is drawn without the web engine. It moves only while Ember is the program in use, and rests after 2 minutes without a key or the mouse. It stays still if Windows' "Animation effects" setting is off.
-- Tabs that are playing sound, sending a file or downloading are left alone. A tab you muted may sleep, unless it can be a call. Tabs you have typed in, and private tabs, are never unloaded.
+- Tabs that are playing sound, sending a file or downloading are left alone, and for 10 minutes so are sign-in pages that may wait for an approval on your phone. A tab you muted may sleep, unless it can be a call. Tabs you have typed in, and private tabs, are never unloaded.
 - Restored tabs load only when you open them. Blank tabs use no engine at all.
 - Tabs on the same site share a process.
 
