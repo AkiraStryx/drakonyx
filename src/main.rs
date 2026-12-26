@@ -5,6 +5,7 @@ mod app;
 mod autoplay;
 mod bookmarks;
 mod chromium;
+mod crx;
 mod detour;
 mod dialog;
 mod dust;

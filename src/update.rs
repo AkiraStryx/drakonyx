@@ -204,6 +204,11 @@ pub fn stop() {
     TURN.fetch_add(1, SeqCst);
 }
 
+/// To notice a call of `stop` during another kind of download.
+pub fn turn() -> u64 {
+    TURN.load(SeqCst)
+}
+
 /// Held by whatever changes the files of an update.
 static BUSY: Mutex<()> = Mutex::new(());
 
@@ -280,8 +285,8 @@ fn download(dir: &Path, source: &Source, proxy: Option<u16>, manual: bool, send:
     record.save(dir).map_err(|_| DISK.into())
 }
 
-/// Like the block lists, this uses the curl that is part of Windows.
-fn curl(url: &str, proxy: Option<u16>, to: &Path, limit: u64) -> Command {
+/// Like the block lists, this uses the curl that is part of Windows. `more`: options for it.
+pub fn curl(url: &str, proxy: Option<u16>, to: &Path, limit: u64, more: &[&str]) -> Command {
     let mut c = Command::new(shields::curl());
     c.args(["-q", "--fail", "--silent", "--globoff", "--max-time", "1800", "--connect-timeout", "20", "--speed-limit", "500", "--speed-time", "60"]);
     if is_local(url) {
@@ -293,7 +298,7 @@ fn curl(url: &str, proxy: Option<u16>, to: &Path, limit: u64) -> Command {
     if let Some(p) = proxy {
         c.args(["--proxy", &format!("socks5h://127.0.0.1:{p}"), "--noproxy", ""]);
     }
-    c.arg("-o").arg(to).arg("--").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
+    c.args(more).arg("-o").arg(to).arg("--").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
     c
 }
 
@@ -303,7 +308,7 @@ fn fetch(turn: u64, url: &str, proxy: Option<u16>, to: &Path, limit: u64, progre
     if stopped() {
         return Err(OFFLINE.into());
     }
-    let mut child = curl(url, proxy, to, limit).spawn().map_err(|_| "Windows could not start curl, which downloads updates.")?;
+    let mut child = curl(url, proxy, to, limit, &[]).spawn().map_err(|_| "Windows could not start curl, which downloads updates.")?;
     loop {
         let size = fs::metadata(to).map_or(0, |m| m.len());
         // The server may not say beforehand how much it sends.
@@ -752,7 +757,7 @@ mod tests {
 
     #[test]
     fn curl_keeps_to_https_and_the_proxy() {
-        let args = |url, proxy| curl(url, proxy, Path::new("x"), 5).get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+        let args = |url, proxy| curl(url, proxy, Path::new("x"), 5, &[]).get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
         let real = args("https://a.test/x", Some(7));
         assert!(real.contains("--proto =https --proto-redir =https") && real.contains("--proxy socks5h://127.0.0.1:7 --noproxy ") && real.contains("--max-filesize 5"), "{real}");
         assert!(!args("https://a.test/x", None).contains("proxy"));
