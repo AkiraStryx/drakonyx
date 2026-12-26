@@ -58,6 +58,11 @@ pub struct State {
     pub block_popups: bool,
     /// Sites that may open windows by themselves.
     pub popup_sites: BTreeSet<String>,
+    /// Whether videos may start by themselves: one of the rules in autoplay.rs, and the sites where they always may.
+    pub autoplay: u8,
+    pub autoplay_sites: BTreeSet<String>,
+    /// The web engine's own tracking protection at its highest level.
+    pub strict_tracking: bool,
     /// Open the tabs from last time. Pinned ones always come back.
     pub restore_tabs: bool,
     /// Install a downloaded update before Ember opens.
@@ -118,6 +123,9 @@ impl Default for State {
             block_ads: true,
             block_popups: true,
             popup_sites: BTreeSet::new(),
+            autoplay: crate::autoplay::ALLOW,
+            autoplay_sites: BTreeSet::new(),
+            strict_tracking: false,
             restore_tabs: true,
             auto_update: true,
             bookmarks: vec![],
@@ -261,5 +269,14 @@ mod tests {
         assert_eq!(with(crate::address::ENGINES[1].1), crate::address::ENGINES[1].1);
         assert_eq!(with("https://mine.test/?q="), "https://mine.test/?q=");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_files_from_before_a_setting() {
+        let old: State = serde_json::from_str(r#"{"popup_sites":["a.com"],"theme":2}"#).unwrap();
+        assert!(old.theme == 2 && old.popup_sites.contains("a.com") && old.autoplay == crate::autoplay::ALLOW && old.autoplay_sites.is_empty() && !old.strict_tracking);
+        let new = State { autoplay: crate::autoplay::NEVER, autoplay_sites: ["b.com".to_string()].into(), strict_tracking: true, ..old };
+        let again: State = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
+        assert!(again.autoplay == crate::autoplay::NEVER && again.autoplay_sites.contains("b.com") && again.strict_tracking);
     }
 }

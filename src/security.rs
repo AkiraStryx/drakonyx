@@ -1,6 +1,6 @@
 //! Rules for safer addresses: HTTPS wherever possible, and no tracking codes in links.
 
-use crate::address;
+use crate::{address, autoplay};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashSet}, net::IpAddr};
 
 /// The switches that web pages are checked against.
@@ -16,6 +16,9 @@ pub struct Guard {
     /// Pages may open windows only after a click, except on the sites that may always.
     pub block_popups: Cell<bool>,
     pub popup_sites: RefCell<BTreeSet<String>>,
+    /// Whether videos may start by themselves (see autoplay.rs), except on the sites where they always may.
+    pub autoplay: Cell<u8>,
+    pub autoplay_sites: RefCell<BTreeSet<String>>,
     /// Pages get slightly changed answers about this PC.
     pub disguise: Cell<bool>,
 }
@@ -24,6 +27,10 @@ impl Guard {
     /// The page may open windows as it likes.
     pub fn free(&self, page: &str) -> bool {
         !self.block_popups.get() || address::host(page).is_some_and(|h| self.popup_sites.borrow().contains(&h))
+    }
+    /// The rule for videos on this page.
+    pub fn autoplay_on(&self, page: &str) -> u8 {
+        if address::host(page).is_some_and(|h| self.autoplay_sites.borrow().contains(&h)) { autoplay::ALLOW } else { self.autoplay.get() }
     }
 }
 
@@ -150,6 +157,15 @@ pub fn cleaned(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lets_videos_start_where_the_user_wants() {
+        let g = Guard::default();
+        assert_eq!(g.autoplay_on("https://a.com/x"), autoplay::ALLOW);
+        g.autoplay.set(autoplay::NEVER);
+        g.autoplay_sites.borrow_mut().insert("a.com".into());
+        assert!(g.autoplay_on("https://a.com/x") == autoplay::ALLOW && g.autoplay_on("https://b.com/?a.com") == autoplay::NEVER && g.autoplay_on("about:blank") == autoplay::NEVER);
+    }
 
     #[test]
     fn upgrades_public_sites_only() {

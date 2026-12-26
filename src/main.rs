@@ -2,6 +2,7 @@
 
 mod address;
 mod app;
+mod autoplay;
 mod bookmarks;
 mod chromium;
 mod dialog;

@@ -81,6 +81,8 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 
 - **Block lists** adds lists for cookie notices, annoyances, malware and other languages, any list by its address, or your own rules. They block parts of pages, and a page that is on a list itself is replaced by a warning, which you can click through. SmartScreen also checks for bad sites. Not everything is caught: connections of the WebSocket kind, "sponsored" articles, and trackers disguised as part of the site can get through.
 - **Hide this PC from fingerprinting** gives sites slightly changed answers about graphics, sound and hardware. It makes tracking harder, not impossible, and background scripts of a page still see the real values. Turning the shield off for a site turns it off there.
+- **Videos that start by themselves** can be allowed, allowed only without sound, or stopped until you click play. The shield menu leaves a site out. It doesn't cover sound that a page computes itself, as some games do.
+- **Tracking protection by the web engine** works next to Ember's own blocker. Strict stops more, but some sites and sign-ins may stop working.
 - **Clear browsing data on exit** deletes cookies, site data, cached files and history. Bookmarks, passwords and open tabs stay.
 
 - **Secure connections:** an `http://` address is opened with HTTPS instead. If the site doesn't offer it, Ember asks before opening it, and a warning sign shows in the address bar. Agreeing to that lasts until you close Ember. Devices on the home network are left alone. Addresses with their own port number (`http://site.com:8080`) and forms sent to an `http://` address are not switched, and only the warning sign tells you. Switch it off under "Security" in the menu.

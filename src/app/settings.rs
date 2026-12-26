@@ -27,7 +27,7 @@ pub(super) const SECTIONS: &[(&str, &str)] = &[
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Choice {
     // One of several values: see `values`.
-    Engine, Theme, Unload, Memory, Cpu, Network,
+    Engine, Theme, Unload, Memory, Cpu, Network, Autoplay, Tracking,
     // Lists and actions: see `App::choose`.
     Import, AdSites, PopUpSites, Lists, Refuse, Vpn, Workspaces, AddToSidebar, RemoveFromSidebar,
 }
@@ -40,6 +40,10 @@ fn values(s: &State, c: Choice) -> Vec<(String, Cmd, bool)> {
         Choice::Theme => ui::THEMES.iter().enumerate().map(|(i, t)| (t.name.to_string(), Cmd::Theme(i), s.theme == i)).collect(),
         Choice::Unload => [("After 1 minute", 60), ("After 5 minutes", 300), ("After 15 minutes", 900), ("After 1 hour", 3600), ("Never", 0)]
             .map(|(name, secs)| (name.to_string(), Cmd::UnloadAfter(secs), s.discard_secs == secs)).into(),
+        Choice::Autoplay => [("Allow", autoplay::ALLOW), ("Only without sound", autoplay::QUIET), ("Never", autoplay::NEVER)]
+            .map(|(name, rule)| (name.to_string(), Cmd::Autoplay(rule), s.autoplay == rule)).into(),
+        Choice::Tracking => [("Standard", false), ("Strict", true)]
+            .map(|(name, strict)| (name.to_string(), Cmd::StrictTracking(strict), s.strict_tracking == strict)).into(),
         Choice::Memory => {
             let all = limits::total_memory() >> 20;
             let sizes = [1u64, 2, 3, 4, 6, 8, 12, 16].into_iter().map(|gb| gb * 1024).filter(|mb| *mb < all || *mb == s.ram_limit);
@@ -89,6 +93,11 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         on(s.https), Item::Do(Cmd::Https));
     add(PRIVACY, "\u{E928}", "Hide this PC from fingerprinting", "Sites get slightly changed answers about your graphics, sound and hardware. You are harder to recognise, but not invisible.",
         on(s.disguise), Item::Do(Cmd::Disguise));
+    add(PRIVACY, "\u{E83D}", "Tracking protection by the web engine", "Also in private tabs. Strict stops more trackers, but some sites and sign-ins may stop working.",
+        now(Choice::Tracking), Item::Choose(Choice::Tracking));
+    let free = match s.autoplay_sites.len() { 0 => "The shield menu can leave a site out.".into(), n => format!("They always may on {}, as you chose.", count(n, "site")) };
+    add(PRIVACY, "\u{E768}", "Videos that start by themselves", &format!("Whether videos and music may play before you click. {free}"),
+        now(Choice::Autoplay), Item::Choose(Choice::Autoplay));
     add(PRIVACY, "\u{E7E8}", "Clear browsing data on exit", "Deletes history, cookies and stored files each time you close Ember. You have to sign in to websites again.",
         on(s.clear_on_exit), Item::Do(Cmd::ClearOnExit));
     add(PRIVACY, "\u{E74D}", "Delete browsing data", "Deletes history, cookies and stored files now, and signs you out of websites. Bookmarks and passwords stay.",
@@ -204,7 +213,7 @@ impl App {
             let line = || unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
             let note = |text: &str| unsafe { let _ = AppendMenuW(menu, MF_GRAYED, 0, &HSTRING::from(text)); };
             match c {
-                Choice::Engine | Choice::Theme | Choice::Unload | Choice::Memory | Choice::Cpu | Choice::Network => {
+                Choice::Engine | Choice::Theme | Choice::Unload | Choice::Memory | Choice::Cpu | Choice::Network | Choice::Autoplay | Choice::Tracking => {
                     for (name, cmd, now) in values(s, c) {
                         item(menu, &name, cmd, now);
                     }
@@ -265,7 +274,7 @@ impl App {
 mod tests {
     use super::*;
 
-    const ONE_OF: [Choice; 6] = [Choice::Engine, Choice::Theme, Choice::Unload, Choice::Memory, Choice::Cpu, Choice::Network];
+    const ONE_OF: [Choice; 8] = [Choice::Engine, Choice::Theme, Choice::Unload, Choice::Memory, Choice::Cpu, Choice::Network, Choice::Autoplay, Choice::Tracking];
 
     #[test]
     fn settings_follow_the_sections() {
@@ -298,6 +307,9 @@ mod tests {
         s.refused.insert(1);
         s.cpu_limit = 31; // set by hand in the file
         assert!(shown(&s, "Refuse on every site") == is("2 things") && shown(&s, "CPU limit") == is("Other"));
+        assert!(shown(&s, "Videos that start by themselves") == is("Allow") && shown(&s, "Tracking protection by the web engine") == is("Standard"));
+        (s.autoplay, s.strict_tracking) = (autoplay::QUIET, true);
+        assert!(shown(&s, "Videos that start by themselves") == is("Only without sound") && shown(&s, "Tracking protection by the web engine") == is("Strict"));
         s.side_apps.clear();
         assert!(rows(&s, true, "Off", &Update::Idle).iter().all(|r| r.1.title != "Remove from the sidebar"));
     }

@@ -4,7 +4,7 @@ mod extras;
 mod page;
 mod settings;
 
-use crate::{signin, update::{self, Status as Update}, address, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
+use crate::{signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -57,6 +57,7 @@ pub enum Cmd {
     CheckUpdate, UpdatePage, InstallUpdate, AutoUpdate,
     Settings, Pin(u32), Unpin(u32),
     /// Block ads and trackers everywhere; block pop-ups everywhere, or on the active tab's site.
+    Autoplay(u8), AutoplayHere, StrictTracking(bool),
     BlockAds, BlockPopUps, PopUpsHere, OpenPopUp(usize), ForgetPopUpSite(usize), ShieldsBackOn(usize),
     RestoreTabs, Find, SaveAs, DevTools, CopyLink, OpenDownloads,
     /// 1 larger, -1 smaller, 0 back to 100%.
@@ -615,6 +616,8 @@ pub fn run() -> Result<()> {
         guard.disguise.set(state.disguise);
         guard.block_popups.set(state.block_popups);
         guard.popup_sites.borrow_mut().clone_from(&state.popup_sites);
+        guard.autoplay.set(state.autoplay);
+        guard.autoplay_sites.borrow_mut().clone_from(&state.autoplay_sites);
         guard.logins.set(state.offer_passwords);
         guard.refused.borrow_mut().clone_from(&state.refused);
         let maximized = state.maximized;
@@ -2076,6 +2079,7 @@ impl App {
                     self.sweep = n;
                     self.sweeping = Some(Instant::now() + Duration::from_secs(15));
                 }
+                let _ = live.protect(self.state.strict_tracking);
                 // Opens its page once `Ev::Ready` arrives.
                 if t.muted {
                     tools::mute(&live.view, true);

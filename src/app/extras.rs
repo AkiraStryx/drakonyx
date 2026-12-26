@@ -905,6 +905,9 @@ impl App {
             if self.state.block_popups {
                 item(menu, "Block pop-ups on this site", Cmd::PopUpsHere, !self.guard.popup_sites.borrow().contains(&h));
             }
+            if self.state.autoplay != autoplay::ALLOW {
+                item(menu, "Let videos start by themselves on this site", Cmd::AutoplayHere, self.guard.autoplay_sites.borrow().contains(&h));
+            }
             if pop_ups > 0 {
                 sub(menu, "Open a blocked pop-up", |m| self.fill_blocked(m, item));
             }
@@ -1364,6 +1367,27 @@ impl App {
                     if allow { self.state.popup_sites.insert(h); } else { self.state.popup_sites.remove(&h); }
                 }
             },
+            Cmd::Autoplay(rule) => {
+                self.state.autoplay = rule;
+                self.guard.autoplay.set(rule); // for pages opened from now on
+            }
+            Cmd::AutoplayHere => if let Some(h) = self.site() {
+                let allow = !self.guard.autoplay_sites.borrow().contains(&h);
+                if allow { self.guard.autoplay_sites.borrow_mut().insert(h.clone()); } else { self.guard.autoplay_sites.borrow_mut().remove(&h); }
+                if !self.tabs[self.active].private {
+                    if allow { self.state.autoplay_sites.insert(h); } else { self.state.autoplay_sites.remove(&h); }
+                }
+                let t = &self.tabs[self.active];
+                if let Some(l) = t.live() {
+                    web::reload_with_rules(l, &t.shared, &self.shields, &self.guard);
+                }
+            },
+            Cmd::StrictTracking(strict) => {
+                self.state.strict_tracking = strict;
+                for l in self.tabs.iter().filter_map(Tab::live) { // private tabs have a profile of their own
+                    let _ = l.protect(strict);
+                }
+            }
             Cmd::OpenPopUp(n) => {
                 let t = &self.tabs[self.active];
                 let url = t.shared.popups.borrow().get(n).cloned();
