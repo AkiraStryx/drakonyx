@@ -1,0 +1,109 @@
+//! A small window that asks for one line of text.
+
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::{Foundation::*, UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*}};
+
+const FIELD: i32 = 100;
+
+struct Ask {
+    initial: HSTRING,
+    answer: Option<String>,
+    /// Tests close the window before it is ever shown.
+    unseen: bool,
+}
+
+/// Shows `label` above a text box. `None` if it is cancelled. `secret` hides what is typed.
+pub fn ask(owner: HWND, title: &str, label: &str, initial: &str, secret: bool) -> Option<String> {
+    show(Some(owner), title, label, secret, Ask { initial: initial.into(), answer: None, unseen: false })
+}
+
+fn show(owner: Option<HWND>, title: &str, label: &str, secret: bool, mut ask: Ask) -> Option<String> {
+    let lines = 9 * label.lines().count().max(1) as i16;
+    let top = 12 + lines;
+    let mut t: Vec<u16> = vec![];
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WINDOW_STYLE((DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32);
+    header(&mut t, style, [0, 0, 240, top + 42], None);
+    t.splice(4..4, [4]); // how many parts
+    t.extend([0, 0]); // no menu, the usual window class
+    text(&mut t, title);
+    t.push(9);
+    text(&mut t, "Segoe UI");
+    let field = WS_BORDER | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 }) as u32);
+    let button = |s: i32| WS_TABSTOP | WINDOW_STYLE(s as u32);
+    part(&mut t, 0x82, WINDOW_STYLE(0x80), [8, 7, 224, lines + 2], u16::MAX, label); // 0x80: & is an ordinary character
+    part(&mut t, 0x81, field, [8, top, 224, 14], FIELD as u16, "");
+    part(&mut t, 0x80, button(BS_DEFPUSHBUTTON), [126, top + 22, 50, 14], IDOK.0 as u16, "OK");
+    part(&mut t, 0x80, button(BS_PUSHBUTTON), [182, top + 22, 50, 14], IDCANCEL.0 as u16, "Cancel");
+    // The template has to start on a multiple of four bytes.
+    let aligned: Vec<u32> = t.chunks(2).map(|c| c[0] as u32 | (*c.get(1).unwrap_or(&0) as u32) << 16).collect();
+    unsafe {
+        DialogBoxIndirectParamW(None, aligned.as_ptr() as *const DLGTEMPLATE, owner, Some(proc), LPARAM(&mut ask as *mut _ as isize));
+    }
+    ask.answer
+}
+
+fn header(t: &mut Vec<u16>, style: WINDOW_STYLE, at: [i16; 4], id: Option<u16>) {
+    t.extend([style.0 as u16, (style.0 >> 16) as u16, 0, 0]);
+    t.extend(at.map(|v| v as u16));
+    t.extend(id);
+}
+fn text(t: &mut Vec<u16>, s: &str) {
+    t.extend(s.encode_utf16().chain([0]));
+}
+fn part(t: &mut Vec<u16>, class: u16, style: WINDOW_STYLE, at: [i16; 4], id: u16, label: &str) {
+    if t.len() % 2 == 1 {
+        t.push(0);
+    }
+    header(t, style | WS_CHILD | WS_VISIBLE, at, Some(id));
+    t.extend([0xffff, class]);
+    text(t, label);
+    t.push(0);
+}
+
+unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    const STATE: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(16); // DWLP_USER
+    match msg {
+        WM_INITDIALOG => {
+            SetWindowLongPtrW(w, STATE, lp.0);
+            let ask = &mut *(lp.0 as *mut Ask);
+            if let Ok(f) = GetDlgItem(Some(w), FIELD) {
+                let _ = SetWindowTextW(f, PCWSTR(ask.initial.as_ptr()));
+                let _ = SetFocus(Some(f));
+                SendMessageW(f, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            if ask.unseen {
+                SendMessageW(w, WM_COMMAND, Some(WPARAM(IDOK.0 as usize)), None);
+            }
+            0 // the focus is already set
+        }
+        WM_COMMAND if [IDOK.0, IDCANCEL.0].contains(&((wp.0 & 0xffff) as i32)) => {
+            let ask = &mut *(GetWindowLongPtrW(w, STATE) as *mut Ask);
+            if (wp.0 & 0xffff) as i32 == IDOK.0 {
+                let mut buf = [0u16; 1024];
+                let n = GetDlgItemTextW(w, FIELD, &mut buf) as usize;
+                ask.answer = Some(String::from_utf16_lossy(&buf[..n]).trim().to_string());
+            }
+            let _ = EndDialog(w, 0);
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Asks whether to go ahead. The safe answer is the default.
+pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
+    unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from(title), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_without_being_seen() {
+        for (label, text) in [("Name:", "Work & play"), ("One\nTwo lines:", "")] {
+            let ask = Ask { initial: text.into(), answer: None, unseen: true };
+            assert_eq!(show(None, "Odd", label, label.len() > 6, ask).as_deref(), Some(text));
+        }
+    }
+}

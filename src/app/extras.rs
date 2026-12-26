@@ -1,0 +1,1629 @@
+//! Groups, workspaces, split view, the sidebar, page tools, limits and saved passwords.
+
+use super::*;
+use std::time::SystemTime;
+use windows::Win32::{Foundation::HANDLE, System::{DataExchange::*, Memory::*}, UI::Controls::Dialogs::*};
+
+/// Sites offered for the sidebar.
+const SIDE_APPS: &[(&str, &str)] = &[
+    ("Discord", "https://discord.com/app"), ("WhatsApp", "https://web.whatsapp.com/"), ("Telegram", "https://web.telegram.org/"), ("Messenger", "https://www.messenger.com/"),
+    ("Twitch", "https://www.twitch.tv/"), ("YouTube", "https://www.youtube.com/"), ("TikTok", "https://www.tiktok.com/"), ("Instagram", "https://www.instagram.com/"), ("X", "https://x.com/"), ("Reddit", "https://www.reddit.com/"),
+    ("YouTube Music", "https://music.youtube.com/"), ("Spotify", "https://open.spotify.com/"), ("Apple Music", "https://music.apple.com/"), ("SoundCloud", "https://soundcloud.com/"),
+    ("Claude", "https://claude.ai/"), ("ChatGPT", "https://chatgpt.com/"), ("Gemini", "https://gemini.google.com/"),
+];
+const VOLUME: u32 = 40;
+/// How long a copied password stays on the clipboard.
+const ON_CLIPBOARD: Duration = Duration::from_secs(60);
+
+type Items<'a> = &'a mut dyn FnMut(HMENU, &str, Cmd, bool);
+
+pub fn changed_at(file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+}
+
+fn line(menu: HMENU) {
+    unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); }
+}
+fn note(menu: HMENU, text: &str) {
+    unsafe { let _ = AppendMenuW(menu, MF_GRAYED, 0, &HSTRING::from(text)); }
+}
+/// A submenu. Names from the user may hold characters that mean something in menus.
+fn sub(menu: HMENU, text: &str, fill: impl FnOnce(HMENU)) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        fill(m);
+        let _ = AppendMenuW(menu, MF_POPUP, m.0 as usize, &HSTRING::from(text.replace('&', "&&").replace('\t', " ")));
+    }
+}
+
+/// Puts the members of each group next to each other, where its first one is.
+fn arranged(groups: &[Option<u32>]) -> Vec<usize> {
+    let mut order: Vec<usize> = vec![];
+    for (i, g) in groups.iter().enumerate() {
+        let last = g.and_then(|g| order.iter().rposition(|&o| groups[o] == Some(g)));
+        order.insert(last.map_or(order.len(), |l| l + 1), i);
+    }
+    order
+}
+
+impl App {
+    /// The tabs of this workspace, in the order of the strip.
+    pub(super) fn strip(&self) -> Vec<usize> {
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].side.is_none() && self.tabs[i].workspace == self.state.workspace).collect()
+    }
+    /// The tab behind an entry of the strip as it was drawn.
+    pub(super) fn from_strip(&self, i: usize) -> Option<usize> {
+        self.index(*self.strip_shown.get(i)?)
+    }
+    /// The tab shown next to the active one.
+    pub(super) fn partner(&self) -> Option<u32> {
+        let (a, b) = self.split?;
+        let active = self.tabs.get(self.active)?.id;
+        if active == a { Some(b) } else if active == b { Some(a) } else { None }
+    }
+
+    pub(super) fn sound(&self, s: Sound) {
+        if self.state.sounds {
+            sounds::play(s, VOLUME);
+        }
+    }
+
+    /// Copies everything that decides where things go into the view.
+    pub(super) fn shape(&mut self) {
+        let strip = self.strip();
+        self.strip_shown = strip.iter().map(|&i| self.tabs[i].id).collect();
+        self.groups_shown = self.state.groups.iter().map(|g| g.id).collect();
+        let t = &self.tabs[self.active];
+        let private = t.private;
+        let partner = self.partner().and_then(|p| self.index(p));
+        // Asked before the view is borrowed, in case the engine lets a message through meanwhile.
+        let playing: Vec<bool> = self.tabs.iter().map(|t| t.live().is_some_and(Live::playing_audio)).collect();
+        let open = self.side_open.and_then(|s| self.index(s));
+        VIEW.with_borrow_mut(|v| {
+            let Some(v) = v else { return };
+            v.tabs = strip.iter().map(|&i| {
+                let t = &self.tabs[i];
+                TabView {
+                    title: title(t),
+                    icon: t.icon.clone(),
+                    private: t.private,
+                    loading: t.loading,
+                    asleep: t.asleep || matches!(t.content, Content::Empty) && !t.url.is_empty() && !address::is_own_page(&t.url),
+                    muted: t.muted,
+                    playing: playing[i],
+                    pinned: t.pinned,
+                    group: t.group.and_then(|g| self.state.groups.iter().position(|o| o.id == g)),
+                }
+            }).collect();
+            v.active = strip.iter().position(|&i| i == self.active).unwrap_or(0);
+            v.partner = partner.and_then(|p| strip.iter().position(|&i| i == p));
+            v.split = self.split.filter(|_| partner.is_some()).map(|(left, _)| left == t.id);
+            v.partner_blank = partner.map(|p| &self.tabs[p]).filter(|p| p.live().is_none()).map(|p| if p.loading { (String::new(), String::new()) }
+                else { (title(p), "Click here to use this side".into()) });
+            v.groups = self.state.groups.iter().map(|g| GroupView { name: g.name.clone(), color: g.color, collapsed: g.collapsed }).collect();
+            v.vertical = self.state.vertical_tabs;
+            v.workspace = (self.state.workspaces.len() > 1).then(|| self.state.workspaces[self.state.workspace].clone());
+            v.side_on = self.state.sidebar;
+            v.side_open = open.map(|o| self.side_name(&self.tabs[o]));
+            v.side_blank = open.map(|o| &self.tabs[o]).filter(|o| o.live().is_none())
+                .map(|o| if o.crashed { "This page stopped working" } else { "Loading…" }.into());
+            v.side = if self.state.sidebar { &self.state.side_apps[..] } else { &[] }.iter().map(|a| {
+                let at = self.tabs.iter().position(|t| t.side.as_ref() == Some(&a.url));
+                let page = at.map(|i| &self.tabs[i]);
+                SideView {
+                    name: a.name.clone(),
+                    glyph: "",
+                    color: ui::GROUP_COLORS[a.name.bytes().map(usize::from).sum::<usize>() % ui::GROUP_COLORS.len()].1,
+                    icon: self.icons.get(&a.url),
+                    open: page.is_some_and(|p| Some(p.id) == self.side_open),
+                    live: page.is_some_and(|p| p.live().is_some()),
+                    playing: at.is_some_and(|i| playing[i]),
+                }
+            }).collect();
+            v.dials = if self.state.speed_dial && !private {
+                self.state.dials.iter().map(|d| DialView { title: d.title.clone(), icon: self.icons.get(&d.url) }).collect()
+            } else { vec![] };
+            v.dial_add = self.state.speed_dial && !private;
+            v.key = t.live().is_some() && !self.vault.for_page(&t.url).is_empty();
+        });
+    }
+
+    fn side_name(&self, t: &Tab) -> String {
+        self.state.side_apps.iter().find(|a| Some(&a.url) == t.side.as_ref()).map_or_else(|| title(t), |a| a.name.clone())
+    }
+
+    /// Everything whose site icon is kept.
+    pub(super) fn kept_icons(&self) -> Vec<Bookmark> {
+        let extra = self.state.dials.iter().map(|d| &d.url).chain(self.state.side_apps.iter().map(|a| &a.url));
+        self.state.bookmarks.iter().cloned().chain(extra.map(|u| Bookmark { title: String::new(), url: u.clone(), folder: vec![] })).collect()
+    }
+
+    pub(super) fn set_group(&mut self, id: u32, group: Option<u32>) {
+        self.with(id, |t| {
+            t.group = group;
+            t.pinned &= group.is_none(); // the pinned tabs are a group of their own
+        });
+        self.arrange();
+    }
+
+    fn pin(&mut self, id: u32, on: bool) {
+        self.with(id, |t| {
+            t.pinned = on;
+            t.group = t.group.filter(|_| !on);
+        });
+        self.arrange();
+        self.layout();
+    }
+
+    fn arrange(&mut self) {
+        let active = self.tabs[self.active].id;
+        let order = arranged(&self.tabs.iter().map(|t| t.group).collect::<Vec<_>>());
+        let (mut order, rest): (Vec<usize>, _) = order.into_iter().partition(|&i| self.tabs[i].pinned);
+        order.extend::<Vec<usize>>(rest);
+        let mut old: Vec<Option<Tab>> = self.tabs.drain(..).map(Some).collect();
+        self.tabs = order.into_iter().filter_map(|i| old[i].take()).collect();
+        self.active = self.index(active).unwrap_or(0);
+        // Closed tabs may come back to a group, but a group without any tabs is over.
+        self.state.groups.retain(|g| self.tabs.iter().any(|t| t.group == Some(g.id)));
+        self.changed = true;
+    }
+
+    pub(super) fn reopen(&mut self, i: usize) {
+        if i >= self.closed.len() {
+            return;
+        }
+        let p = self.closed.remove(i);
+        let at = self.add_tab(p.url, p.title, false);
+        let id = self.tabs[at].id;
+        self.tabs[at].workspace = p.workspace.min(self.state.workspaces.len() - 1);
+        self.set_group(id, p.group.filter(|g| self.state.groups.iter().any(|o| o.id == *g)));
+        if p.pinned {
+            self.pin(id, true);
+        }
+        if let Some(at) = self.index(id) {
+            self.activate(at);
+        }
+    }
+
+    /// The user clicked into a page. In a split view, that makes it the active tab.
+    pub(super) fn focused(&mut self, id: u32) {
+        if self.partner() == Some(id) && !self.minimized {
+            if let Some(i) = self.index(id) {
+                self.active = i;
+                self.changed = true;
+                self.last_in.insert(self.state.workspace, id);
+                self.show_address();
+                self.layout();
+                self.ask_https(id);
+            }
+        }
+    }
+
+    /// Asks now about a site without HTTPS that tried to open while it was out of sight.
+    fn ask_https(&mut self, id: u32) {
+        self.with(id, |t| if let Some(url) = t.no_https.take() { post(Ev::NoHttps { id, url }) });
+    }
+
+    /// In the panel of the sidebar, shortcuts for a page mean the page there.
+    pub(super) fn page_key(&mut self, id: u32, c: Cmd) {
+        let Some(i) = self.index(id).filter(|_| self.side_open == Some(id)) else { return self.command(c) };
+        match c {
+            Cmd::CloseTab => self.command(Cmd::PanelClose),
+            Cmd::Reload => self.command(Cmd::PanelReload),
+            Cmd::Back => self.tabs[i].go(true),
+            Cmd::Forward => self.tabs[i].go(false),
+            _ => self.command(c),
+        }
+    }
+
+    /// Entries of the speed dial that don't fit in the window.
+    pub(super) fn hidden_dials(&self) -> usize {
+        self.state.dials.len() - VIEW.with_borrow(|v| v.as_ref().map_or(0, |v| v.dials_shown())).min(self.state.dials.len())
+    }
+
+    /// The name the user types, without what would upset a menu.
+    fn ask_name(&self, title: &str, label: &str, now: &str) -> Option<String> {
+        let name = dialog::ask(self.hwnd, title, label, now, false)?;
+        Some(name.replace(char::is_control, " ").trim().chars().take(50).collect())
+    }
+
+    pub(super) fn open_panel(&mut self, id: u32) {
+        self.side_open = Some(id);
+        self.state.sidebar = true;
+        let Some(i) = self.index(id) else { return };
+        self.load(i);
+        self.layout();
+        self.ask_https(id);
+        if let Some(l) = self.tabs[i].live() {
+            unsafe { let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
+        }
+    }
+
+    fn open_workspace(&mut self, w: usize) {
+        if w >= self.state.workspaces.len() {
+            return;
+        }
+        self.state.workspace = w;
+        let last = self.last_in.get(&w).and_then(|&id| self.index(id)).filter(|&i| self.tabs[i].workspace == w && self.tabs[i].side.is_none());
+        let at = last.or(self.strip().first().copied()).unwrap_or_else(|| self.add_tab(String::new(), String::new(), false));
+        self.activate(at);
+    }
+
+    /// Moves a tab elsewhere. If it was the active one, a neighbour takes its place.
+    fn move_to_workspace(&mut self, id: u32, w: usize) {
+        let Some(i) = self.index(id).filter(|_| w < self.state.workspaces.len()) else { return };
+        if self.tabs[i].workspace == w {
+            return;
+        }
+        let was_active = i == self.active;
+        if self.split.is_some_and(|(a, b)| a == id || b == id) {
+            self.split = None;
+        }
+        let strip = self.strip();
+        let at = strip.iter().position(|&s| s == i);
+        let next = at.and_then(|p| strip.get(p + 1).or(p.checked_sub(1).and_then(|p| strip.get(p)))).map(|&n| self.tabs[n].id);
+        self.tabs[i].workspace = w;
+        self.last_in.insert(w, id);
+        self.set_group(id, None);
+        if was_active {
+            let to = next.and_then(|n| self.index(n)).unwrap_or_else(|| self.add_tab(String::new(), String::new(), false));
+            self.activate(to);
+        }
+    }
+
+    /// Makes a tab's pages dark or not, as the settings say for the site it shows.
+    pub(super) fn apply_dark(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        let want = if !self.state.dark_pages { 0 } else if address::host(&t.url).is_some_and(|h| self.state.light_sites.contains(&h)) { 2 } else { 1 };
+        if let (true, Content::Live(l)) = (t.dark != want, &t.content) {
+            tools::dark(&l.view, want == 1, want == 2);
+            t.dark = want;
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        ui::set_theme(self.state.theme, self.state.accent);
+        unsafe {
+            for (brush, color) in [(&FIELD_BRUSH, ui::field()), (&PANEL_BRUSH, ui::surface())] {
+                let _ = DeleteObject(brush.replace(CreateSolidBrush(ui::colorref(color))).into());
+            }
+            let color = ui::colorref(ui::bg());
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_CAPTION_COLOR, &color as *const _ as _, 4);
+            for e in [self.edit, self.find] {
+                let _ = InvalidateRect(Some(e), None, true);
+            }
+        }
+        dust::show(self.hwnd, None); // its background has the old colour
+        self.changed = true;
+    }
+
+    // Limits
+
+    pub(super) fn apply_limits(&mut self) {
+        if self.cpu.is_none() {
+            self.cpu = limits::CpuLimit::new();
+        }
+        let works = self.cpu.as_ref().is_some_and(|c| c.set(Some(self.state.cpu_limit).filter(|p| *p > 0)));
+        if !works && self.state.cpu_limit > 0 {
+            self.state.cpu_limit = 0;
+            alert("Windows didn't accept the CPU limit, so it is off.");
+        }
+        if let Some(v) = &self.vpn {
+            v.limit(Some(self.state.net_limit * 1024).filter(|b| *b > 0));
+        }
+    }
+
+    /// Limits the engine's new processes, and frees memory if it uses more than the user wants.
+    pub(super) fn keep_limits(&mut self) {
+        let Some(env) = self.env.as_ref().filter(|_| self.state.ram_limit > 0 || self.state.cpu_limit > 0) else { return };
+        let pids = tools::process_ids(env);
+        if let Some(c) = self.cpu.as_ref().filter(|_| self.state.cpu_limit > 0) {
+            c.hold(&pids);
+        }
+        if self.state.ram_limit == 0 || limits::memory(&pids) >> 20 <= self.state.ram_limit {
+            return;
+        }
+        // The tab that was left the longest ago goes first. A few at a time: it takes a moment to show.
+        let mut idle: Vec<(Duration, u32)> = (0..self.tabs.len()).filter(|&i| self.may_unload(i))
+            .map(|i| (self.tabs[i].left_at.elapsed(), self.tabs[i].id)).filter(|t| t.0.as_secs() >= 10).collect();
+        idle.sort_by(|a, b| b.cmp(a));
+        let mut left = 3;
+        for (_, id) in idle {
+            let Some(i) = self.index(id) else { continue };
+            match self.tabs[i].live() {
+                Some(l) if !self.tabs[i].asleep => l.prepare_sleep(id), // notes where the user was, and is unloaded next time
+                _ if left > 0 => {
+                    left -= 1;
+                    self.put_away(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_net_limit(&mut self, kb: u64) {
+        // The web engine can only be pointed at the limiter when it starts.
+        let broken = self.env_proxy.is_some_and(|p| p.0 == NOWHERE);
+        let restart = (broken || kb > 0 && self.env_proxy.is_none()) && (self.env.is_some() || self.env_pending);
+        if restart && self.tabs.iter().any(|t| t.live().is_some() && (t.private || t.shared.typed.get())) && !dialog::confirm(self.hwnd, "Network limit",
+            "Open pages will reload once to change this. Private tabs lose their data, and so does text you have typed but not sent.\n\nGo ahead?") {
+            return;
+        }
+        self.state.net_limit = kb;
+        self.changed = true;
+        if kb > 0 && self.vpn.is_none() {
+            self.vpn = start_vpn(self.hwnd);
+            self.apply_vpn();
+        }
+        self.apply_limits();
+        if restart {
+            self.restart_engine();
+        }
+    }
+
+    // Blocking
+
+    pub(super) fn reload_filters(&mut self) {
+        let target = self.hwnd.0 as isize;
+        let proxy = self.proxy().filter(|p| p.1).map(|p| p.0);
+        shields::load_in_background(&self.dir, self.state.lists.clone(), proxy, true, self.filters_to.clone(), move || unsafe {
+            let _ = PostMessageW(Some(HWND(target as _)), WM_FILTERS, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    /// Looks for a newer version. By itself, Ember asks at most every few hours.
+    fn check_update(&mut self, manual: bool) {
+        self.update_at = Instant::now() + Duration::from_secs(3600);
+        let target = self.hwnd.0 as isize;
+        update::check_in_background(&self.dir, self.proxy().filter(|p| p.1).map(|p| p.0), manual, self.updates.0.clone(), move || unsafe {
+            let _ = PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+        });
+    }
+
+    fn install_update(&mut self) {
+        let mut lost = vec![];
+        for (what, any) in [("Your private tabs will be closed.", self.tabs.iter().any(|t| t.private && !t.url.is_empty())),
+            ("Downloads that haven't finished will stop.", self.tabs.iter().any(|t| t.shared.downloads.get() > 0)),
+            ("Text you typed into pages may be lost.", self.tabs.iter().any(|t| t.live().is_some() && t.shared.typed.get()))] {
+            if any {
+                lost.push(what);
+            }
+        }
+        if !lost.is_empty() && !dialog::confirm(self.hwnd, "Update Ember", &format!("Ember will close and open again.\n\n{}\n\nUpdate now?", lost.join("\n"))) {
+            return;
+        }
+        // Tabs that would not come back by themselves.
+        let links: Vec<String> = if self.state.restore_tabs { vec![] } else {
+            self.tabs.iter().filter(|t| !t.private && !t.pinned && t.side.is_none()).map(|t| t.lasting_url().to_string()).filter(|u| setup::link(u).is_some()).collect()
+        };
+        match update::install(&self.dir, &links) {
+            Ok(()) => {
+                self.updating = true;
+                post(Ev::Close);
+            }
+            Err(e) => alert(&e),
+        }
+    }
+
+    /// Small things that are checked now and then.
+    pub(super) fn look_after(&mut self) {
+        if Instant::now() >= self.update_at {
+            self.check_update(false);
+        }
+        let now = Instant::now();
+        if self.offer.as_ref().is_some_and(|o| o.2.elapsed().as_secs() >= 5) {
+            self.offer_login(); // the site signed in without opening another page
+        }
+        if self.copied.is_some_and(|c| now >= c.1) {
+            self.forget_copied();
+        }
+        let rules = changed_at(&shields::rules_file(&self.dir));
+        if rules != self.rules_from {
+            self.rules_from = rules;
+            self.reload_filters();
+        }
+        if self.ending.is_some_and(|t| now >= t) {
+            post(Ev::Cleared(false));
+        }
+        if self.putting_back.is_some_and(|t| now >= t) {
+            post(Ev::PutBack);
+        }
+        if self.sweeping.is_some_and(|t| now >= t) {
+            post(Ev::Swept(self.sweep, false));
+        }
+    }
+
+    // Staying signed in
+
+    /// Closes a page. If the engine would go with it, what keeps the user signed in is fetched first.
+    pub(super) fn let_go(&mut self, content: Content, private: bool) {
+        let Content::Live(l) = content else { return };
+        if private || self.ending.is_some() || self.tabs.iter().any(|t| !t.private && t.live().is_some()) {
+            return;
+        }
+        tools::mute(&l.view, true);
+        unsafe {
+            let _ = l.controller.SetIsVisible(false);
+            let _ = l.view.Stop();
+        }
+        self.partings += 1;
+        let n = self.partings;
+        signin::collect(&l, move |c| post(Ev::Kept(n, c)));
+        self.parting.push((l, n));
+        // In case the engine doesn't answer.
+        unsafe { SetTimer(Some(self.hwnd), PARTING, 2500, None); }
+    }
+
+    pub(super) fn kept(&mut self, n: u32, cookies: Vec<serde_json::Value>) {
+        let Some(i) = self.parting.iter().position(|p| p.1 == n) else { return };
+        drop(self.parting.remove(i));
+        // With another page open, the engine still has them.
+        if !cookies.is_empty() && !self.state.clear_pending && !self.tabs.iter().any(|t| !t.private && t.live().is_some()) {
+            self.cookies = cookies;
+        }
+        if self.leaving && self.parting.is_empty() {
+            self.finish(false);
+        }
+    }
+
+    /// Whether what keeps the user signed in outlasts this run.
+    fn stays_signed_in(&self) -> bool {
+        (self.state.restore_tabs || self.updating) && !self.state.clear_on_exit && !self.state.clear_pending
+    }
+
+    /// Windows is shutting down: there is only a moment.
+    pub(super) fn save_signin(&mut self, found: Vec<serde_json::Value>) {
+        if self.stays_signed_in() {
+            if !found.is_empty() {
+                self.cookies = found;
+            }
+            signin::save(&self.dir, &self.cookies);
+        }
+    }
+    pub(super) fn any_page(&self) -> Option<&Live> {
+        self.tabs.iter().filter(|t| !t.private).find_map(Tab::live).filter(|_| self.stays_signed_in())
+    }
+
+    /// Returns whether to wait for `Ev::Kept` before closing.
+    pub(super) fn keep_before_exit(&mut self) -> bool {
+        if !self.stays_signed_in() || self.leaving {
+            return false;
+        }
+        self.save();
+        self.leaving = true;
+        if let Some(i) = self.tabs.iter().position(|t| !t.private && t.live().is_some()) {
+            let content = std::mem::replace(&mut self.tabs[i].content, Content::Empty);
+            for t in &mut self.tabs {
+                t.unload();
+            }
+            self.let_go(content, false);
+        }
+        unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        !self.parting.is_empty()
+    }
+
+    // Ending
+
+    pub(super) fn end_of_session(&mut self) {
+        if self.state.clear_on_exit {
+            self.history.clear();
+            self.state.clear_pending = true;
+        }
+        self.state.running = false;
+        for _ in 0..10 {
+            self.forget_copied();
+            if self.copied.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// Returns whether to wait for `Ev::Cleared` before closing.
+    pub(super) fn clear_before_exit(&mut self) -> bool {
+        self.end_of_session();
+        self.offer = None;
+        if !self.state.clear_on_exit {
+            return false;
+        }
+        let Some(keep) = self.tabs.iter().find(|t| !t.private && t.live().is_some()).map(|t| t.id) else { return false };
+        // Pages that are still open could store something again.
+        self.save();
+        self.tabs.iter_mut().filter(|t| t.id != keep).for_each(Tab::unload);
+        let Some(l) = self.index(keep).and_then(|i| self.tabs[i].live()) else { return false };
+        unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        self.ending = Some(Instant::now() + Duration::from_secs(8));
+        // The page itself has to go first, or it could store something again. `emptied` continues.
+        l.navigate("about:blank");
+        self.emptying = Some(keep);
+        true
+    }
+
+    /// A page finished loading while Ember is ending.
+    pub(super) fn emptied(&mut self, id: u32) {
+        let Some(l) = self.index(id).filter(|_| self.emptying == Some(id)).and_then(|i| self.tabs[i].live()) else { return };
+        if l.source() == "about:blank" {
+            // If it doesn't work, it is done before the next page opens.
+            if l.clear_data(|ok| post(Ev::Cleared(ok))).is_err() {
+                post(Ev::Cleared(false));
+            }
+            self.emptying = None;
+        }
+    }
+
+    // Page tools
+
+    pub(super) fn keep_picture(&mut self, name: &str, png: std::result::Result<Vec<u8>, String>) {
+        let mut copied = false;
+        let saved = png.and_then(|png| {
+            copied = tools::copy_picture(&png);
+            tools::save_picture(&png, name)
+        });
+        match saved {
+            Ok(file) => {
+                let text = format!("The screenshot was {}saved as:\n\n{}\n\nOpen it now?", if copied { "copied, and " } else { "" }, file.display());
+                unsafe {
+                    if MessageBoxW(Some(self.hwnd), &HSTRING::from(text), w!("Screenshot"), MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES {
+                        ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(file.as_path()), None, None, SW_SHOWNORMAL);
+                    }
+                }
+            }
+            Err(e) if copied => alert(&format!("The screenshot was copied, but could not be saved.\n\n{e}")),
+            Err(e) => alert(&format!("The screenshot could not be made.\n\n{e}")),
+        }
+    }
+
+    // Passwords
+
+    pub(super) fn signed_in(&mut self, id: u32, login: Login) {
+        let known = self.vault.for_page(&login.origin).iter().any(|l| l.user == login.user && l.pass == login.pass);
+        // Over an open connection, others may have read it already. It isn't worth keeping.
+        if self.state.offer_passwords && !known && !self.vault.never(&login.origin) && !security::insecure(&login.origin) {
+            self.offer = Some((id, login, Instant::now()));
+        }
+    }
+
+    pub(super) fn offer_login(&mut self) {
+        let Some((_, login, _)) = self.offer.take() else { return };
+        let site = site_name(&login.origin);
+        let update = self.vault.for_page(&login.origin).iter().any(|l| l.user == login.user);
+        let who = if login.user.is_empty() { String::new() } else { format!(" for {}", login.user) };
+        let text = if update { format!("Change the saved password{who} on {site}?") } else { format!("Save the password{who} on {site}?") }
+            + "\n\nIt is encrypted for your Windows account. Choose No to never be asked for this site.";
+        match unsafe { MessageBoxW(Some(self.hwnd), &HSTRING::from(text), w!("Save password"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3) } {
+            IDYES => { self.vault.put(login); }
+            IDNO => self.vault.set_never(&login.origin),
+            _ => return,
+        }
+        self.passwords_changed();
+    }
+
+    fn passwords_changed(&mut self) {
+        self.list_version += 1;
+        if !self.vault.save(&self.dir) {
+            self.changed = true; // tried again with the next save
+        }
+    }
+
+    fn fill(&mut self, n: usize) {
+        let t = &self.tabs[self.active];
+        let Some(l) = t.live() else { return };
+        // What the engine says is on screen, not what the address bar expects.
+        let source = l.source();
+        let Some(origin) = address::origin(&source) else { return };
+        // The page may have changed while the menu was open.
+        let Some((_, user)) = self.picks.get(n).filter(|p| p.0 == origin) else { return };
+        let Some(login) = self.vault.for_page(&source).into_iter().find(|l| l.user == *user) else { return };
+        if security::insecure(&source) && !dialog::confirm(self.hwnd, "Connection not secure",
+            "The connection to this site is not encrypted, so others on the network could read this password.\n\nFill it in anyway?") {
+            return;
+        }
+        // The question may have taken a while. The script itself checks that the page is still on this site.
+        if let Some(l) = self.tabs[self.active].live() {
+            web::run(&l.view, &vault::fill_script(&login, &origin));
+        }
+        self.vault.touch(&login.origin, &login.user, history::now());
+        self.changed = true;
+        self.focus_page();
+    }
+
+    fn copy(&mut self, text: &str, secret: bool) {
+        unsafe {
+            if OpenClipboard(Some(self.hwnd)).is_err() {
+                return alert("Another program is using the clipboard. Try again.");
+            }
+            let _ = EmptyClipboard();
+            let put = |format: u32, data: &[u16]| {
+                let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2) else { return };
+                let to = GlobalLock(h) as *mut u16;
+                if !to.is_null() {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+                    let _ = GlobalUnlock(h);
+                    let _ = SetClipboardData(format, Some(HANDLE(h.0)));
+                }
+            };
+            if secret {
+                // Windows' clipboard history and cloud clipboard respect these.
+                for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("CanUploadToCloudClipboard")] {
+                    put(RegisterClipboardFormatW(name), &[0, 0]);
+                }
+            }
+            put(13, &text.encode_utf16().chain([0]).collect::<Vec<_>>()); // CF_UNICODETEXT
+            let _ = CloseClipboard();
+            self.copied = secret.then(|| (GetClipboardSequenceNumber(), Instant::now() + ON_CLIPBOARD));
+        }
+    }
+
+    /// Takes a copied password off the clipboard, unless something else was copied since.
+    fn forget_copied(&mut self) {
+        let Some((number, _)) = self.copied else { return };
+        unsafe {
+            if GetClipboardSequenceNumber() == number {
+                if OpenClipboard(Some(self.hwnd)).is_err() {
+                    return; // tried again soon
+                }
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+        }
+        self.copied = None;
+    }
+
+    fn import_passwords(&mut self) {
+        if !dialog::confirm(self.hwnd, "Import passwords", "First export your passwords from the other browser. In Brave: Settings > Autofill and passwords > Password Manager > Settings > Export passwords.\n\n\
+            That file can be read by anyone who opens it, so Ember offers to delete it afterwards.\n\nChoose the file now?") {
+            return;
+        }
+        let mut name = [0u16; 1024];
+        let mut ask = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: w!("Exported passwords (*.csv)\0*.csv\0All files\0*.*\0"),
+            lpstrFile: windows::core::PWSTR(name.as_mut_ptr()),
+            nMaxFile: name.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT,
+            ..Default::default()
+        };
+        if !unsafe { GetOpenFileNameW(&mut ask) }.as_bool() {
+            return;
+        }
+        let file = PathBuf::from(String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]));
+        let found = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|b| self.vault.import_csv(&b));
+        let o = match found {
+            Ok(o) => o,
+            Err(e) => return alert(&format!("The passwords could not be imported.\n\n{e}")),
+        };
+        self.list_version += 1;
+        if !self.vault.save(&self.dir) {
+            self.changed = true;
+            return alert("The passwords were read, but could not be saved yet. Keep the file until they are listed under Passwords after a restart.");
+        }
+        self.open_own_page(address::PASSWORDS);
+        self.refresh();
+        let mut text = format!("Imported {}.", count(o.added, "password"));
+        for (n, what) in [(o.updated, "updated"), (o.same, "already here"), (o.skipped, "skipped, because they have no web address or no password")] {
+            if n > 0 {
+                text += &format!("\n{n} {what}.");
+            }
+        }
+        text += &format!("\n\nDelete the exported file now? Anyone who opens it can read your passwords.\n\n{}", file.display());
+        if unsafe { MessageBoxW(Some(self.hwnd), &HSTRING::from(text), w!("Import passwords"), MB_YESNO | MB_ICONWARNING) } == IDYES {
+            if let Err(e) = std::fs::remove_file(&file) {
+                alert(&format!("The file could not be deleted. Please delete it yourself.\n\n{e}"));
+            }
+        }
+    }
+
+    // Menus
+
+    /// The menu under a button of the toolbar.
+    pub(super) fn menu_below(&mut self, h: Hit) {
+        let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| v.anchor(h)).unwrap_or_default());
+        self.options(h, POINT { x, y });
+    }
+
+    /// What can be done with the thing that was clicked.
+    pub(super) fn options(&mut self, h: Hit, at: POINT) {
+        match h {
+            Hit::Tab(i) | Hit::Close(i) => if let Some(i) = self.from_strip(i) {
+                self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_tab(i, menu, item));
+            },
+            Hit::Group(i) => if let Some(&g) = self.groups_shown.get(i) {
+                self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| {
+                    let Some(group) = app.state.groups.iter().find(|o| o.id == g) else { return };
+                    item(menu, "Show only the name", Cmd::Collapse(g), group.collapsed);
+                    item(menu, "Rename…", Cmd::RenameGroup(g), false);
+                    sub(menu, "Colour", |m| for (name, color) in ui::GROUP_COLORS {
+                        item(m, name, Cmd::GroupColor(g, *color), group.color == *color);
+                    });
+                    line(menu);
+                    item(menu, "Ungroup", Cmd::Ungroup(g), false);
+                    item(menu, "Close these tabs", Cmd::CloseGroup(g), false);
+                });
+            },
+            Hit::Workspace => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_workspaces(menu, item)),
+            Hit::SideAdd => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_side_apps(menu, item)),
+            Hit::Side(i) => self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
+                item(menu, "Open", Cmd::OpenSideApp(i), false);
+                item(menu, "Remove from the sidebar", Cmd::RemoveSideApp(i), false);
+                line(menu);
+                item(menu, "Show the sidebar\tCtrl+Shift+E", Cmd::Sidebar, true);
+            }),
+            Hit::Dial(index) => self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
+                item(menu, "Open in new tab", Cmd::OpenDial { index, background: true }, false);
+                item(menu, "Rename…", Cmd::RenameDial(index), false);
+                item(menu, "Remove", Cmd::RemoveDial(index), false);
+            }),
+            Hit::DialAdd => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| {
+                item(menu, "Add a website…", Cmd::AddDial, false);
+                let all = &app.state.dials;
+                let hidden = all.len() - app.hidden_dials()..all.len();
+                if !hidden.is_empty() {
+                    line(menu);
+                    for index in hidden.clone() {
+                        item(menu, &format!("Open {}", all[index].title.replace('\t', " ")), Cmd::OpenDial { index, background: false }, false);
+                    }
+                    sub(menu, "Remove", |m| for index in hidden {
+                        item(m, &all[index].title.replace('\t', " "), Cmd::RemoveDial(index), false);
+                    });
+                }
+            }),
+            Hit::Engine => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| for (i, (name, url)) in address::ENGINES.iter().enumerate() {
+                item(menu, name, Cmd::Search(i), app.state.search == *url);
+            }),
+            Hit::Shield => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_shield(menu, item)),
+            Hit::PopUps => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_pop_ups(menu, item)),
+            Hit::Key => {
+                let source = self.tabs[self.active].live().map(Live::source).unwrap_or_default();
+                let origin = address::origin(&source).unwrap_or_default();
+                self.picks = self.vault.for_page(&source).into_iter().map(|l| (origin.clone(), l.user)).collect();
+                self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| {
+                for (n, (_, user)) in app.picks.iter().enumerate() {
+                    item(menu, &if user.is_empty() { "Fill in the password".into() } else { format!("Fill in {}", user.replace('\t', " ")) }, Cmd::Fill(n), false);
+                }
+                line(menu);
+                item(menu, "All passwords", Cmd::Passwords, false);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn fill_tab(&self, i: usize, menu: HMENU, item: Items) {
+        let t = &self.tabs[i];
+        let id = t.id;
+        if self.partner().is_some() && (i == self.active || self.partner() == Some(id)) {
+            item(menu, "End split view", Cmd::Unsplit, false);
+        } else {
+            item(menu, if i == self.active { "Split view with a new tab" } else { "Show next to the active tab" }, Cmd::Split(id), false);
+        }
+        item(menu, if t.pinned { "Unpin tab" } else { "Pin tab" }, if t.pinned { Cmd::Unpin(id) } else { Cmd::Pin(id) }, false);
+        sub(menu, "Group", |m| {
+            item(m, "New group…", Cmd::NewGroup(id), false);
+            for g in self.state.groups.iter().filter(|g| self.tabs.iter().any(|o| o.group == Some(g.id) && o.workspace == t.workspace)) {
+                item(m, if g.name.is_empty() { "Unnamed group" } else { &g.name }, Cmd::JoinGroup(id, g.id), t.group == Some(g.id));
+            }
+            if t.group.is_some() {
+                line(m);
+                item(m, "Take out of its group", Cmd::LeaveGroup(id), false);
+            }
+        });
+        if self.state.workspaces.len() > 1 {
+            sub(menu, "Move to workspace", |m| for (w, name) in self.state.workspaces.iter().enumerate() {
+                item(m, name, Cmd::MoveToWorkspace(id, w), t.workspace == w);
+            });
+        }
+        line(menu);
+        item(menu, "Mute", Cmd::Mute(id), t.muted);
+        if !t.url.is_empty() {
+            item(menu, "Duplicate", Cmd::Duplicate(id), false);
+            if !t.private && !address::is_own_page(&t.url) {
+                item(menu, "Add to speed dial", Cmd::DialPage(id), self.state.dials.iter().any(|d| d.url == t.url));
+            }
+        }
+        line(menu);
+        item(menu, "Close\tCtrl+W", Cmd::Close(id), false);
+        item(menu, "Close the others", Cmd::CloseOthers(id), false);
+        item(menu, "Reopen closed tab\tCtrl+Shift+T", Cmd::Reopen, false);
+    }
+
+    /// The site of the active tab.
+    fn site(&self) -> Option<String> {
+        address::host(&self.tabs[self.active].url)
+    }
+
+    fn reload_page(&self) {
+        if let Some(l) = self.tabs[self.active].live() {
+            unsafe { let _ = l.view.Reload(); }
+        }
+    }
+
+    /// What is blocked on this site, and on all of them.
+    fn fill_shield(&self, menu: HMENU, item: Items) {
+        let t = &self.tabs[self.active];
+        if let Some(h) = self.site() {
+            let (ads, pop_ups) = (t.shared.blocked.get() as usize, t.shared.popups.borrow().len());
+            note(menu, &format!("{h}: {} and {} blocked", count(ads, "ad or tracker").replace("ad or trackers", "ads and trackers"), count(pop_ups, "pop-up")));
+            line(menu);
+            if self.state.block_ads {
+                item(menu, "Block ads and trackers on this site", Cmd::Shields, self.shields.enabled_for(&t.url));
+            }
+            if self.state.block_popups {
+                item(menu, "Block pop-ups on this site", Cmd::PopUpsHere, !self.guard.popup_sites.borrow().contains(&h));
+            }
+            if pop_ups > 0 {
+                sub(menu, "Open a blocked pop-up", |m| self.fill_blocked(m, item));
+            }
+            line(menu);
+        }
+        item(menu, "Block ads and trackers everywhere", Cmd::BlockAds, self.state.block_ads);
+        item(menu, "Block pop-ups everywhere", Cmd::BlockPopUps, self.state.block_popups);
+        line(menu);
+        item(menu, "All settings", Cmd::Settings, false);
+    }
+
+    fn fill_blocked(&self, menu: HMENU, item: Items) {
+        for (n, url) in self.tabs[self.active].shared.popups.borrow().iter().enumerate() {
+            item(menu, &format!("Open {}", history::bare(url).chars().take(60).collect::<String>()), Cmd::OpenPopUp(n), false);
+        }
+    }
+
+    fn fill_pop_ups(&self, menu: HMENU, item: Items) {
+        note(menu, "Ember blocked these pop-ups");
+        self.fill_blocked(menu, item);
+        line(menu);
+        if let Some(h) = self.site() {
+            item(menu, &format!("Always allow pop-ups from {h}"), Cmd::PopUpsHere, self.guard.popup_sites.borrow().contains(&h));
+        }
+    }
+
+    /// Everything in the main menu, from top to bottom.
+    pub(super) fn fill_main(&self, menu: HMENU, sources: &[bookmarks::Source], item: Items) {
+        let icon = |glyph: &str| picture(menu, glyph);
+        item(menu, "New tab\tCtrl+T", Cmd::NewTab, false);
+        icon("\u{E710}");
+        item(menu, "New private tab\tCtrl+Shift+N", Cmd::NewPrivate, false);
+        icon("\u{E727}");
+        line(menu);
+        item(menu, "Sidebar\tCtrl+Shift+E", Cmd::Sidebar, self.state.sidebar);
+        icon("\u{E90C}");
+        sub(menu, "NordVPN", |m| self.fill_vpn(m, item));
+        icon("\u{E72E}");
+        sub(menu, "Ads and pop-ups", |m| self.fill_shield(m, item));
+        icon("\u{EA18}");
+        line(menu);
+        sub(menu, "Passwords", |m| {
+            item(m, "All passwords", Cmd::Passwords, false);
+            item(m, "Offer to save passwords", Cmd::OfferPasswords, self.state.offer_passwords);
+            item(m, "Import from a file (CSV)…", Cmd::ImportPasswords, false);
+        });
+        icon("\u{E8D7}");
+        sub(menu, "History", |m| {
+            item(m, "All history\tCtrl+H", Cmd::History, false);
+            item(m, "Reopen closed tab\tCtrl+Shift+T", Cmd::Reopen, false);
+            item(m, "Tabs open and recently closed\tCtrl+Shift+A", Cmd::TabSearch, false);
+        });
+        icon("\u{E81C}");
+        sub(menu, "Bookmarks", |m| {
+            item(m, "Bookmark this page\tCtrl+D", Cmd::Bookmark, false);
+            item(m, "Show all bookmarks\tCtrl+Shift+O", Cmd::Bookmarks, false);
+            item(m, "Show bookmarks bar\tCtrl+Shift+B", Cmd::BookmarksBar, self.state.bookmarks_bar);
+            if !self.state.bookmarks.is_empty() {
+                line(m);
+            }
+            unsafe { fill_with_bookmarks(m, 0, self.state.bookmarks.iter().enumerate(), item); }
+        });
+        icon(ui::STAR);
+        sub(menu, "Tabs", |m| self.fill_tabs_menu(m, item));
+        icon("\u{E8A9}");
+        item(menu, "Downloads\tCtrl+J", Cmd::Downloads, false);
+        icon("\u{E896}");
+        sub(menu, "Import", |m| {
+            for (i, s) in sources.iter().enumerate() {
+                if s.bookmarks().is_file() {
+                    item(m, &format!("Bookmarks from {}", s.name), Cmd::ImportBookmarks(i), false);
+                }
+                if s.history().is_file() {
+                    item(m, &format!("History from {}", s.name), Cmd::ImportHistory(i), false);
+                }
+            }
+            item(m, "Passwords from a file (CSV)…", Cmd::ImportPasswords, false);
+        });
+        icon("\u{E8B5}");
+        item(menu, "Clear browsing data…\tCtrl+Shift+Del", Cmd::ClearData, false);
+        icon("\u{E74D}");
+        line(menu);
+        let zoom = self.tabs[self.active].live().map_or(1.0, Live::zoom);
+        sub(menu, &format!("Zoom ({:.0}%)", zoom * 100.0), |m| {
+            item(m, "Zoom in\tCtrl++", Cmd::Zoom(1), false);
+            item(m, "Zoom out\tCtrl+-", Cmd::Zoom(-1), false);
+            item(m, "Back to 100%\tCtrl+0", Cmd::Zoom(0), false);
+        });
+        icon("\u{E71E}");
+        item(menu, "Full screen\tF11", Cmd::Fullscreen, false);
+        icon("\u{E740}");
+        line(menu);
+        item(menu, "Print…\tCtrl+P", Cmd::Print, false);
+        icon("\u{E749}");
+        item(menu, "Find in page…\tCtrl+F", Cmd::Find, false);
+        icon("\u{E721}");
+        item(menu, "Save page as…", Cmd::SaveAs, false);
+        icon("\u{E74E}");
+        sub(menu, "More tools", |m| {
+            self.fill_page(m, item);
+            line(m);
+            item(m, "Copy the address of this page", Cmd::CopyLink, false);
+            item(m, "Memory and CPU by tab", Cmd::TaskManager, false);
+            item(m, "Developer tools\tF12", Cmd::DevTools, false);
+        });
+        icon("\u{EC7A}");
+        line(menu);
+        sub(menu, "Look and sound", |m| self.fill_look(m, item));
+        icon("\u{E790}");
+        sub(menu, "Limits", |m| self.fill_limits(m, item));
+        icon("\u{EC4A}");
+        sub(menu, "Security", |m| {
+            item(m, "Always use secure connections (HTTPS)", Cmd::Https, self.state.https);
+            item(m, "Site permissions…", Cmd::Permissions, false);
+            sub(m, "Refuse on every site", |r| self.fill_refused(r, item));
+            self.fill_security(m, item);
+        });
+        icon("\u{E83D}");
+        line(menu);
+        sub(menu, "Help", |m| {
+            item(m, "Default browser…", Cmd::Default, setup::is_default());
+            match &self.update {
+                Update::Ready { version, .. } => item(m, &format!("Update to Ember {version} now"), Cmd::InstallUpdate, false),
+                _ => item(m, "Check for updates", Cmd::UpdatePage, false),
+            }
+            item(m, "About Ember", Cmd::About, false);
+        });
+        icon("\u{E897}");
+        item(menu, "Settings", Cmd::Settings, false);
+        icon("\u{E713}");
+        item(menu, "Exit", Cmd::Quit, false);
+        icon("\u{E7E8}");
+    }
+
+    pub(super) fn fill_refused(&self, menu: HMENU, item: Items) {
+        for (kind, name, _) in &PERMISSIONS[..COMMON] {
+            item(menu, name, Cmd::RefuseEverywhere(*kind), self.state.refused.contains(kind));
+        }
+    }
+
+    pub(super) fn fill_workspaces(&self, menu: HMENU, item: Items) {
+        for (w, name) in self.state.workspaces.iter().enumerate() {
+            let n = self.tabs.iter().filter(|t| t.side.is_none() && t.workspace == w).count();
+            item(menu, &format!("{name}\t{n}"), Cmd::Workspace(w), w == self.state.workspace);
+        }
+        line(menu);
+        item(menu, "New workspace…", Cmd::NewWorkspace, false);
+        item(menu, "Rename this one…", Cmd::RenameWorkspace(self.state.workspace), false);
+        if self.state.workspaces.len() > 1 {
+            item(menu, "Remove this one…", Cmd::RemoveWorkspace(self.state.workspace), false);
+        }
+    }
+
+    pub(super) fn fill_side_apps(&self, menu: HMENU, item: Items) {
+        // Those that don't fit in the window.
+        let shown = VIEW.with_borrow(|v| v.as_ref().map_or(0, |v| v.side_shown()));
+        if self.state.sidebar && shown < self.state.side_apps.len() {
+            for (i, a) in self.state.side_apps.iter().enumerate().skip(shown) {
+                item(menu, &format!("Open {}", a.name), Cmd::OpenSideApp(i), false);
+            }
+            line(menu);
+        }
+        for (i, (name, url)) in SIDE_APPS.iter().enumerate() {
+            if !self.state.side_apps.iter().any(|a| a.url == *url) {
+                item(menu, name, Cmd::AddSideApp(i), false);
+            }
+        }
+        line(menu);
+        item(menu, "Another website…", Cmd::AddOtherSideApp, false);
+        item(menu, "Show the sidebar\tCtrl+Shift+E", Cmd::Sidebar, self.state.sidebar);
+    }
+
+    pub(super) fn fill_tabs_menu(&self, menu: HMENU, item: Items) {
+        item(menu, "Search tabs…\tCtrl+Shift+A", Cmd::TabSearch, false);
+        if self.partner().is_some() {
+            item(menu, "End split view", Cmd::Unsplit, false);
+        } else {
+            item(menu, "Split view with a new tab", Cmd::Split(self.tabs[self.active].id), false);
+        }
+        item(menu, "Tabs on the left", Cmd::VerticalTabs, self.state.vertical_tabs);
+        sub(menu, "Workspaces", |m| self.fill_workspaces(m, item));
+    }
+
+    pub(super) fn fill_page(&self, menu: HMENU, item: Items) {
+        let t = &self.tabs[self.active];
+        item(menu, "Reading view\tF9", Cmd::Reader, t.reading);
+        item(menu, "Pop out the video", Cmd::PopOut, false);
+        item(menu, "Screenshot\tCtrl+Shift+S", Cmd::Screenshot(false), false);
+        item(menu, "Screenshot of the whole page", Cmd::Screenshot(true), false);
+        if !t.url.is_empty() && !t.private && !address::is_own_page(&t.url) {
+            item(menu, "Add to speed dial", Cmd::DialPage(t.id), self.state.dials.iter().any(|d| d.url == t.url));
+        }
+        line(menu);
+        item(menu, "Make all sites dark", Cmd::DarkPages, self.state.dark_pages);
+        if let Some(h) = address::host(&t.url).filter(|_| self.state.dark_pages && !t.private) {
+            item(menu, "Except this one", Cmd::DarkHere, self.state.light_sites.contains(&h));
+        }
+    }
+
+    pub(super) fn fill_look(&self, menu: HMENU, item: Items) {
+        for (i, t) in ui::THEMES.iter().enumerate() {
+            item(menu, t.name, Cmd::Theme(i), i == self.state.theme);
+        }
+        item(menu, "My own colour…", Cmd::Accent, self.state.accent.is_some());
+        line(menu);
+        item(menu, "Sidebar\tCtrl+Shift+E", Cmd::Sidebar, self.state.sidebar);
+        sub(menu, "Add to the sidebar", |m| self.fill_side_apps(m, item));
+        item(menu, "Speed dial on new tabs", Cmd::SpeedDial, self.state.speed_dial);
+        item(menu, "Sounds", Cmd::Sounds, self.state.sounds);
+    }
+
+    pub(super) fn fill_limits(&self, menu: HMENU, item: Items) {
+        let used = self.env.as_ref().map_or(0, |e| limits::memory(&tools::process_ids(e)) >> 20);
+        note(menu, &format!("Web pages use {used} MB now"));
+        let all = limits::total_memory() >> 20;
+        sub(menu, "Memory", |m| {
+            item(m, "No limit", Cmd::RamLimit(0), self.state.ram_limit == 0);
+            for gb in [1u64, 2, 3, 4, 6, 8, 12, 16].into_iter().filter(|gb| gb * 1024 < all) {
+                item(m, &format!("{gb} GB"), Cmd::RamLimit(gb * 1024), self.state.ram_limit == gb * 1024);
+            }
+            line(m);
+            note(m, "Over the limit, the oldest idle tabs are unloaded. Tabs in use are not.");
+        });
+        sub(menu, "CPU", |m| {
+            item(m, "No limit", Cmd::CpuLimit(0), self.state.cpu_limit == 0);
+            for p in [10, 20, 30, 50, 75] {
+                item(m, &format!("{p}% of this PC"), Cmd::CpuLimit(p), self.state.cpu_limit == p);
+            }
+        });
+        sub(menu, "Network", |m| {
+            item(m, "No limit", Cmd::NetLimit(0), self.state.net_limit == 0);
+            for mbit in [1u64, 2, 5, 10, 25, 50, 100] {
+                let kb = mbit * 1_000_000 / 8 / 1024;
+                item(m, &format!("{mbit} Mbit/s"), Cmd::NetLimit(kb), self.state.net_limit == kb);
+            }
+        });
+    }
+
+    pub(super) fn fill_security(&self, menu: HMENU, item: Items) {
+        sub(menu, "Block lists", |m| {
+            for (i, e) in shields::EXTRAS.iter().enumerate() {
+                item(m, e.name, Cmd::ExtraList(i), self.state.lists.iter().any(|l| l == e.url));
+            }
+            line(m);
+            for (i, l) in self.state.lists.iter().enumerate().filter(|(_, l)| !shields::EXTRAS.iter().any(|e| e.url == **l)) {
+                item(m, &format!("Remove {}", history::bare(l)), Cmd::RemoveList(i), false);
+            }
+            item(m, "Add a list by address…", Cmd::AddList, false);
+            item(m, "Write my own rules…", Cmd::OwnRules, false);
+        });
+        item(menu, "Hide this PC from fingerprinting", Cmd::Disguise, self.state.disguise);
+        item(menu, "Clear browsing data on exit", Cmd::ClearOnExit, self.state.clear_on_exit);
+        item(menu, "Offer to save passwords", Cmd::OfferPasswords, self.state.offer_passwords);
+    }
+
+    pub(super) fn login_options(&mut self, i: usize, at: POINT) {
+        self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
+            item(menu, "Copy the user name", Cmd::CopyUser(i), false);
+            item(menu, "Copy the password (for 1 minute)", Cmd::CopyPassword(i), false);
+            line(menu);
+            item(menu, "Remove…", Cmd::RemovePassword(i), false);
+        });
+    }
+
+    /// The rows of the pages for tabs and passwords: (heading, row, what it stands for).
+    pub(super) fn own_rows(&self, page: &str, query: &str) -> Vec<(String, Row, Item)> {
+        let name = |title: &str, url: &str| if title.is_empty() { history::bare(url).to_string() } else { title.to_string() };
+        if page == address::PASSWORDS {
+            return self.vault.all().iter().enumerate().filter(|(_, l)| history::matches(query, &l.origin, &l.user)).map(|(i, l)| {
+                let user = if l.user.is_empty() { "No user name".into() } else { l.user.clone() };
+                (site_name(&l.origin).into(), Row { glyph: "\u{E8D7}", title: user, detail: "••••••••".into(), ..Default::default() }, Item::Login(i))
+            }).collect();
+        }
+        let mut open: Vec<&Tab> = self.tabs.iter().filter(|t| t.url != address::TABS && !t.url.is_empty() && history::matches(query, &t.url, &title(t))).collect();
+        open.sort_by_key(|t| (t.side.is_some(), t.workspace)); // stable, so the order of the strip is kept
+        let mut rows: Vec<_> = open.into_iter().map(|t| {
+            let heading = if t.side.is_some() { "Sidebar".into() } else if self.state.workspaces.len() > 1 { self.state.workspaces[t.workspace].clone() } else { "Open tabs".into() };
+            let note = if t.live().is_some_and(Live::playing_audio) { "Playing" } else if t.private { "Private" } else { "" };
+            (heading, Row { glyph: ui::GLOBE, icon: t.icon.clone(), title: title(t), detail: history::bare(&t.url).into(), note: note.into(), ..Default::default() }, Item::Tab(t.id))
+        }).collect();
+        rows.extend(self.closed.iter().enumerate().rev().filter(|(_, p)| history::matches(query, &p.url, &p.title)).map(|(i, p)|
+            ("Closed".into(), Row { glyph: ui::CLOCK, title: name(&p.title, &p.url), detail: history::bare(&p.url).into(), ..Default::default() }, Item::Closed(i))));
+        rows
+    }
+
+    /// Goes to a tab picked on the page that lists them, which has then done its job.
+    pub(super) fn leave_list_for(&mut self, open: impl FnOnce(&mut Self)) {
+        let list = self.tabs[self.active].id;
+        open(self);
+        if let Some(i) = self.index(list).filter(|&i| i != self.active && self.tabs[i].url == address::TABS) {
+            self.close_tab(i);
+        }
+    }
+
+    // Commands
+
+    pub(super) fn extra(&mut self, c: Cmd) {
+        self.changed = true;
+        match c {
+            Cmd::Activate(id) => if let Some(i) = self.index(id) { self.activate(i) },
+            Cmd::Close(id) => if let Some(i) = self.index(id) {
+                self.sound(Sound::Close);
+                self.close_tab(i);
+            },
+            Cmd::CloseOthers(id) => {
+                let others: Vec<u32> = self.strip().into_iter().filter(|&i| !self.tabs[i].pinned).map(|i| self.tabs[i].id).filter(|o| *o != id).collect();
+                if others.len() > 1 && !dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?", count(others.len(), "tab"))) {
+                    return;
+                }
+                if let Some(i) = self.index(id) {
+                    self.activate(i);
+                }
+                self.close_all(others);
+            }
+            Cmd::Duplicate(id) => if let Some(i) = self.index(id) {
+                let t = &self.tabs[i];
+                let (url, name, private, group, workspace) = (t.lasting_url().to_string(), t.title.clone(), t.private, t.group, t.workspace);
+                let at = self.add_tab(url, name, private);
+                let new = self.tabs[at].id;
+                self.tabs[at].workspace = workspace;
+                self.set_group(new, group);
+                self.command(Cmd::Activate(new));
+            },
+            Cmd::Mute(id) => self.with(id, |t| {
+                t.muted = !t.muted;
+                if let Some(l) = t.live() {
+                    tools::mute(&l.view, t.muted);
+                }
+            }),
+            Cmd::Split(id) => {
+                let active = self.tabs[self.active].id;
+                if id == active {
+                    let at = self.add_tab(String::new(), String::new(), self.tabs[self.active].private);
+                    let new = self.tabs[at].id;
+                    self.set_group(new, self.tabs[self.active].group);
+                    self.split = Some((active, new));
+                    self.command(Cmd::Activate(new));
+                } else {
+                    self.split = Some((active, id));
+                    self.activate(self.active);
+                }
+            }
+            Cmd::Unsplit => {
+                self.split = None;
+                self.layout();
+            }
+            Cmd::NewGroup(id) => {
+                let Some(name) = self.ask_name("New group", "Name of the group (may be empty):", "") else { return };
+                // Closed tabs remember their group, so a number isn't used again while they might come back.
+                let new = self.state.groups.iter().map(|g| g.id).chain(self.closed.iter().filter_map(|p| p.group)).max().unwrap_or(0) + 1;
+                let color = ui::GROUP_COLORS[self.state.groups.len() % ui::GROUP_COLORS.len()].1;
+                self.state.groups.push(Group { id: new, name, color, collapsed: false });
+                self.set_group(id, Some(new));
+            }
+            Cmd::JoinGroup(id, group) => self.set_group(id, Some(group)),
+            Cmd::LeaveGroup(id) => {
+                // To the end of its group first, so the rest stays together.
+                let group = self.index(id).and_then(|i| self.tabs[i].group);
+                if let (Some(i), Some(last)) = (self.index(id), self.tabs.iter().rposition(|t| t.group == group)) {
+                    let active = self.tabs[self.active].id;
+                    let t = self.tabs.remove(i);
+                    self.tabs.insert(last, t);
+                    self.active = self.index(active).unwrap_or(0);
+                }
+                self.set_group(id, None);
+            }
+            Cmd::Collapse(g) => if let Some(g) = self.state.groups.iter_mut().find(|o| o.id == g) { g.collapsed = !g.collapsed },
+            Cmd::GroupColor(g, color) => if let Some(g) = self.state.groups.iter_mut().find(|o| o.id == g) { g.color = color },
+            Cmd::RenameGroup(g) => if let Some(i) = self.state.groups.iter().position(|o| o.id == g) {
+                if let Some(name) = self.ask_name("Rename group", "Name:", &self.state.groups[i].name) {
+                    self.state.groups[i].name = name;
+                }
+            },
+            Cmd::Ungroup(g) => {
+                self.tabs.iter_mut().filter(|t| t.group == Some(g)).for_each(|t| t.group = None);
+                self.arrange();
+            }
+            Cmd::CloseGroup(g) => {
+                let all: Vec<u32> = self.tabs.iter().filter(|t| t.group == Some(g)).map(|t| t.id).collect();
+                if dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?", count(all.len(), "tab"))) {
+                    self.close_all(all);
+                }
+            }
+            Cmd::Workspace(w) => self.open_workspace(w),
+            Cmd::NewWorkspace => if let Some(name) = self.ask_name("New workspace", "Name:", "").filter(|n| !n.is_empty()) {
+                self.state.workspaces.push(name);
+                self.open_workspace(self.state.workspaces.len() - 1);
+            },
+            Cmd::RenameWorkspace(w) => if let Some(old) = self.state.workspaces.get(w).cloned() {
+                if let Some(name) = self.ask_name("Rename workspace", "Name:", &old).filter(|n| !n.is_empty()) {
+                    self.state.workspaces[w] = name;
+                }
+            },
+            Cmd::RemoveWorkspace(w) => {
+                if self.state.workspaces.len() < 2 || w >= self.state.workspaces.len() {
+                    return;
+                }
+                let text = format!("Remove the workspace “{}”? Its tabs move to the one next to it.", self.state.workspaces[w]);
+                if dialog::confirm(self.hwnd, "Remove workspace", &text) {
+                    self.state.workspaces.remove(w);
+                    let moved = |n: usize| if n > w || n == w && w > 0 { n - 1 } else { n };
+                    self.tabs.iter_mut().for_each(|t| t.workspace = moved(t.workspace));
+                    self.closed.iter_mut().for_each(|p| p.workspace = moved(p.workspace));
+                    self.last_in.clear();
+                    self.activate(self.active);
+                }
+            }
+            Cmd::MoveToWorkspace(id, w) => self.move_to_workspace(id, w),
+            Cmd::CheckUpdate => if !matches!(self.update, Update::Checking | Update::Downloading(_)) {
+                self.check_update(true);
+            },
+            Cmd::InstallUpdate => self.install_update(),
+            Cmd::AutoUpdate => self.state.auto_update = !self.state.auto_update,
+            Cmd::Pin(id) => self.pin(id, true),
+            Cmd::Unpin(id) => self.pin(id, false),
+            Cmd::Settings => self.open_own_page(address::SETTINGS),
+            Cmd::UpdatePage => {
+                self.command(Cmd::CheckUpdate);
+                self.open_own_page(address::SETTINGS);
+                unsafe { let _ = SetWindowTextW(self.find, w!("")); } // a search could hide it
+                self.build_list();
+                if let Some(i) = settings::SECTIONS.iter().position(|s| s.1 == settings::UPDATES) {
+                    self.click(Hit::Section(i));
+                }
+            }
+            Cmd::RestoreTabs => self.state.restore_tabs = !self.state.restore_tabs,
+            Cmd::BlockAds => {
+                self.state.block_ads = !self.state.block_ads;
+                self.shields.all_off.set(!self.state.block_ads);
+                self.reload_page();
+            }
+            Cmd::BlockPopUps => {
+                self.state.block_popups = !self.state.block_popups;
+                self.guard.block_popups.set(self.state.block_popups);
+            }
+            Cmd::PopUpsHere => if let Some(h) = self.site() {
+                // For a private tab only until Ember closes, like its other exceptions.
+                let allow = !self.guard.popup_sites.borrow().contains(&h);
+                if allow { self.guard.popup_sites.borrow_mut().insert(h.clone()); } else { self.guard.popup_sites.borrow_mut().remove(&h); }
+                if !self.tabs[self.active].private {
+                    if allow { self.state.popup_sites.insert(h); } else { self.state.popup_sites.remove(&h); }
+                }
+            },
+            Cmd::OpenPopUp(n) => {
+                let t = &self.tabs[self.active];
+                let url = t.shared.popups.borrow().get(n).cloned();
+                if let Some(url) = url.filter(|u| address::host(u).is_some()) {
+                    self.shields.pass(&url); // it may have been refused as an ad
+                    let at = self.add_tab(url, String::new(), t.private);
+                    self.activate(at);
+                }
+            }
+            Cmd::ForgetPopUpSite(n) => if let Some(h) = self.state.popup_sites.iter().nth(n).cloned() {
+                self.state.popup_sites.remove(&h);
+                self.guard.popup_sites.borrow_mut().remove(&h);
+            },
+            Cmd::ShieldsBackOn(n) => if let Some(h) = self.state.shields_off.iter().nth(n).cloned() {
+                self.state.shields_off.remove(&h);
+                self.shields.off.borrow_mut().remove(&h);
+            },
+            Cmd::OpenDownloads => unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL); },
+            Cmd::CopyLink => {
+                let url = self.tabs[self.active].url.clone();
+                if address::host(&url).is_some() {
+                    self.copy(&url, false);
+                }
+            }
+            Cmd::Find | Cmd::SaveAs | Cmd::DevTools | Cmd::Zoom(_) => {
+                let Some(l) = self.tabs[self.active].live() else { return };
+                match c {
+                    Cmd::Find => {
+                        unsafe { let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
+                        l.find(""); // opens the engine's find bar
+                    }
+                    Cmd::SaveAs => l.save_as(),
+                    Cmd::DevTools => l.dev_tools(),
+                    Cmd::Zoom(by) => l.set_zoom(next_zoom(l.zoom(), by)),
+                    _ => {}
+                }
+            }
+            Cmd::TabSearch => self.open_own_page(address::TABS),
+            Cmd::VerticalTabs => {
+                self.state.vertical_tabs = !self.state.vertical_tabs;
+                self.layout();
+            }
+            Cmd::Sidebar => {
+                self.state.sidebar = !self.state.sidebar;
+                if !self.state.sidebar && self.side_open.is_some() {
+                    self.command(Cmd::PanelClose);
+                }
+                self.layout();
+            }
+            Cmd::AddSideApp(i) => if let Some((name, url)) = SIDE_APPS.get(i) {
+                self.add_side_app(name.to_string(), url.to_string());
+            },
+            Cmd::AddOtherSideApp => if let Some(url) = self.ask_address("Add to the sidebar") {
+                self.add_side_app(address::host(&url).unwrap_or_default().trim_start_matches("www.").into(), url);
+            },
+            Cmd::RemoveSideApp(i) => if i < self.state.side_apps.len() {
+                let a = self.state.side_apps.remove(i);
+                if self.side_open.and_then(|s| self.index(s)).is_some_and(|t| self.tabs[t].side.as_ref() == Some(&a.url)) {
+                    self.command(Cmd::PanelClose);
+                }
+                if let Some(t) = self.tabs.iter().position(|t| t.side.as_ref() == Some(&a.url)) {
+                    self.close_tab(t);
+                }
+            },
+            Cmd::OpenSideApp(i) => if let Some(a) = self.state.side_apps.get(i).cloned() {
+                match self.tabs.iter().find(|t| t.side.as_ref() == Some(&a.url)).map(|t| t.id) {
+                    Some(id) if self.side_open == Some(id) => self.command(Cmd::PanelClose),
+                    Some(id) => self.open_panel(id),
+                    None => {
+                        let at = self.add_tab(a.url.clone(), a.name, false);
+                        self.tabs[at].side = Some(a.url);
+                        self.open_panel(self.tabs[at].id);
+                    }
+                }
+            },
+            Cmd::PanelReload => if let Some(i) = self.side_open.and_then(|s| self.index(s)) {
+                match self.tabs[i].live() {
+                    Some(l) => unsafe { let _ = l.view.Reload(); },
+                    None => self.load(i),
+                }
+            },
+            Cmd::PanelOut => if let Some(i) = self.side_open.and_then(|s| self.index(s)) {
+                let (url, name) = (self.tabs[i].lasting_url().to_string(), self.tabs[i].title.clone());
+                self.command(Cmd::PanelClose);
+                let at = self.add_tab(url, name, false);
+                self.activate(at);
+            },
+            Cmd::PanelClose => {
+                self.side_open = None;
+                self.layout();
+                self.focus_page();
+            }
+            Cmd::SpeedDial => self.state.speed_dial = !self.state.speed_dial,
+            Cmd::DialPage(id) => if let Some(i) = self.index(id) {
+                let t = &self.tabs[i];
+                let page = Page { title: title(t), url: t.lasting_url().into(), ..Default::default() };
+                let from = t.icon_from.clone();
+                let before = self.state.dials.len();
+                self.state.dials.retain(|d| d.url != page.url);
+                if self.state.dials.len() == before {
+                    self.state.dials.push(page);
+                    self.icons.visited(&from.0, &from.1, &self.kept_icons());
+                }
+            },
+            Cmd::AddDial => if let Some(url) = self.ask_address("Add to speed dial") {
+                let name = address::host(&url).unwrap_or_default().trim_start_matches("www.").to_string();
+                self.state.dials.push(Page { title: name, url, ..Default::default() });
+            },
+            Cmd::RenameDial(i) => if let Some(old) = self.state.dials.get(i).map(|d| d.title.clone()) {
+                if let Some(name) = self.ask_name("Rename", "Name:", &old).filter(|n| !n.is_empty()) {
+                    self.state.dials[i].title = name;
+                }
+            },
+            Cmd::RemoveDial(i) => if i < self.state.dials.len() { self.state.dials.remove(i); },
+            Cmd::OpenDial { index, background } => if let Some(url) = self.state.dials.get(index).map(|d| d.url.clone()) {
+                if background {
+                    let at = self.add_tab(url, String::new(), self.tabs[self.active].private);
+                    self.load(at);
+                } else {
+                    self.go(url);
+                }
+            },
+            Cmd::Theme(i) => {
+                (self.state.theme, self.state.accent) = (i, None);
+                self.apply_theme();
+            }
+            Cmd::Accent => {
+                let now = self.state.accent.map_or(String::new(), |c| format!("#{c:06x}"));
+                if let Some(text) = dialog::ask(self.hwnd, "My own colour", "A colour such as #ff7a3d, or nothing for the theme's own:", &now, false) {
+                    let color = ui::parse_color(&text);
+                    if color.is_none() && !text.is_empty() {
+                        return alert("That isn't a colour Ember knows. Use a form such as #ff7a3d.");
+                    }
+                    self.state.accent = color;
+                    self.apply_theme();
+                }
+            }
+            Cmd::Sounds => {
+                self.state.sounds = !self.state.sounds;
+                self.sound(Sound::Open);
+            }
+            Cmd::RamLimit(mb) => self.state.ram_limit = mb,
+            Cmd::CpuLimit(p) => {
+                self.state.cpu_limit = p;
+                self.apply_limits();
+                self.keep_limits();
+            }
+            Cmd::NetLimit(kb) => self.set_net_limit(kb),
+            Cmd::DarkPages => {
+                self.state.dark_pages = !self.state.dark_pages;
+                for t in [false, true] { // private tabs have settings of their own
+                    if let Some(l) = self.tabs.iter().filter(|o| o.private == t).find_map(Tab::live) {
+                        tools::prefers_dark(&l.view, self.state.dark_pages);
+                    }
+                }
+                (0..self.tabs.len()).for_each(|i| self.apply_dark(i));
+            }
+            Cmd::DarkHere => if let Some(h) = address::host(&self.tabs[self.active].url) {
+                if !self.state.light_sites.remove(&h) {
+                    self.state.light_sites.insert(h);
+                }
+                (0..self.tabs.len()).for_each(|i| self.apply_dark(i));
+            },
+            Cmd::Reader if self.tabs[self.active].reading => if let Some(l) = self.tabs[self.active].live() {
+                unsafe { let _ = l.view.Reload(); }
+            },
+            Cmd::Reader => {
+                let t = &self.tabs[self.active];
+                if let Some(l) = t.live() {
+                    let id = t.id;
+                    tools::read(&l.view, true, move |ok| post(if ok { Ev::Reading(id) } else { Ev::Tell("Ember didn't find an article on this page.") }));
+                }
+            }
+            Cmd::PopOut => if let Some(l) = self.tabs[self.active].live() {
+                let id = self.tabs[self.active].id;
+                tools::pop_out(&l.view, move |ok| post(if ok { Ev::PoppedOut(id) } else { Ev::Tell("There is no video on this page that can be popped out.") }));
+            },
+            Cmd::Screenshot(whole) => if let Some(l) = self.tabs[self.active].live() {
+                let name = title(&self.tabs[self.active]);
+                tools::screenshot(&l.view, whole, move |png| post(Ev::Picture { title: name.clone(), png }));
+            },
+            Cmd::Passwords => self.open_own_page(address::PASSWORDS),
+            Cmd::ImportPasswords => self.import_passwords(),
+            Cmd::OfferPasswords => {
+                self.state.offer_passwords = !self.state.offer_passwords;
+                self.guard.logins.set(self.state.offer_passwords); // for tabs opened from now on
+            }
+            Cmd::Fill(n) => self.fill(n),
+            Cmd::CopyUser(i) => if let Some(l) = self.vault.all().get(i).cloned() { self.copy(&l.user, false) },
+            Cmd::CopyPassword(i) => if let Some(l) = self.vault.all().get(i).cloned() { self.copy(&l.pass, true) },
+            Cmd::RemovePassword(i) => if let Some(l) = self.vault.all().get(i).cloned() {
+                if dialog::confirm(self.hwnd, "Remove password", &format!("Remove the password of “{}” on {}?\n\nThis can't be undone.", l.user, site_name(&l.origin))) {
+                    self.vault.remove(&l.origin, &l.user);
+                    self.passwords_changed();
+                }
+            },
+            Cmd::ExtraList(i) => if let Some(e) = shields::EXTRAS.get(i) {
+                let before = self.state.lists.len();
+                self.state.lists.retain(|l| l != e.url);
+                if self.state.lists.len() == before {
+                    self.state.lists.push(e.url.into());
+                }
+                self.reload_filters();
+            },
+            Cmd::AddList => {
+                let Some(text) = dialog::ask(self.hwnd, "Add a block list", "Address of the list. Only add lists from people you trust:", "", false).filter(|t| !t.is_empty()) else { return };
+                match shields::valid_list_url(&text) {
+                    Some(url) => if !self.state.lists.contains(&url) {
+                        self.state.lists.push(url);
+                        self.reload_filters();
+                    },
+                    None => alert("The address of a list has to start with https://"),
+                }
+            }
+            Cmd::RemoveList(i) => if i < self.state.lists.len() {
+                self.state.lists.remove(i);
+                self.reload_filters();
+            },
+            Cmd::OwnRules => match shields::make_rules_file(&self.dir) {
+                Ok(file) => unsafe {
+                    ShellExecuteW(Some(self.hwnd), w!("open"), w!("notepad.exe"), &HSTRING::from(format!("\"{}\"", file.display())), None, SW_SHOWNORMAL);
+                },
+                Err(e) => alert(&format!("The file could not be made.\n\n{e}")),
+            },
+            Cmd::Disguise => {
+                self.state.disguise = !self.state.disguise;
+                self.guard.disguise.set(self.state.disguise);
+                if self.state.disguise {
+                    alert("Websites now get slightly changed answers about your graphics, sound and hardware, which makes this PC harder to recognise.\n\n\
+                        It counts for pages you open from now on. If a site misbehaves, turn the shield off for it.");
+                }
+            }
+            Cmd::ClearOnExit => {
+                if !self.state.clear_on_exit && !dialog::confirm(self.hwnd, "Clear browsing data on exit",
+                    "Every time you close Ember, delete cookies, site data, cached files and history?\n\nYou will have to sign in to websites again each time. Bookmarks, passwords and open tabs are kept.") {
+                    return;
+                }
+                self.state.clear_on_exit = !self.state.clear_on_exit;
+            }
+            _ => {}
+        }
+    }
+
+    fn close_all(&mut self, ids: Vec<u32>) {
+        // One that stays becomes active first, or each neighbour would be loaded just before it closes.
+        if ids.contains(&self.tabs[self.active].id) {
+            let stays = self.strip().into_iter().find(|&i| !ids.contains(&self.tabs[i].id));
+            let to = stays.unwrap_or_else(|| self.add_tab(String::new(), String::new(), false));
+            self.activate(to);
+        }
+        for id in ids {
+            if let Some(i) = self.index(id) {
+                self.close_tab(i);
+            }
+        }
+    }
+
+    fn ask_address(&self, what: &str) -> Option<String> {
+        let t = &self.tabs[self.active];
+        let here = if t.private || address::is_own_page(&t.url) { "" } else { &t.url };
+        let text = dialog::ask(self.hwnd, what, "Address of the website:", here, false).filter(|t| !t.is_empty())?;
+        let url = address::to_url(&text, "");
+        if address::host(&url).is_none() {
+            alert("That isn't the address of a website.");
+            return None;
+        }
+        Some(url)
+    }
+
+    fn add_side_app(&mut self, name: String, url: String) {
+        if !self.state.side_apps.iter().any(|a| a.url == url) {
+            self.state.side_apps.push(SideApp { name, url });
+        }
+        self.state.sidebar = true;
+        self.layout();
+    }
+}
+
+/// Gives the last item of a menu a picture, which `track_menu` cleans up.
+fn picture(menu: HMENU, glyph: &str) {
+    let dpi = VIEW.with_borrow(|v| v.as_ref().map_or(96, |v| v.dpi));
+    if let Some(bitmap) = crate::glyphs::bitmap(glyph, 16 * dpi as i32 / 96, ui::text()) {
+        let info = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bitmap, ..Default::default() };
+        unsafe { let _ = SetMenuItemInfoW(menu, (GetMenuItemCount(Some(menu)) - 1).max(0) as u32, true, &info); }
+        MENU_PICTURES.with_borrow_mut(|m| m.push(bitmap));
+    }
+}
+
+/// The steps other browsers have. 0 goes back to normal.
+fn next_zoom(now: f64, by: i32) -> f64 {
+    const STEPS: [f64; 17] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
+    match by {
+        0 => 1.0,
+        1 => STEPS.into_iter().find(|s| *s > now + 0.005).unwrap_or(5.0),
+        _ => STEPS.into_iter().rev().find(|s| *s < now - 0.005).unwrap_or(0.25),
+    }
+}
+
+/// What the strip calls a tab.
+pub(super) fn title(t: &Tab) -> String {
+    match (t.title.is_empty(), t.url.as_str()) {
+        (false, _) => t.title.clone(),
+        (_, address::HISTORY) => "History".into(),
+        (_, address::BOOKMARKS) => "Bookmarks".into(),
+        (_, address::PERMISSIONS) => "Site permissions".into(),
+        (_, address::TABS) => "Search tabs".into(),
+        (_, address::PASSWORDS) => "Passwords".into(),
+        (_, address::SETTINGS) => "Settings".into(),
+        (_, "") => if t.private { "Private tab" } else { "New tab" }.into(),
+        _ => t.url.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_goes_in_steps() {
+        assert_eq!(next_zoom(1.0, 1), 1.1);
+        assert_eq!(next_zoom(1.0, -1), 0.9);
+        assert_eq!(next_zoom(1.37, -1), 1.25);
+        assert_eq!(next_zoom(1.1000000001, 1), 1.25);
+        assert_eq!(next_zoom(5.0, 1), 5.0);
+        assert_eq!(next_zoom(3.0, 0), 1.0);
+    }
+
+    #[test]
+    fn groups_stay_together() {
+        assert_eq!(arranged(&[None, Some(1), None, Some(2), Some(1), None, Some(2)]), [0, 1, 4, 2, 3, 6, 5]);
+        assert_eq!(arranged(&[None, None]), [0, 1]);
+    }
+}

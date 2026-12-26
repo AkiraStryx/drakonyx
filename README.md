@@ -1,0 +1,147 @@
+# Ember
+
+A small web browser for Windows, written in Rust, with built-in ad and tracker blocking.
+
+![A new tab in Ember](new-tab-preview.png)
+
+- **Interface, tabs and blocking:** Rust and native Win32. The toolbar and new-tab page use no web engine.
+- **Ad blocking:** Brave's open-source [`adblock`](https://github.com/brave/adblock-rust) engine, with EasyList, EasyPrivacy, uBlock and Brave lists, refreshed when Ember starts if they are more than 4 days old. They come from easylist.to and GitHub.
+- **Web pages:** Microsoft WebView2 (Chromium), which is part of Windows 11 and updated automatically by Microsoft.
+
+## Install
+
+Download [`EmberSetup.msi`](https://github.com/AkiraStryx/ember/releases/latest) and open it. It installs for your Windows account only, without administrator rights, and adds Ember to the Start menu.
+
+- **Default browser:** choose it when the installer finishes, or later with "Default browser…" in the menu. Windows only lets you make the change yourself, so this opens the right page of Settings.
+- **Update:** see [Updates](#updates), or open a newer `EmberSetup.msi`. Your tabs come back afterwards, but private tabs are closed. Close any open Ember message first.
+- **Remove:** Settings > Apps > Installed apps. It asks whether to keep your bookmarks and history.
+
+The files are not code-signed, so Windows may warn about an unknown publisher.
+
+## Updates
+
+Ember looks for a newer version at most every 6 hours and downloads it in the background. Choose **Update now** in Settings > Updates, or let it install when you next start Ember. "Update by itself" switches the second part off.
+
+- A download is only installed if it is signed with the maker's key, is newer, and matches the signed size and checksum. It is checked again right before installing.
+- With the VPN on, updates are downloaded through it. After two failed attempts Ember stops trying by itself.
+- Updates come from this project's [releases](https://github.com/AkiraStryx/ember/releases). If you build your own Ember, put your own address in `ADDRESS` in `src/update.rs` and your own key in `assets/update.pub`; `tools/make-release.ps1` explains both.
+
+## Settings
+
+"Settings" at the bottom of the menu opens a page with every setting, grouped and searchable. `ember:settings` or `brave://settings` in the address bar opens it too.
+
+## How it saves memory and CPU
+
+- A background tab is suspended after 30 seconds, which stops its CPU use, and unloaded after 5 minutes, which frees its memory. Change the time under "Free memory from idle tabs" in the menu.
+- An unloaded tab reloads when you click it, at the same scroll position and with its Back and Forward history.
+- Emptying a tab doesn't sign you out: Ember keeps the site's session cookies and what it stored for that tab, and puts both back. If tabs are reopened at the next start, session cookies are kept until then in `signin.dat`, encrypted by Windows for your account. They are never kept for private tabs, and clearing browsing data deletes them.
+- While the window is minimised, the front tab is suspended too.
+- The animated logo on new tabs is drawn without the web engine. It moves only while Ember is the program in use, and rests after 2 minutes without a key or the mouse. It stays still if Windows' "Animation effects" setting is off.
+- Tabs that are playing sound or downloading are left alone. Tabs you have typed in, and private tabs, are never unloaded.
+- Restored tabs load only when you open them. Blank tabs use no engine at all.
+- Tabs on the same site share a process.
+
+## History, suggestions and bookmarks
+
+- **History** (Ctrl+H) keeps the last 90 days, up to 5,000 pages, one entry per address. Older ones are removed when Ember starts. Ctrl+Shift+Del clears it along with cookies and site data. If no ordinary page is open, cookies and site data are deleted the next time one opens.
+- **Private tabs** aren't added to history, reopened tabs or the saved session, and their cookies go when the last private tab closes. Downloads and bookmarks you make stay. Websites, your search engine, your network and Microsoft SmartScreen can still see what you open.
+- **Address suggestions** come only from your history and bookmarks. Nothing you type is sent anywhere until you press Enter. Then, anything that isn't an address goes to your search engine: Brave Search unless you change it under "Search with".
+- **Bookmarks** (Ctrl+Shift+O) are grouped by folder.
+- **The bookmarks bar** shows bookmarks and folders under the address bar, and what doesn't fit is behind ». Ctrl+Shift+B hides or shows it. It takes no space while you have no bookmarks. Middle-click opens in a new tab. Drag entries to reorder them, or drop a bookmark on a folder to put it inside. Right-click, on the bar or on the bookmarks page, to rename, move or remove. A folder exists as long as something is in it. Site icons come from Brave when you import bookmarks, or from a site when you visit it in a normal tab; Ember never contacts a site just to get its icon. They are kept in `icons.json`, for bookmarks only.
+- **Import from Brave** in the menu brings over bookmarks, with their folders, and history (the last 90 days, up to 5,000 pages). Brave can usually stay open, its data is only read, and importing again adds only what is new.
+
+## Tabs, workspaces and split view
+
+- **Pin a tab** by right-clicking it. Pinned tabs are small, stay at the left and come back when Ember starts, even if other tabs don't.
+- **Right-click a tab** to put it in a group, move it to a workspace, mute or duplicate it, or show it next to the active one. A group has a name and a colour; click its name to fold it away.
+- **Workspaces** are separate sets of tabs. Make one under "Tabs > Workspaces" in the menu; a button for switching then appears.
+- **Search tabs** (Ctrl+Shift+A) finds open tabs in every workspace and those you closed since Ember started.
+- **Tabs on the left** is in the same menu.
+
+## Page tools
+
+Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what you see (Ctrl+Shift+S) or the whole page, and dark pages. Screenshots are copied and saved in `Pictures\Ember screenshots`. Pop-out doesn't reach videos in frames from other sites, and not every page has an article for the reading view.
+
+## Look, sound and limits
+
+- **Look and sound:** nine themes or a colour of your own, a sidebar for chat, video and music sites (Ctrl+Shift+E), speed dial on new tabs, and key and tab sounds. Everything but speed dial is off until you turn it on. Sidebar sites are ordinary websites: they use memory while open, and sign-ins are shared with your tabs.
+- **Memory limit:** when web pages use more, Ember unloads the idle tab you left longest ago. It never unloads what you see, private tabs, or tabs that play, download or hold text you typed, so use can go over the limit.
+- **CPU and network limits** hold for all web pages together. Turning the network limit on for the first time reloads the open pages.
+
+## Passwords
+
+- Ember offers to save a password when you sign in, never in private tabs or for sites without a secure connection. The key button in the address bar fills it in. It is only offered on exactly the site it belongs to, and never filled in without your click.
+- **Import** takes the CSV file that Brave and other browsers can export. That file can be read by anyone who opens it, so Ember offers to delete it afterwards.
+- Passwords are in `logins.dat`, encrypted by Windows for your account. Another program running as you could still decrypt them, as with other browsers. There is no sync and no master password, and the file can't be read on another PC, so don't let it be your only copy.
+- A copied password leaves the clipboard after a minute and is kept out of Windows' clipboard history.
+
+## Security
+
+- **Block lists** adds lists for cookie notices, annoyances, malware and other languages, any list by its address, or your own rules. They block parts of pages, and a page that is on a list itself is replaced by a warning, which you can click through. SmartScreen also checks for bad sites. Not everything is caught: connections of the WebSocket kind, ads that a page adds late, and trackers disguised as part of the site can get through.
+- **Hide this PC from fingerprinting** gives sites slightly changed answers about graphics, sound and hardware. It makes tracking harder, not impossible, and background scripts of a page still see the real values. Turning the shield off for a site turns it off there.
+- **Clear browsing data on exit** deletes cookies, site data, cached files and history. Bookmarks, passwords and open tabs stay.
+
+- **Secure connections:** an `http://` address is opened with HTTPS instead. If the site doesn't offer it, Ember asks before opening it, and a warning sign shows in the address bar. Agreeing to that lasts until you close Ember. Devices on the home network are left alone. Addresses with their own port number (`http://site.com:8080`) and forms sent to an `http://` address are not switched, and only the warning sign tells you. Switch it off under "Security" in the menu.
+- **Site permissions** lists what each site was allowed or refused. Click a row to change the answer, or ✕ to be asked again. Camera, microphone, location, notifications and the clipboard can be refused on every site under "Security", which also takes back what sites were allowed before.
+- **Pop-ups** you ask for, such as sign-in windows, open as tabs, so blocking, HTTPS and the VPN cover them too. One click opens one window. Others are stopped, and a button in the address bar lists them, opens one, or allows the site. Windows that show ads are stopped even if you clicked.
+- **The shield** in the address bar shows what was blocked and switches blocking for this site or everywhere.
+- **Links** lose codes that only identify who clicked, such as `fbclid` and `gclid`, unless a site adds them while redirecting you. Sites are also sent the Global Privacy Control signal, though not always with the first request of a link that opens in a new tab. Turning the shield off for a site leaves its links as they are.
+- Microsoft SmartScreen, site isolation and certificate checks are the web engine's own and stay on. SmartScreen sends information about sites and downloads to Microsoft to check them. WebView2 also sends Microsoft crash reports and diagnostic data; Windows Settings > Privacy & security > Diagnostics & feedback controls the optional part. See [Microsoft's privacy statement](https://aka.ms/privacy).
+
+- **Notifications:** a site can ask to show them only after you click something on it.
+
+## NordVPN
+
+Under "NordVPN" in the menu, paste an access token from your Nord Account. Ember then sends its own traffic, and no other program's, through an encrypted WireGuard (NordLynx) tunnel. The VPN button switches it and picks the country.
+
+- **If the tunnel drops, pages stop loading.** They never fall back to the normal connection while the VPN is on. Names are looked up through NordVPN too, and video calls can't use another route.
+- **Not in the tunnel:** devices on the home network, opened by number (`192.168.1.1`), by a name without a dot, or by one ending in `.local`; this PC itself (`localhost`); and Ember's own requests to NordVPN, for linking your account and fetching server lists. Updates of WebView2 are done by Microsoft's updater, outside Ember. Ember switches off the engine's own Microsoft account lookup, which ignored the tunnel, and its crash reports to Microsoft, which might have. Other background traffic of Microsoft's engine or of Windows, such as the check for dangerous sites or passkeys, could still go outside it. We haven't seen that happen.
+- **The token is used once and not stored.** The key it fetches is encrypted by Windows for your account. Unlinking removes it from this PC but doesn't cancel the token; do that in your Nord Account.
+- The tunnel has no IPv6, like NordVPN itself, and Ember's web traffic uses TCP, not QUIC, while an account is linked.
+- If the NordVPN app is connected, it already protects Ember. Using both sends traffic through two servers, which is slower.
+
+This uses NordVPN's public server list and account service. Ember isn't made or endorsed by NordVPN, which could change them.
+
+## Build
+
+Needs Rust and the Visual Studio C++ build tools.
+
+    cargo build --release
+
+To build one for others, use `tools/build-release.ps1` instead: it keeps your Windows user name out of the program.
+
+The browser is `target/release/ember.exe`. To build the installer, raise `version` in `Cargo.toml` and run:
+
+    powershell -ExecutionPolicy Bypass -File tools\make-installer.ps1 target\release\ember.exe
+
+If the linker reports `LNK1104`, the folder path is too long: move the project somewhere shorter.
+
+## Data
+
+Settings, open tabs, bookmarks, history, site permissions, cookies, cached files, filters and the encrypted NordVPN key are in `%LOCALAPPDATA%\Ember`. The web engine also remembers what you type in forms, such as names and addresses. Apart from the key and the passwords, Ember doesn't encrypt its own files, so anyone using your Windows account can read them. Set `EMBER_DATA_DIR` to use another folder; give it an empty one of its own.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New, close, reopen tab |
+| Ctrl+Shift+N | New private tab |
+| Ctrl+Tab, Ctrl+1 to 9 | Switch tab |
+| Ctrl+L | Address bar |
+| Ctrl+H, Ctrl+Shift+O | History, bookmarks |
+| Ctrl+D | Bookmark this page |
+| Ctrl+Shift+B | Show or hide the bookmarks bar |
+| Ctrl+Shift+Del | Clear browsing data |
+| Ctrl+Shift+A | Search tabs |
+| Ctrl+Shift+E | Sidebar |
+| Ctrl+Shift+S, F9 | Screenshot, reading view |
+| Ctrl+F, Ctrl+P, Ctrl+J | Find, print, downloads |
+| F11, F12 | Full screen, developer tools |
+
+## Licences
+
+`assets/scriptlets.json` is generated from [uBlock Origin](https://github.com/gorhill/uBlock) 1.78.2 (GPL-3.0) and is built into the browser. So Ember is under the [GNU GPL, version 3](LICENSE). The libraries in it keep their own licences, listed in [THIRD-PARTY.txt](THIRD-PARTY.txt); `python tools/make-notices.py` writes that file again. Ember uses Microsoft's WebView2, whose SmartScreen check sends data to Microsoft.
+
+Ember is not connected with Brave, Opera, NordVPN or uBlock Origin.
+
+To update it, check out a newer uBlock release, add a `package.json` containing `{"type":"module"}` to it, run `node tools/update-scriptlets.mjs <checkout>`, and rebuild.

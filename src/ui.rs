@@ -1,0 +1,2375 @@
+//! The natively drawn tab strip and toolbar. No web engine is involved, so it costs almost no memory.
+
+use std::{ffi::c_void, ptr, rc::Rc, sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed}};
+use windows::core::{w, PCWSTR};
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{Gdi::*, GdiPlus::*},
+    UI::Shell::SHCreateMemStream,
+};
+
+pub const STRIP: i32 = 40;
+pub const BAR: i32 = 46;
+const MARKS: i32 = 34;
+
+/// Sizes of the parts at the left: the sidebar with apps, the column of tabs, and the panel of an app.
+const SIDE: i32 = 48;
+const COLUMN: i32 = 220;
+const PANEL: i32 = 420;
+const HEADER: i32 = 36;
+const GAP: i32 = 4;
+/// A new tab's tiles.
+const TILE: (i32, i32) = (112, 92);
+const TILE_GAP: i32 = 8;
+/// A new tab's search box: its height, and its smallest and greatest width.
+const SEARCH_BOX: (i32, i32, i32) = (46, 200, 600);
+/// A pinned tab in the strip, with the gap after it.
+const PINNED: i32 = 42;
+const POP_UPS: i32 = 44;
+
+pub struct Theme { pub name: &'static str, bg: u32, surface: u32, field: u32, hover: u32, text: u32, dim: u32, faint: u32, accent: u32 }
+
+pub const THEMES: &[Theme] = &[
+    Theme { name: "Ember", bg: 0x17181c, surface: 0x26282e, field: 0x17181c, hover: 0x363941, text: 0xe8e9ec, dim: 0x9a9ea8, faint: 0x5d616b, accent: 0xff7a3d },
+    Theme { name: "Crimson", bg: 0x170f12, surface: 0x291b20, field: 0x130b0e, hover: 0x3e2930, text: 0xf2e7ea, dim: 0xb09aa0, faint: 0x74595f, accent: 0xff3b5c },
+    Theme { name: "Ultraviolet", bg: 0x13101f, surface: 0x221d35, field: 0x0f0c19, hover: 0x342d4f, text: 0xebe8f6, dim: 0xa29bbc, faint: 0x675f85, accent: 0xa872ff },
+    Theme { name: "Ice", bg: 0x10161c, surface: 0x1c2731, field: 0x0c1116, hover: 0x2b3a47, text: 0xe6eff5, dim: 0x94a7b5, faint: 0x586c7c, accent: 0x6ad4ff },
+    Theme { name: "Acid", bg: 0x0f130e, surface: 0x1d251a, field: 0x0b0f0a, hover: 0x2d3928, text: 0xe9f1e5, dim: 0x9aa993, faint: 0x5d6c57, accent: 0x9dff3c },
+    Theme { name: "Rose", bg: 0x1a1317, surface: 0x2c2028, field: 0x150f13, hover: 0x41303b, text: 0xf4e9ef, dim: 0xb49faa, faint: 0x765f6b, accent: 0xff7eb6 },
+    Theme { name: "Ocean", bg: 0x0c1520, surface: 0x172536, field: 0x08101a, hover: 0x243852, text: 0xe4edf7, dim: 0x91a5bd, faint: 0x546a84, accent: 0x2fd6c3 },
+    Theme { name: "Gold", bg: 0x15130e, surface: 0x262219, field: 0x100e0a, hover: 0x3a3426, text: 0xf3eee1, dim: 0xada590, faint: 0x6e6652, accent: 0xffc23d },
+    Theme { name: "Carbon", bg: 0x0d0d0e, surface: 0x1c1c1e, field: 0x080809, hover: 0x2f2f33, text: 0xeeeeef, dim: 0x9d9da2, faint: 0x606066, accent: 0xe2e4ea },
+];
+const NO_ACCENT: u32 = u32::MAX;
+static THEME: AtomicUsize = AtomicUsize::new(0);
+static OWN_ACCENT: AtomicU32 = AtomicU32::new(NO_ACCENT);
+
+/// Changes the colours of everything drawn from now on. An own accent colour replaces the theme's.
+pub fn set_theme(index: usize, accent: Option<u32>) {
+    THEME.store(if index < THEMES.len() { index } else { 0 }, Relaxed);
+    OWN_ACCENT.store(accent.map_or(NO_ACCENT, |c| c & 0xff_ffff), Relaxed);
+}
+
+fn theme() -> &'static Theme { &THEMES[THEME.load(Relaxed)] }
+pub fn bg() -> u32 { theme().bg }
+pub fn surface() -> u32 { theme().surface }
+pub fn field() -> u32 { theme().field }
+pub fn text() -> u32 { theme().text }
+pub fn accent() -> u32 {
+    match OWN_ACCENT.load(Relaxed) { NO_ACCENT => theme().accent, own => own }
+}
+fn hover() -> u32 { theme().hover }
+fn dim() -> u32 { theme().dim }
+fn faint() -> u32 { theme().faint }
+/// Between the background and a surface: a tab under the mouse.
+fn tint() -> u32 { mix(bg(), surface(), 75) }
+
+/// `b` over `a`, in percent.
+fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    [16, 8, 0].iter().map(|s| ((a >> s & 0xff) * (100 - percent) + (b >> s & 0xff) * percent) / 100 << s).sum()
+}
+
+/// Black or white, whichever is easier to read on this colour.
+fn ink(on: u32) -> u32 {
+    let light = (on >> 16 & 0xff) * 299 + (on >> 8 & 0xff) * 587 + (on & 0xff) * 114;
+    if light > 140_000 { 0x141518 } else { 0xffffff }
+}
+
+/// Reads "#ff7a3d", "ff7a3d" or "#f73".
+pub fn parse_color(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let s = s.strip_prefix('#').unwrap_or(s);
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(s, 16).ok()?;
+    match s.len() {
+        6 => Some(n),
+        3 => Some((n >> 8 & 15) * 0x11_0000 | (n >> 4 & 15) * 0x1100 | (n & 15) * 0x11),
+        _ => None,
+    }
+}
+
+pub const GROUP_COLORS: &[(&str, u32)] = &[("Orange", 0xff9152), ("Red", 0xf4606c), ("Yellow", 0xf2c94c), ("Green", 0x5fcf80),
+    ("Cyan", 0x4fd0d9), ("Blue", 0x5b9dff), ("Purple", 0xa98bff), ("Pink", 0xf582c0)];
+
+const PRIVATE: u32 = 0xa98bff;
+const GOOD: u32 = 0x4cc38a;
+const BAD: u32 = 0xff5c5c;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit { SearchBox, Engine, PopUps, Section(usize), None, Tab(usize), Close(usize), Plus, Back, Forward, Reload, Field, Star, Vpn, Shield, Menu, Row(usize), Remove(usize),
+    /// On the bookmarks bar: an entry, the button for those that don't fit, and the rest of the bar.
+    Mark(usize), More, Marks,
+    /// In the sidebar: an app, and the button to add one. Then the buttons above an app's page.
+    Side(usize), SideAdd, PanelReload, PanelOut, PanelClose,
+    /// The coloured name before a group of tabs, and the button with the workspace's name.
+    Group(usize), Workspace,
+    /// On a new tab: a tile, and the one to add another.
+    Dial(usize), DialAdd,
+    /// The other half of a split view, when it has no page.
+    Partner,
+    /// In the address field, for the passwords of this site.
+    Key }
+
+/// Where a dragged entry of the bookmarks bar would go.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place { Before(usize), Into(usize) }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum VpnLight { On, Off, Connecting, Failing }
+
+pub struct Icon(*mut GpBitmap);
+impl Icon {
+    /// A copy for use in a menu, which the caller has to delete.
+    pub fn menu_bitmap(&self, size: i32) -> Option<HBITMAP> {
+        const PREMULTIPLIED: i32 = 0xe200b;
+        unsafe {
+            let mut bmp = ptr::null_mut();
+            GdipCreateBitmapFromScan0(size, size, 0, PREMULTIPLIED, None, &mut bmp);
+            if bmp.is_null() {
+                return None;
+            }
+            let bmp = Icon(bmp);
+            let mut g = ptr::null_mut();
+            GdipGetImageGraphicsContext(bmp.0 as _, &mut g);
+            if g.is_null() {
+                return None;
+            }
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRectI(g, self.0 as _, 0, 0, size, size);
+            GdipDeleteGraphics(g);
+            let mut out = HBITMAP::default();
+            (GdipCreateHBITMAPFromBitmap(bmp.0, &mut out, 0) == Ok && !out.is_invalid()).then_some(out)
+        }
+    }
+
+    pub fn from_png(data: &[u8]) -> Option<Rc<Icon>> {
+        unsafe {
+            let stream = SHCreateMemStream(Some(data))?;
+            let mut bmp = ptr::null_mut();
+            (GdipCreateBitmapFromStream(&stream, &mut bmp) == Ok && !bmp.is_null()).then(|| Rc::new(Icon(bmp)))
+        }
+    }
+}
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { GdipDisposeImage(self.0 as *mut GpImage) };
+    }
+}
+
+const SMALL: u32 = 32;
+
+/// The image as a PNG of at most 32 by 32 pixels, or nothing if it isn't a usable image.
+pub fn small_png(data: &[u8]) -> Option<Vec<u8>> {
+    let icon = Icon::from_png(data)?;
+    unsafe {
+        let (mut w, mut h) = (0, 0);
+        GdipGetImageWidth(icon.0 as _, &mut w);
+        GdipGetImageHeight(icon.0 as _, &mut h);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        if w <= SMALL && h <= SMALL && data.len() <= 8192 {
+            return Some(data.to_vec());
+        }
+        let most = w.max(h);
+        let (sw, sh) = ((w * SMALL / most).max(1) as i32, (h * SMALL / most).max(1) as i32);
+        draw_png(SMALL, |g| {
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRectI(g, icon.0 as _, (SMALL as i32 - sw) / 2, (SMALL as i32 - sh) / 2, sw, sh);
+        })
+    }
+}
+
+/// Draws on an empty square image and returns it as a PNG.
+unsafe fn draw_png(size: u32, draw: impl FnOnce(*mut GpGraphics)) -> Option<Vec<u8>> {
+    const PNG: windows::core::GUID = windows::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+    const ARGB: i32 = 0x26200a;
+    let mut bmp = ptr::null_mut();
+    GdipCreateBitmapFromScan0(size as i32, size as i32, 0, ARGB, None, &mut bmp);
+    if bmp.is_null() {
+        return None;
+    }
+    let bmp = Icon(bmp);
+    let mut g = ptr::null_mut();
+    GdipGetImageGraphicsContext(bmp.0 as _, &mut g);
+    if g.is_null() {
+        return None;
+    }
+    draw(g);
+    GdipDeleteGraphics(g);
+    let stream = SHCreateMemStream(None)?;
+    if GdipSaveImageToStream(bmp.0 as _, &stream, &PNG, ptr::null()) != Ok {
+        return None;
+    }
+    stream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None).ok()?;
+    Some(crate::web::read(&stream)).filter(|p| !p.is_empty())
+}
+
+#[cfg(test)]
+pub fn test_png(size: u32, argb: u32) -> Vec<u8> {
+    start_gdiplus();
+    unsafe { draw_png(size, |g| { GdipGraphicsClear(g, argb); }).unwrap() }
+}
+
+#[cfg(test)]
+pub fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    let n = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    Some((n(16)?, n(20)?))
+}
+
+#[derive(Default)]
+pub struct TabView {
+    pub title: String,
+    pub icon: Option<Rc<Icon>>,
+    pub private: bool,
+    pub loading: bool,
+    pub asleep: bool,
+    pub muted: bool,
+    pub playing: bool,
+    /// Small, without a title or a button to close it. Pinned tabs come first.
+    pub pinned: bool,
+    /// Index into the groups. Tabs of one group are next to each other.
+    pub group: Option<usize>,
+}
+
+pub struct GroupView {
+    pub name: String,
+    pub color: u32,
+    /// Only its name shows, and the active tab if that is one of them.
+    pub collapsed: bool,
+}
+
+/// An app in the sidebar.
+pub struct SideView {
+    pub name: String,
+    /// Drawn instead of the first letters of the name, if not empty.
+    pub glyph: &'static str,
+    pub color: u32,
+    pub icon: Option<Rc<Icon>>,
+    pub open: bool,
+    pub live: bool,
+    pub playing: bool,
+}
+
+/// A tile on a new tab.
+pub struct DialView {
+    pub title: String,
+    pub icon: Option<Rc<Icon>>,
+}
+
+/// An entry on the bookmarks bar.
+pub struct Mark {
+    pub title: String,
+    pub folder: bool,
+    icon: Option<Rc<Icon>>,
+    /// Width of the title in pixels.
+    width: i32,
+}
+
+pub struct View {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub tabs: Vec<TabView>,
+    pub active: usize,
+    pub back: bool,
+    pub forward: bool,
+    pub starred: bool,
+    pub shield_on: bool,
+    pub shield_ready: bool,
+    pub blocked: u32,
+    /// The page came over a connection that others can read.
+    pub insecure: bool,
+    /// `None` when no VPN account is linked.
+    pub vpn: Option<VpnLight>,
+    /// Shown when the active tab has no page: (heading, hint).
+    pub blank: Option<(String, String)>,
+    /// A new tab shows the animated logo: which tab, and whether it is private.
+    pub logo: Option<(u32, bool)>,
+    /// The history or bookmarks page, when that is what the active tab shows.
+    pub panel: Option<Panel>,
+    /// Empty when the bookmarks bar is hidden.
+    pub marks: Vec<Mark>,
+    /// Set while an entry of the bar is being dragged.
+    pub drop: Option<Place>,
+    pub groups: Vec<GroupView>,
+    /// The tabs are a column at the left instead of a strip at the top.
+    pub vertical: bool,
+    /// Rows of that column scrolled past.
+    pub tab_scroll: i32,
+    /// The tab in the other half of a split view.
+    pub partner: Option<usize>,
+    /// Shown in the other half when that has no page: (heading, hint).
+    pub partner_blank: Option<(String, String)>,
+    /// The name on the workspace button, which is hidden without one.
+    pub workspace: Option<String>,
+    /// Shows the sidebar even without apps, for the button that adds them.
+    pub side_on: bool,
+    /// The apps in the sidebar, which is otherwise hidden when there are none.
+    pub side: Vec<SideView>,
+    /// The name of the app whose panel is open.
+    pub side_open: Option<String>,
+    /// Shown in the panel while the app has no page yet.
+    pub side_blank: Option<String>,
+    /// Two tabs side by side; true when the active one is on the left.
+    pub split: Option<bool>,
+    /// The key button in the address field.
+    pub key: bool,
+    /// How many windows the page was not allowed to open. Its button in the address field is hidden at 0.
+    pub pop_ups: u32,
+    /// The name of the search engine, for the search box on a new tab.
+    pub engine: String,
+    /// On a new tab: the text box is in the address field at the top, not in the search box on the page.
+    pub typing_on_top: bool,
+    pub dials: Vec<DialView>,
+    pub dial_add: bool,
+    pub fullscreen: bool,
+    pub hover: Hit,
+    pub fonts: Fonts,
+}
+
+#[derive(Default)]
+pub struct Row {
+    pub glyph: &'static str,
+    /// Drawn in place of the glyph.
+    pub icon: Option<Rc<Icon>>,
+    pub title: String,
+    pub detail: String,
+    /// Short text on the right, such as a time.
+    pub note: String,
+    /// A heading between rows, not something to open.
+    pub heading: bool,
+    pub control: Control,
+}
+
+/// What a row has at its right end.
+#[derive(Default, Clone, PartialEq)]
+pub enum Control {
+    /// The button that removes it.
+    #[default]
+    Remove,
+    Switch(bool),
+    /// The present choice, and an arrow because a click offers others.
+    Choice(String),
+    /// The text of a button.
+    Button(String),
+}
+
+pub struct Panel {
+    pub title: &'static str,
+    pub empty: &'static str,
+    pub rows: Vec<Row>,
+    /// Pixels scrolled past.
+    pub scroll: i32,
+    /// For settings: every row is higher, with its detail in a line under the title.
+    pub tall: bool,
+    /// For settings: a list at the left (glyph, title). Each stands for the heading row of the same title.
+    pub sections: Vec<(&'static str, &'static str)>,
+}
+
+/// The suggestions under the address bar, which have a window of their own to sit above the page.
+pub struct DropDown {
+    pub rows: Vec<Row>,
+    pub selected: Option<usize>,
+}
+
+const ROW: i32 = 36;
+const SIDE_ROW: i32 = 44;
+/// The settings: a row, and the list of sections with the gap after it.
+const TALL_ROW: i32 = 54;
+const NAV: i32 = 220;
+const NAV_GAP: i32 = 24;
+const NAV_ROW: i32 = 40;
+
+pub struct Fonts { pub text: HFONT, pub field: HFONT, pub icon: HFONT, pub small: HFONT, pub big: HFONT, pub title: HFONT, pub bold: HFONT }
+impl Fonts {
+    pub fn new(dpi: u32) -> Self {
+        let f = |px: i32, weight: i32, face: PCWSTR| unsafe {
+            CreateFontW(-(px * dpi as i32 / 96), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
+        };
+        let ui = w!("Segoe UI");
+        // Same glyph codes in both; Windows 10 only has the older font.
+        let glyphs = if font_exists(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+        Fonts { text: f(12, 400, ui), field: f(14, 400, ui), icon: f(14, 400, glyphs), small: f(10, 400, glyphs), big: f(34, 600, ui), title: f(22, 600, ui), bold: f(12, 600, ui) }
+    }
+}
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.text, self.field, self.icon, self.small, self.big, self.title, self.bold] {
+            unsafe { let _ = DeleteObject(f.into()); }
+        }
+    }
+}
+
+pub fn font_exists(face: PCWSTR) -> bool {
+    unsafe extern "system" fn found(_: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, out: LPARAM) -> i32 {
+        *(out.0 as *mut bool) = true;
+        0
+    }
+    let mut yes = false;
+    unsafe {
+        let dc = GetDC(None);
+        EnumFontFamiliesW(dc, face, Some(found), LPARAM(&mut yes as *mut _ as isize));
+        ReleaseDC(None, dc);
+    }
+    yes
+}
+
+pub fn colorref(rgb: u32) -> COLORREF {
+    COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16)
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// A square of this size in the middle.
+fn middle(r: RECT, size: i32) -> RECT {
+    rect((r.left + r.right - size) / 2, (r.top + r.bottom - size) / 2, size, size)
+}
+
+/// Where the tabs and what belongs to them go. What doesn't show has an empty rectangle.
+struct Tabs { tabs: Vec<RECT>, groups: Vec<RECT>, plus: RECT, workspace: RECT }
+
+/// A line in the column of tabs.
+#[derive(Clone, Copy, PartialEq)]
+enum Line { Group(usize), Tab(usize) }
+
+/// What a new tab shows, from top to bottom.
+struct NewTab { logo: Option<RECT>, heading: Option<i32>, hint: Option<i32>, search: Option<RECT>, tiles: Vec<RECT> }
+
+impl View {
+    fn s(&self, v: i32) -> i32 { v * self.dpi as i32 / 96 }
+
+    /// The height of the tabs at the top.
+    fn strip(&self) -> i32 { if self.vertical { 0 } else { STRIP } }
+
+    pub fn chrome_height(&self) -> i32 {
+        if self.fullscreen { 0 } else { self.s(self.strip() + BAR + if self.marks.is_empty() { 0 } else { MARKS }) }
+    }
+
+    fn side_width(&self) -> i32 {
+        if self.fullscreen || !self.side_on && self.side.is_empty() { 0 } else { self.s(SIDE) }
+    }
+
+    fn column_width(&self) -> i32 {
+        if self.fullscreen || !self.vertical { 0 } else { self.s(COLUMN).min((self.width - self.side_width()) / 2).max(0) }
+    }
+
+    /// The panel of an app, with its header.
+    fn side_panel(&self) -> Option<RECT> {
+        if self.fullscreen || self.side_open.is_none() {
+            return None;
+        }
+        let left = self.side_width() + self.column_width();
+        let w = self.s(PANEL).min((self.width - left) / 2).max(0);
+        let top = self.chrome_height();
+        Some(RECT { left, top, right: left + w, bottom: self.height.max(top) })
+    }
+
+    /// The left edge of what is left for pages, after the sidebar, the column of tabs and an open panel.
+    pub fn content_left(&self) -> i32 {
+        self.side_panel().map_or(self.side_width() + self.column_width(), |p| p.right)
+    }
+
+    /// Everything that is left for pages: one, or two side by side.
+    fn pages(&self) -> RECT {
+        let (left, top) = (self.content_left(), self.chrome_height());
+        RECT { left, top, right: self.width.max(left), bottom: self.height.max(top) }
+    }
+
+    fn halves(&self) -> Option<[RECT; 2]> {
+        self.split.filter(|_| !self.fullscreen)?;
+        let p = self.pages();
+        // Above both is a line that marks the active one.
+        let top = (p.top + self.s(2)).min(p.bottom);
+        let mid = p.left + (p.right - p.left - self.s(GAP)).max(0) / 2;
+        Some([RECT { top, right: mid, ..p }, RECT { top, left: (mid + self.s(GAP)).min(p.right), ..p }])
+    }
+
+    /// Where the active tab's page goes.
+    pub fn page_rect(&self) -> RECT {
+        self.halves().map_or(self.pages(), |h| h[if self.split == Some(true) { 0 } else { 1 }])
+    }
+
+    /// Where the page in the other half of a split view goes. Empty without one.
+    pub fn partner_rect(&self) -> RECT {
+        self.halves().map_or(RECT::default(), |h| h[if self.split == Some(true) { 1 } else { 0 }])
+    }
+
+    /// Where the page of the open app goes. Empty without one.
+    pub fn side_page_rect(&self) -> RECT {
+        self.side_panel().map_or(RECT::default(), |p| RECT { top: (p.top + self.s(HEADER)).min(p.bottom), right: (p.right - self.s(1)).max(p.left), ..p })
+    }
+
+    /// Replaces the entries on the bookmarks bar: (title, whether it is a folder, icon).
+    pub fn set_marks(&mut self, marks: Vec<(String, bool, Option<Rc<Icon>>)>) {
+        let font = self.fonts.text;
+        self.marks = measure(|c| marks.into_iter().map(|(title, folder, icon)| Mark { width: c.width(&title, font), title, folder, icon }).collect());
+    }
+
+    /// Where the entries that fit on the bookmarks bar go.
+    pub fn mark_rects(&self) -> Vec<RECT> {
+        let (y, h, gap) = (self.s(self.strip() + BAR + 2), self.s(MARKS - 7), self.s(2));
+        let mut x = self.side_width() + self.s(8);
+        let mut rects = Vec::new();
+        for m in &self.marks {
+            let w = m.width.min(self.s(150)) + self.s(36);
+            if x + w > self.width - self.s(8) {
+                break;
+            }
+            rects.push(rect(x, y, w, h));
+            x += w + gap;
+        }
+        if rects.len() < self.marks.len() {
+            let more = self.more_rect().left;
+            while rects.last().is_some_and(|r| r.right > more) {
+                rects.pop();
+            }
+        }
+        rects
+    }
+
+    /// Whether a dragged entry is still over the bookmarks bar, or close to it.
+    pub fn near_marks(&self, y: i32) -> bool {
+        y >= self.s(self.strip() + BAR - 16) && y < self.s(self.strip() + BAR + MARKS + 16)
+    }
+
+    /// Where entry `from` would go if it were dropped at `x`.
+    pub fn drop_place(&self, x: i32, from: usize) -> Place {
+        let rects = self.mark_rects();
+        let folder = |i: usize| self.marks.get(i).is_some_and(|m| m.folder);
+        for (i, r) in rects.iter().enumerate() {
+            let edge = (r.right - r.left) / 4;
+            if folder(i) && i != from && !folder(from) && x >= r.left + edge && x < r.right - edge {
+                return Place::Into(i);
+            }
+            if x < (r.left + r.right) / 2 {
+                return Place::Before(i);
+            }
+        }
+        Place::Before(rects.len())
+    }
+
+    pub fn more_rect(&self) -> RECT {
+        rect(self.width - self.s(42), self.s(self.strip() + BAR + 2), self.s(34), self.s(MARKS - 7))
+    }
+
+    fn hit_marks(&self, inside: impl Fn(RECT) -> bool) -> Hit {
+        let rects = self.mark_rects();
+        match rects.iter().position(|r| inside(*r)) {
+            Some(i) => Hit::Mark(i),
+            None if rects.len() < self.marks.len() && inside(self.more_rect()) => Hit::More,
+            None => Hit::Marks,
+        }
+    }
+
+    fn paint_marks(&self, c: &Canvas) {
+        c.fill(rect(self.side_width(), self.s(self.strip() + BAR), self.width - self.side_width(), self.s(MARKS)), surface());
+        let rects = self.mark_rects();
+        for (i, (m, r)) in self.marks.iter().zip(&rects).enumerate() {
+            if self.hover == Hit::Mark(i) && self.drop.is_none() || self.drop == Some(Place::Into(i)) {
+                c.round(*r, self.s(6), hover());
+            }
+            let icon = RECT { left: r.left + self.s(6), right: r.left + self.s(24), ..*r };
+            self.icon(c, m.icon.as_ref(), if m.folder { FOLDER } else { GLOBE }, icon, dim());
+            c.text(&m.title, RECT { left: r.left + self.s(29), right: r.right - self.s(5), ..*r }, self.fonts.text, text(), DT_END_ELLIPSIS);
+        }
+        if let Some(Place::Before(i)) = self.drop {
+            let x = rects.get(i).map(|r| r.left).or(rects.last().map(|r| r.right + self.s(2))).unwrap_or(self.side_width() + self.s(8));
+            c.fill(rect(x - self.s(2), self.s(self.strip() + BAR + 4), self.s(2), self.s(MARKS - 11)), accent());
+        }
+        if rects.len() < self.marks.len() {
+            let r = self.more_rect();
+            if self.hover == Hit::More {
+                c.round(r, self.s(6), hover());
+            }
+            c.text("»", r, self.fonts.field, text(), DT_CENTER);
+        }
+    }
+
+    /// A site's own icon, or a glyph if there is none, centred in `at`.
+    fn icon(&self, c: &Canvas, icon: Option<&Rc<Icon>>, glyph: &str, at: RECT, color: u32) {
+        match icon {
+            Some(i) => c.image(i, middle(at, self.s(16))),
+            None => c.text(glyph, at, self.fonts.icon, color, DT_CENTER),
+        }
+    }
+
+    /// The groups' names and the tabs that show, in order.
+    fn lines(&self) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let group = t.group.and_then(|g| Some((g, self.groups.get(g)?)));
+            if let Some((g, _)) = group.filter(|(g, _)| !lines.contains(&Line::Group(*g))) {
+                lines.push(Line::Group(g));
+            }
+            if i == self.active || !group.is_some_and(|(_, g)| g.collapsed) {
+                lines.push(Line::Tab(i));
+            }
+        }
+        lines
+    }
+
+    /// How many tabs a collapsed group has.
+    fn count(&self, group: usize) -> String {
+        if !self.groups[group].collapsed {
+            return String::new();
+        }
+        self.tabs.iter().filter(|t| t.group == Some(group)).count().to_string()
+    }
+
+    /// The width of a group's name with what is around it.
+    fn chip_width(&self, c: &Canvas, group: usize) -> i32 {
+        let part = |s: &str, most| if s.is_empty() { 0 } else { c.width(s, self.fonts.bold).min(self.s(most)) };
+        match (part(&self.groups[group].name, 110), part(&self.count(group), 40)) {
+            (0, 0) => self.s(14),
+            (0, w) | (w, 0) => w + self.s(16),
+            (name, count) => name + count + self.s(22),
+        }
+    }
+
+    fn column(&self) -> RECT {
+        let (left, top) = (self.side_width(), self.chrome_height());
+        RECT { left, top, right: left + self.column_width(), bottom: self.height.max(top) }
+    }
+
+    /// In the column of tabs: where the lines begin, and how many fit. The button for a new tab comes after them.
+    fn column_lines(&self, all: usize) -> (i32, usize) {
+        let c = self.column();
+        let top = c.top + self.s(if self.workspace.is_some() { 48 } else { 8 });
+        let room = ((c.bottom - top - self.s(4)) / self.s(ROW)).max(0) as usize;
+        (top, if all < room { all } else { room.saturating_sub(1).max(1) })
+    }
+
+    /// The first line that shows in the column of tabs.
+    fn first_line(&self, all: usize) -> usize {
+        (self.tab_scroll.max(0) as usize).min(all.saturating_sub(self.column_lines(all).1))
+    }
+
+    pub fn scroll_tabs(&mut self, by: i32) {
+        if self.vertical {
+            self.tab_scroll = self.first_line(self.lines().len()) as i32;
+            self.tab_scroll += by;
+            self.tab_scroll = self.first_line(self.lines().len()) as i32;
+        }
+    }
+
+    /// Whether the mouse is where the tabs are.
+    pub fn over_tabs(&self, x: i32, y: i32) -> bool {
+        let c = if self.vertical { self.column() } else { RECT { left: self.side_width(), top: 0, right: self.width, bottom: self.s(STRIP) } };
+        !self.fullscreen && x >= c.left && x < c.right && y >= c.top && y < c.bottom
+    }
+
+    /// Scrolls the column of tabs so that the active one shows.
+    pub fn reveal_tab(&mut self) {
+        let lines = self.lines();
+        let (first, fit) = (self.first_line(lines.len()), self.column_lines(lines.len()).1);
+        if let Some(at) = lines.iter().position(|l| *l == Line::Tab(self.active)).filter(|_| self.vertical) {
+            self.tab_scroll = first.clamp((at + 1).saturating_sub(fit), at) as i32;
+        }
+    }
+
+    fn tab_rects(&self) -> Tabs {
+        let lines = self.lines();
+        let mut t = Tabs { tabs: vec![RECT::default(); self.tabs.len()], groups: vec![RECT::default(); self.groups.len()], plus: RECT::default(), workspace: RECT::default() };
+        if self.fullscreen {
+            return t;
+        }
+        if self.vertical {
+            let (c, (top, fit), first) = (self.column(), self.column_lines(lines.len()), self.first_line(lines.len()));
+            let (left, right) = (c.left + self.s(8), c.right - self.s(9));
+            let at = |i: usize| RECT { left, right, top: top + i as i32 * self.s(ROW) + self.s(2), bottom: top + (i as i32 + 1) * self.s(ROW) - self.s(2) };
+            if self.workspace.is_some() {
+                t.workspace = RECT { left, right, top: c.top + self.s(8), bottom: c.top + self.s(40) };
+            }
+            let shown = &lines[first..(first + fit).min(lines.len())];
+            for (i, l) in shown.iter().enumerate() {
+                match *l {
+                    Line::Group(g) => t.groups[g] = at(i),
+                    // Tabs of a group stand a little to the right, after the line in its colour.
+                    Line::Tab(n) => t.tabs[n] = RECT { left: left + if self.group_of(n).is_some() { self.s(10) } else { 0 }, ..at(i) },
+                }
+            }
+            t.plus = at(shown.len());
+            return t;
+        }
+        let mut x = self.side_width() + self.s(8);
+        if let Some(name) = &self.workspace {
+            let w = measure(|c| c.width(name, self.fonts.bold)) + self.s(34);
+            t.workspace = rect(x, self.s(9), w.min(self.s(120)).min((self.width - x) / 4), self.s(26));
+            x = t.workspace.right + self.s(8);
+        }
+        // The names of groups never take more than half of the room, or the tabs would be too small to hit.
+        let groups: Vec<usize> = lines.iter().filter_map(|l| if let Line::Group(g) = l { Some(*g) } else { None }).collect();
+        let pinned = lines.iter().filter(|l| matches!(l, Line::Tab(i) if self.tabs[*i].pinned)).count() as i32;
+        let mut chips = vec![0; self.groups.len()];
+        if !groups.is_empty() {
+            measure(|c| groups.iter().for_each(|&g| chips[g] = self.chip_width(c, g) + self.s(6)));
+            let (all, most) = (chips.iter().sum::<i32>(), (self.width - x - self.s(48 + pinned * PINNED)).max(0) / 2);
+            if all > most {
+                chips.iter_mut().filter(|w| **w > 0).for_each(|w| *w = (*w * most / all).max(self.s(20)));
+            }
+        }
+        // Pinned tabs only get smaller once the others can't.
+        let n = (lines.len() - groups.len()) as i32 - pinned;
+        let room = self.width - x - self.s(48) - chips.iter().sum::<i32>();
+        let small = ((room - n * self.s(14)) / pinned.max(1)).clamp(self.s(14), self.s(PINNED));
+        let w = ((room - pinned * small) / n.max(1)).clamp(self.s(14), self.s(230));
+        for l in &lines {
+            match *l {
+                Line::Group(g) => {
+                    t.groups[g] = rect(x, self.s(12), chips[g] - self.s(6), self.s(20));
+                    x += chips[g];
+                }
+                Line::Tab(i) => {
+                    let w = if self.tabs[i].pinned { small } else { w };
+                    t.tabs[i] = rect(x, self.s(5), w - self.s(3), self.s(STRIP - 5));
+                    x += w;
+                }
+            }
+        }
+        t.plus = rect((x + self.s(2)).min(self.width - self.s(36)), self.s(8), self.s(28), self.s(28));
+        t
+    }
+
+    fn group_of(&self, tab: usize) -> Option<&GroupView> {
+        self.groups.get(self.tabs.get(tab)?.group?)
+    }
+
+    fn close_rect(&self, i: usize, t: RECT) -> Option<RECT> {
+        let room = t.right - t.left > self.s(70);
+        (!self.tabs.get(i).is_some_and(|t| t.pinned) && (room || i == self.active && t.right - t.left > self.s(30)))
+            .then(|| rect(t.right - self.s(26), t.top + self.s(if self.vertical { 6 } else { 7 }), self.s(20), self.s(20)))
+    }
+
+    fn button(&self, h: Hit) -> RECT {
+        let (x, y) = (self.side_width(), self.s(self.strip() + 6));
+        let (w, bh) = (self.s(34), self.s(34));
+        let f = self.field_rect();
+        match h {
+            Hit::Back => rect(x + self.s(8), y, w, bh),
+            Hit::Forward => rect(x + self.s(44), y, w, bh),
+            Hit::Reload => rect(x + self.s(80), y, w, bh),
+            Hit::Key => rect(f.right - self.s(64), f.top + self.s(2), if self.key_shows() { self.s(30) } else { 0 }, self.s(30)),
+            Hit::PopUps => {
+                let w = if self.pop_ups_show() { self.s(POP_UPS) } else { 0 };
+                rect(f.right - self.s(if self.key_shows() { 64 } else { 34 }) - w, f.top + self.s(2), w, self.s(30))
+            }
+            Hit::Star => rect(f.right - self.s(34), f.top + self.s(2), self.s(30), self.s(30)),
+            Hit::Vpn => rect(self.width - self.s(166), y, if self.vpn.is_some() { self.s(54) } else { 0 }, bh),
+            Hit::Shield => rect(self.width - self.s(110), y, self.s(62), bh),
+            Hit::Menu => rect(self.width - self.s(42), y, w, bh),
+            _ => f,
+        }
+    }
+
+    /// There is a button for passwords, and room for it.
+    fn key_shows(&self) -> bool {
+        let f = self.field_rect();
+        self.key && f.right - f.left >= self.s(130)
+    }
+
+    /// There is a button for blocked windows, and room for it beside the one for passwords.
+    fn pop_ups_show(&self) -> bool {
+        let f = self.field_rect();
+        self.pop_ups > 0 && f.right - f.left >= self.s(if self.key_shows() { 174 } else { 144 })
+    }
+
+    /// The bottom left corner of anything that can be hit, for a menu.
+    pub fn anchor(&self, h: Hit) -> (i32, i32) {
+        let r = self.hit_rect(h);
+        (r.left, r.bottom)
+    }
+
+    fn hit_rect(&self, h: Hit) -> RECT {
+        let at = |rects: Vec<RECT>, i: usize| rects.get(i).copied().unwrap_or_default();
+        match h {
+            Hit::None => RECT::default(),
+            Hit::Tab(i) => at(self.tab_rects().tabs, i),
+            Hit::Close(i) => self.close_rect(i, at(self.tab_rects().tabs, i)).unwrap_or_default(),
+            Hit::Group(i) => at(self.tab_rects().groups, i),
+            Hit::Plus => self.tab_rects().plus,
+            Hit::Workspace => self.tab_rects().workspace,
+            Hit::Remove(i) if !self.removable(i) => RECT::default(),
+            Hit::Row(i) | Hit::Remove(i) => {
+                let (l, row, scroll) = (self.list_rect(), self.row(), self.panel.as_ref().map_or(0, |p| p.scroll));
+                let left = if matches!(h, Hit::Row(_)) { l.left } else { l.right - self.s(36) };
+                RECT { left, right: l.right, ..rect(0, l.top + i as i32 * row - scroll, 0, row) }
+            }
+            Hit::Section(i) => at(self.section_rects(), i),
+            Hit::Engine => self.new_tab().search.map_or(RECT::default(), |b| self.engine_rect(b)),
+            Hit::SearchBox => self.new_tab().search.map_or(RECT::default(), |b| RECT { left: self.engine_rect(b).right, ..b }),
+            Hit::Mark(i) => at(self.mark_rects(), i),
+            Hit::More => self.more_rect(),
+            Hit::Marks => rect(self.side_width(), self.s(self.strip() + BAR), self.width - self.side_width(), self.s(MARKS)),
+            Hit::Side(i) => if i < self.side_shown() { self.side_rect(i) } else { RECT::default() },
+            Hit::SideAdd => if self.side_width() > 0 { self.side_rect(self.side_shown()) } else { RECT::default() },
+            Hit::PanelReload => self.header_button(2),
+            Hit::PanelOut => self.header_button(1),
+            Hit::PanelClose => self.header_button(0),
+            Hit::Dial(_) | Hit::DialAdd => {
+                let tiles = self.new_tab().tiles;
+                tiles.iter().enumerate().find(|(i, _)| self.dial_hit(*i, tiles.len()) == h).map_or(RECT::default(), |t| *t.1)
+            }
+            Hit::Partner => if self.partner_blank.is_some() { self.partner_rect() } else { RECT::default() },
+            _ => self.button(h),
+        }
+    }
+
+    /// How many apps fit in the sidebar. The others can only be reached through the button at its end.
+    pub fn side_shown(&self) -> usize {
+        self.side.len().min(((self.height - self.s(12)) / self.s(SIDE_ROW) - 1).max(0) as usize)
+    }
+
+    fn side_rect(&self, i: usize) -> RECT {
+        rect(0, self.s(6) + i as i32 * self.s(SIDE_ROW), self.s(SIDE), self.s(SIDE_ROW))
+    }
+
+    /// The buttons above an app's page, counted from the right.
+    fn header_button(&self, i: i32) -> RECT {
+        let Some(p) = self.side_panel() else { return RECT::default() };
+        let w = self.s(30).min((p.right - p.left - self.s(8)) / 3).max(0);
+        rect(p.right - self.s(5) - (i + 1) * w, p.top + self.s(4), w, self.s(28))
+    }
+
+    pub fn vpn_anchor(&self) -> (i32, i32) {
+        let r = self.button(Hit::Vpn);
+        (r.right, r.bottom)
+    }
+
+    pub fn menu_anchor(&self) -> (i32, i32) {
+        let r = self.button(Hit::Menu);
+        (r.right, r.bottom)
+    }
+
+    fn field_rect(&self) -> RECT {
+        let x = self.side_width() + self.s(122);
+        rect(x, self.s(self.strip() + 6), (self.width - self.s(if self.vpn.is_some() { 174 } else { 118 }) - x).max(self.s(60)), self.s(34))
+    }
+
+    /// Where the text box goes: inside the search box of a new tab, or the rounded address field.
+    pub fn edit_rect(&self) -> RECT {
+        self.search_here().map_or(self.field_text(), |b| self.search_text(b))
+    }
+
+    /// The search box, while that is where the text box is.
+    fn search_here(&self) -> Option<RECT> {
+        self.new_tab().search.filter(|_| !self.typing_on_top)
+    }
+
+    fn field_text(&self) -> RECT {
+        let f = self.field_rect();
+        let warning = if self.insecure { self.s(22) } else { 0 };
+        let buttons = if self.key_shows() { self.s(30) } else { 0 } + if self.pop_ups_show() { self.s(POP_UPS) } else { 0 };
+        rect(f.left + self.s(14) + warning, f.top + self.s(8), (f.right - f.left - self.s(52) - warning - buttons).max(10), self.s(20))
+    }
+
+    fn search_text(&self, b: RECT) -> RECT {
+        let left = self.engine_rect(b).right + self.s(10);
+        rect(left, (b.top + b.bottom - self.s(20)) / 2, (b.right - self.s(18) - left).max(10), self.s(20))
+    }
+
+    /// The button at the left in the search box. A small box only has room for its glyphs.
+    fn engine_rect(&self, b: RECT) -> RECT {
+        let name = if self.engine.is_empty() || b.right - b.left < self.s(320) { 0 } else { measure(|c| c.width(&self.engine, self.fonts.text)).min(self.s(110)) + self.s(6) };
+        rect(b.left + self.s(6), b.top + self.s(6), self.s(52) + name, b.bottom - b.top - self.s(12))
+    }
+
+    /// The strip of rows on an own page.
+    fn list_rect(&self) -> RECT {
+        let p = self.page_rect();
+        let nav = self.nav_width();
+        let w = (p.right - p.left - self.s(48) - nav).min(self.s(if nav > 0 { 760 } else { 900 })).max(0);
+        let x = (p.left + p.right - w + nav) / 2;
+        RECT { left: x, top: p.top + self.s(76), right: x + w, bottom: p.bottom }
+    }
+
+    /// The height of a row on an own page.
+    fn row(&self) -> i32 {
+        self.s(if self.panel.as_ref().is_some_and(|p| p.tall) { TALL_ROW } else { ROW })
+    }
+
+    fn removable(&self, i: usize) -> bool {
+        self.panel.as_ref().and_then(|p| p.rows.get(i)).is_some_and(|r| r.control == Control::Remove && !r.heading)
+    }
+
+    /// The list of sections with the gap after it, if there is one and room for it.
+    fn nav_width(&self) -> i32 {
+        let p = self.page_rect();
+        let there = self.panel.as_ref().is_some_and(|p| !p.sections.is_empty()) && p.right - p.left >= self.s(760);
+        if there { self.s(NAV + NAV_GAP) } else { 0 }
+    }
+
+    /// Where the sections go. In a low window only some show, the present one always.
+    fn section_rects(&self) -> Vec<RECT> {
+        let (l, Some(p)) = (self.list_rect(), self.panel.as_ref().filter(|_| self.nav_width() > 0)) else { return vec![] };
+        let fit = ((l.bottom - l.top) / self.s(NAV_ROW)).max(0) as usize;
+        let first = (self.section() + 1).saturating_sub(fit);
+        (0..p.sections.len()).map(|i| if i < first || i >= first + fit { RECT::default() } else {
+            rect(l.left - self.nav_width(), l.top + (i - first) as i32 * self.s(NAV_ROW), self.s(NAV), self.s(NAV_ROW - 4))
+        }).collect()
+    }
+
+    /// How far down in the list the heading of a section is.
+    fn section_top(&self, i: usize) -> Option<i32> {
+        let p = self.panel.as_ref()?;
+        let title = p.sections.get(i)?.1;
+        p.rows.iter().position(|r| r.heading && r.title == title).map(|at| at as i32 * self.row())
+    }
+
+    /// The section whose heading was the last to be scrolled past.
+    fn section(&self) -> usize {
+        let Some(p) = &self.panel else { return 0 };
+        let tops = (0..p.sections.len()).filter_map(|i| Some((self.section_top(i)?, i)));
+        let tops: Vec<_> = tops.collect();
+        tops.iter().filter(|t| t.0 <= p.scroll).max().or(tops.iter().min()).map_or(0, |t| t.1)
+    }
+
+    /// Scrolls the settings to a section.
+    pub fn show_section(&mut self, i: usize) {
+        let most = self.most_scroll();
+        if let (Some(y), Some(p)) = (self.section_top(i), &mut self.panel) {
+            p.scroll = y.min(most);
+        }
+    }
+
+    fn find_field(&self) -> RECT {
+        let l = self.list_rect();
+        let w = self.s(300).min((l.right - l.left) / 2);
+        rect(l.right - w, self.page_rect().top + self.s(24), w, self.s(34))
+    }
+
+    /// Where the search box of an own page goes.
+    pub fn find_rect(&self) -> RECT {
+        let f = self.find_field();
+        rect(f.left + self.s(14), f.top + self.s(8), (f.right - f.left - self.s(28)).max(10), self.s(20))
+    }
+
+    /// How far an own page can be scrolled. The heading of the last section can always get to the top.
+    fn most_scroll(&self) -> i32 {
+        let (l, row, Some(p)) = (self.list_rect(), self.row(), &self.panel) else { return 0 };
+        let last = if self.nav_width() > 0 { (0..p.sections.len()).filter_map(|i| self.section_top(i)).max() } else { None };
+        (p.rows.len() as i32 * row + row / 2 - (l.bottom - l.top)).max(last.unwrap_or(0))
+    }
+
+    pub fn scroll_panel(&mut self, by: i32) {
+        let (row, most) = (self.row(), self.most_scroll());
+        if let Some(p) = &mut self.panel {
+            p.scroll = (p.scroll + by * row).clamp(0, most);
+        }
+    }
+
+    /// Rows that fit on an own page.
+    pub fn page_rows(&self) -> i32 {
+        let l = self.list_rect();
+        ((l.bottom - l.top) / self.row() - 1).max(1)
+    }
+
+    pub fn drop_down_rect(&self, rows: usize) -> RECT {
+        let f = self.search_here().unwrap_or(self.field_rect());
+        rect(f.left, f.bottom + self.s(4), f.right - f.left, rows as i32 * self.s(ROW) + self.s(12))
+    }
+
+    pub fn drop_down_row(&self, y: i32, rows: usize) -> Option<usize> {
+        let i = (y - self.s(6)).div_euclid(self.s(ROW));
+        (i >= 0 && (i as usize) < rows).then_some(i as usize)
+    }
+
+    fn hit_panel(&self, x: i32, y: i32) -> Hit {
+        let (l, Some(p)) = (self.list_rect(), &self.panel) else { return Hit::None };
+        if let Some(i) = self.section_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+            return Hit::Section(i);
+        }
+        if x < l.left || x >= l.right || y < l.top || y >= l.bottom {
+            return Hit::None;
+        }
+        let i = ((y - l.top + p.scroll) / self.row()) as usize;
+        match p.rows.get(i) {
+            Some(r) if !r.heading => if r.control == Control::Remove && x >= l.right - self.s(36) { Hit::Remove(i) } else { Hit::Row(i) },
+            _ => Hit::None,
+        }
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Hit {
+        let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        let first = |hits: &[Hit]| hits.iter().copied().find(|h| inside(self.hit_rect(*h))).unwrap_or(Hit::None);
+        if x < self.side_width() {
+            return (0..self.side_shown()).find(|i| inside(self.side_rect(*i))).map_or(first(&[Hit::SideAdd]), Hit::Side);
+        }
+        if y >= self.chrome_height() {
+            if inside(self.column()) {
+                return self.hit_tabs(inside);
+            }
+            if self.side_panel().is_some_and(inside) {
+                return first(&[Hit::PanelClose, Hit::PanelOut, Hit::PanelReload]);
+            }
+            if inside(self.hit_rect(Hit::Partner)) {
+                return Hit::Partner;
+            }
+            return if self.panel.is_some() { self.hit_panel(x, y) } else {
+                match first(&[Hit::Engine, Hit::SearchBox]) { Hit::None => self.hit_dials(inside), h => h }
+            };
+        }
+        if y >= self.s(self.strip() + BAR) {
+            return self.hit_marks(inside);
+        }
+        match first(&[Hit::Back, Hit::Forward, Hit::Reload, Hit::Star, Hit::Key, Hit::PopUps, Hit::Vpn, Hit::Shield, Hit::Menu, Hit::Field]) {
+            Hit::None if !self.vertical => self.hit_tabs(inside),
+            h => h,
+        }
+    }
+
+    fn hit_tabs(&self, inside: impl Fn(RECT) -> bool) -> Hit {
+        let t = self.tab_rects();
+        let find = |rects: &[RECT]| rects.iter().position(|r| inside(*r));
+        if inside(t.plus) {
+            Hit::Plus
+        } else if inside(t.workspace) {
+            Hit::Workspace
+        } else if let Some(i) = find(&t.groups) {
+            Hit::Group(i)
+        } else {
+            find(&t.tabs).map_or(Hit::None, |i| if self.close_rect(i, t.tabs[i]).is_some_and(inside) { Hit::Close(i) } else { Hit::Tab(i) })
+        }
+    }
+
+    fn hit_dials(&self, inside: impl Fn(RECT) -> bool) -> Hit {
+        let tiles = self.new_tab().tiles;
+        tiles.iter().position(|r| inside(*r)).map_or(Hit::None, |i| self.dial_hit(i, tiles.len()))
+    }
+
+    /// The last tile is the one to add another.
+    fn dial_hit(&self, i: usize, tiles: usize) -> Hit {
+        if self.dial_add && i + 1 == tiles { Hit::DialAdd } else { Hit::Dial(i) }
+    }
+
+    /// Where the animated logo goes. None if there is no new tab, or no room.
+    pub fn logo_rect(&self) -> Option<RECT> {
+        self.new_tab().logo
+    }
+
+    /// How many entries of the speed dial fit. The others are in the menu of its last tile.
+    pub fn dials_shown(&self) -> usize {
+        self.new_tab().tiles.len().saturating_sub(self.dial_add as usize)
+    }
+
+    fn new_tab(&self) -> NewTab {
+        let mut n = NewTab { logo: None, heading: None, hint: None, search: None, tiles: vec![] };
+        let Some((_, private)) = self.logo.filter(|_| self.panel.is_none()) else { return n };
+        let (p, all) = (self.page_rect(), self.dials.len() + self.dial_add as usize);
+        let (width, height) = (p.right - p.left, p.bottom - p.top);
+        let (tw, th, gap) = (self.s(TILE.0), self.s(TILE.1), self.s(TILE_GAP));
+        let fit = (((width - self.s(32) + gap) / (tw + gap)).clamp(0, 8)) as usize;
+        let most = if fit == 0 { 0 } else { all.div_ceil(fit).min(2) as i32 };
+        let tall = |rows: i32| if rows == 0 { 0 } else { rows * th + (rows - 1) * gap };
+        // Without the search box there is a line about the address field instead.
+        let across = (width - self.s(32)).min(self.s(SEARCH_BOX.2));
+        let boxed = across >= self.s(SEARCH_BOX.1) && height >= self.s(SEARCH_BOX.0 + 16);
+        let lines = if private || !boxed { self.s(68) } else { 0 };
+        let below = if boxed { self.s(SEARCH_BOX.0) } else { 0 };
+        // The space from the bottom of the text to the end of the tiles.
+        let rest = |rows| below + tall(rows) + if boxed && rows > 0 { self.s(24) } else { 0 };
+        // The most rows that leave room for the logo. Then without the logo, and at last without the text.
+        let least = most.min(1);
+        let logo = |rows| {
+            let free = height - lines - rest(rows) - self.s(24);
+            Some((rows, crate::dust::fit(width, if all == 0 { free } else { free * 5 / 4 }, self.dpi)?))
+        };
+        let least_bare = if boxed { 0 } else { 1 };
+        let bare = |lines: i32| (least_bare..=most).rev().map(move |rows| (rows, lines)).find(|r| rest(r.0) + r.1 + self.s(16) <= height);
+        let (rows, lines, logo) = match (least..=most).rev().find_map(logo) {
+            Some((rows, size)) => (rows, lines, Some(size)),
+            None => match bare(lines).or_else(|| bare(0)) {
+                Some((rows, lines)) => (rows, lines, None),
+                None => return n,
+            },
+        };
+        let mut y = p.top + (height - logo.map_or(0, |l| l.1) - lines - rest(rows)) * 2 / 5;
+        if let Some((w, h)) = logo {
+            // The moving picture must not cover anything else.
+            n.logo = Some(rect(p.left + (width - w) / 2, y, w, h));
+            y += h;
+        }
+        if lines > 0 {
+            (n.heading, n.hint) = (Some(y), Some(y + self.s(28)));
+            y += lines;
+        }
+        if boxed {
+            n.search = Some(rect(p.left + (width - across) / 2, y, across, below));
+            y += below + self.s(24);
+        }
+        if rows == 0 {
+            return n;
+        }
+        // Two rows are about as long as each other, rather than one full and one nearly empty.
+        let count = all.min(fit * rows as usize);
+        let across = count.div_ceil(rows as usize);
+        let left = p.left + (width - (across as i32 * (tw + gap) - gap)) / 2;
+        n.tiles = (0..count).map(|i| rect(left + (i % across) as i32 * (tw + gap), y + (i / across) as i32 * (th + gap), tw, th)).collect();
+        n
+    }
+
+    /// Draws everything but the pages. Each part is a picture of its own, so that nothing is drawn over a page.
+    pub fn paint(&self, target: HDC) {
+        let (side, top) = (self.side_width(), self.chrome_height());
+        buffered(target, rect(side, 0, self.width - side, top), |c, r| {
+            c.fill(r, bg());
+            if !self.vertical {
+                self.paint_tabs(c);
+            }
+            self.paint_bar(c);
+            if !self.marks.is_empty() {
+                self.paint_marks(c);
+            }
+        });
+        buffered(target, rect(0, 0, side, self.height), |c, r| self.paint_side(c, r));
+        buffered(target, self.column(), |c, r| {
+            c.fill(r, bg());
+            c.fill(RECT { left: r.right - self.s(1), ..r }, surface());
+            self.paint_tabs(c);
+        });
+        if let Some(p) = self.side_panel() {
+            let page = self.side_page_rect();
+            buffered(target, RECT { bottom: page.top, ..p }, |c, r| self.paint_header(c, r));
+            buffered(target, RECT { left: page.right, top: page.top, ..p }, |c, r| c.fill(r, surface()));
+            if let Some(hint) = &self.side_blank {
+                buffered(target, page, |c, r| self.paint_message(c, r, "", self.fonts.title, hint));
+            }
+        }
+        if let Some([a, b]) = self.halves() {
+            let (all, active) = (self.pages(), self.page_rect());
+            buffered(target, RECT { bottom: a.top, ..all }, |c, r| {
+                c.fill(r, surface());
+                c.fill(RECT { left: active.left, right: active.right, ..r }, accent());
+            });
+            buffered(target, RECT { left: a.right, right: b.left, ..a }, |c, r| c.fill(r, surface()));
+            if let Some((title, hint)) = &self.partner_blank {
+                buffered(target, self.partner_rect(), |c, r| self.paint_message(c, r, title, self.fonts.title, hint));
+            }
+        }
+        if self.blank.is_some() {
+            buffered(target, self.page_rect(), |c, r| self.paint_page(c, r));
+        }
+    }
+
+    fn paint_message(&self, c: &Canvas, at: RECT, title: &str, font: HFONT, hint: &str) {
+        c.fill(at, bg());
+        let mid = at.top + (at.bottom - at.top) * 2 / 5;
+        let line = |y, height| RECT { top: y, bottom: y + self.s(height), ..at };
+        c.text(title, line(mid - self.s(50), 50), font, text(), DT_CENTER | DT_END_ELLIPSIS);
+        c.text(hint, line(mid + self.s(8), 24), self.fonts.field, dim(), DT_CENTER | DT_END_ELLIPSIS);
+    }
+
+    /// The active tab when it has no page: an own page, a new tab, or a message.
+    fn paint_page(&self, c: &Canvas, page: RECT) {
+        c.fill(page, bg());
+        if let Some(p) = &self.panel {
+            return self.paint_panel(c, p);
+        }
+        let Some((title, hint)) = &self.blank else { return };
+        let line = |y, height| RECT { top: y, bottom: y + self.s(height), ..page };
+        let centred = DT_CENTER | DT_END_ELLIPSIS;
+        let n = self.new_tab();
+        if n.logo.is_none() && n.search.is_none() && n.tiles.is_empty() {
+            return self.paint_message(c, page, title, self.fonts.big, hint);
+        }
+        if n.logo.is_some() {
+            c.logo();
+        }
+        let private = self.logo.is_some_and(|l| l.1);
+        if let Some(y) = n.heading {
+            c.text(title, line(y, 26), if n.logo.is_some() { self.fonts.field } else { self.fonts.title }, if private { PRIVATE } else { text() }, centred);
+        }
+        if let Some(y) = n.hint {
+            c.text(hint, RECT { left: page.left + self.s(12), right: page.right - self.s(12), ..line(y, 24) }, self.fonts.field, dim(), centred);
+        }
+        if let Some(b) = n.search {
+            self.paint_search(c, b);
+        }
+        for (i, r) in n.tiles.iter().enumerate() {
+            let hit = self.dial_hit(i, n.tiles.len());
+            let lit = self.hover == hit;
+            if lit {
+                c.round(*r, self.s(12), surface());
+            }
+            let square = rect((r.left + r.right - self.s(52)) / 2, r.top + self.s(9), self.s(52), self.s(52));
+            c.round(square, self.s(14), if lit { hover() } else { surface() });
+            let (title, color) = match self.dials.get(i).filter(|_| hit != Hit::DialAdd) {
+                Some(d) => {
+                    match &d.icon {
+                        Some(icon) => c.image(icon, middle(square, self.s(32))),
+                        None => c.text(&initials(&d.title), square, self.fonts.title, accent(), DT_CENTER),
+                    }
+                    (d.title.as_str(), if lit { text() } else { dim() })
+                }
+                None => {
+                    c.text("\u{E710}", square, self.fonts.icon, if lit { accent() } else { dim() }, DT_CENTER);
+                    ("Add", if lit { text() } else { dim() })
+                }
+            };
+            let below = RECT { left: r.left + self.s(6), right: r.right - self.s(6), top: square.bottom + self.s(4), bottom: r.bottom - self.s(5) };
+            c.text(title, below, self.fonts.text, color, centred);
+        }
+    }
+
+    fn paint_search(&self, c: &Canvas, b: RECT) {
+        let line = self.s(1).max(1);
+        c.round(b, self.s(16), mix(faint(), dim(), 40));
+        c.round(RECT { left: b.left + line, top: b.top + line, right: b.right - line, bottom: b.bottom - line }, self.s(16) - line, field());
+        let (e, lit) = (self.engine_rect(b), self.hover == Hit::Engine);
+        c.round(e, self.s(11), if lit { hover() } else { surface() });
+        c.text(SEARCH, rect(e.left + self.s(8), e.top, self.s(18), e.bottom - e.top), self.fonts.icon, accent(), DT_CENTER);
+        let arrow = e.right - self.s(20);
+        c.text(&self.engine, RECT { left: e.left + self.s(32), right: arrow, ..e }, self.fonts.text, text(), DT_END_ELLIPSIS);
+        c.text("\u{E70D}", RECT { left: arrow, right: e.right - self.s(6), ..e }, self.fonts.small, dim(), DT_CENTER);
+        // In full screen there is no text box anywhere.
+        if self.typing_on_top || self.fullscreen {
+            c.text(PLACEHOLDER, self.search_text(b), self.fonts.field, dim(), DT_END_ELLIPSIS);
+        }
+    }
+
+    fn paint_side(&self, c: &Canvas, all: RECT) {
+        c.fill(all, bg());
+        c.fill(RECT { left: all.right - self.s(1), ..all }, surface());
+        let shown = self.side_shown();
+        for (i, a) in self.side.iter().take(shown).enumerate() {
+            let r = self.side_rect(i);
+            let tile = middle(r, self.s(36));
+            let lit = self.hover == Hit::Side(i);
+            if a.open || lit {
+                c.round(tile, self.s(10), if lit { hover() } else { surface() });
+            }
+            if a.open {
+                // Half of it is beyond the edge, so it is round on one side only.
+                c.round(rect(-self.s(3), r.top + self.s(10), self.s(7), self.s(SIDE_ROW - 20)), self.s(3), accent());
+            }
+            match &a.icon {
+                Some(icon) => c.image(icon, middle(r, self.s(22))),
+                None => {
+                    let square = middle(r, self.s(26));
+                    c.round(square, self.s(8), a.color);
+                    if a.glyph.is_empty() {
+                        c.text(&initials(&a.name), square, self.fonts.bold, ink(a.color), DT_CENTER);
+                    } else {
+                        c.text(a.glyph, square, self.fonts.icon, ink(a.color), DT_CENTER);
+                    }
+                }
+            }
+            // In a ring of the background, to stand out from the icon.
+            let back = if lit { hover() } else if a.open { surface() } else { bg() };
+            let corner = (tile.right - self.s(6), tile.bottom - self.s(6));
+            let dot = |size: i32, color| c.round(rect(corner.0 - size / 2, corner.1 - size / 2, size + 1, size + 1), size / 2, color);
+            if a.playing {
+                // Three bars of sound. A loudspeaker would be too small to recognise.
+                dot(self.s(18), back);
+                for (n, high) in [5, 10, 7].into_iter().enumerate() {
+                    c.fill(rect(corner.0 - self.s(5) + n as i32 * self.s(4), corner.1 + self.s(5) - self.s(high), self.s(2), self.s(high)), accent());
+                }
+            } else if a.live {
+                dot(self.s(12), back);
+                dot(self.s(8), GOOD);
+            }
+        }
+        let r = self.side_rect(shown);
+        if self.hover == Hit::SideAdd {
+            c.round(middle(r, self.s(36)), self.s(10), hover());
+        }
+        c.text("\u{E710}", r, self.fonts.icon, if self.hover == Hit::SideAdd { text() } else { dim() }, DT_CENTER);
+    }
+
+    /// The name and the buttons above an app's page.
+    fn paint_header(&self, c: &Canvas, r: RECT) {
+        c.fill(r, bg());
+        c.fill(RECT { left: r.right - self.s(1), ..r }, surface());
+        let name = self.side_open.as_deref().unwrap_or("");
+        let right = self.header_button(2).left - self.s(4);
+        c.text(name, RECT { left: r.left + self.s(14), right, ..r }, self.fonts.bold, text(), DT_END_ELLIPSIS);
+        for (h, glyph) in [(Hit::PanelReload, "\u{E72C}"), (Hit::PanelOut, "\u{E8A7}"), (Hit::PanelClose, "\u{E8BB}")] {
+            let (b, lit) = (self.hit_rect(h), self.hover == h);
+            if lit {
+                c.round(b, self.s(7), hover());
+            }
+            c.text(glyph, b, self.fonts.small, if lit { text() } else { dim() }, DT_CENTER);
+        }
+    }
+
+    pub fn paint_drop_down(&self, target: HDC, d: &DropDown) {
+        let r = self.drop_down_rect(d.rows.len());
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        buffered(target, rect(0, 0, w, h), |c, r| {
+            c.fill(r, surface());
+            for (i, row) in d.rows.iter().enumerate() {
+                let at = rect(self.s(6), self.s(6) + i as i32 * self.s(ROW), w - self.s(12), self.s(ROW));
+                self.paint_row(c, row, at, d.selected == Some(i), false);
+            }
+        });
+    }
+
+    fn paint_panel(&self, c: &Canvas, p: &Panel) {
+        let (l, row) = (self.list_rect(), self.row());
+        let y = |i: usize| l.top + i as i32 * row - p.scroll;
+        if p.tall {
+            // The rows between two headings lie on a card.
+            let mut from = 0;
+            for rows in p.rows.split(|r| r.heading) {
+                let r = RECT { top: y(from).max(l.top - row), bottom: y(from + rows.len()).min(l.bottom + row), ..l };
+                if r.bottom > r.top {
+                    c.round(r, self.s(12), surface());
+                }
+                from += rows.len() + 1;
+            }
+        }
+        for (i, r) in p.rows.iter().enumerate() {
+            let y = y(i);
+            if y + row <= l.top || y >= l.bottom {
+                continue;
+            }
+            let at = rect(l.left, y, l.right - l.left, row);
+            let hovered = matches!(self.hover, Hit::Row(n) | Hit::Remove(n) if n == i);
+            if !p.tall {
+                self.paint_row(c, r, at, hovered, true);
+                continue;
+            }
+            self.paint_tall_row(c, r, at, hovered);
+            if !r.heading && p.rows.get(i + 1).is_some_and(|n| !n.heading) {
+                c.fill(rect(l.left + self.s(16), at.bottom - self.s(1), l.right - l.left - self.s(32), self.s(1)), mix(surface(), hover(), 60));
+            }
+        }
+        // Drawn after the rows, to cover the one that is partly scrolled out.
+        let page = self.page_rect();
+        c.fill(RECT { bottom: l.top, ..page }, bg());
+        let f = self.find_field();
+        c.text(p.title, RECT { left: l.left - self.nav_width(), right: f.left - self.s(8), ..f }, self.fonts.title, text(), DT_LEFT);
+        c.round(f, self.s(10), surface());
+        let now = self.section();
+        for (i, (r, (glyph, title))) in self.section_rects().into_iter().zip(&p.sections).enumerate().filter(|(_, (r, _))| r.right > r.left) {
+            let there = self.section_top(i).is_some();
+            let (now, lit) = (there && i == now, there && self.hover == Hit::Section(i));
+            if now || lit {
+                c.round(r, self.s(10), if now { surface() } else { tint() });
+            }
+            let color = if now || lit { text() } else if there { dim() } else { faint() };
+            c.text(glyph, rect(r.left + self.s(12), r.top, self.s(20), r.bottom - r.top), self.fonts.icon, if now { accent() } else { color }, DT_CENTER);
+            c.text(title, RECT { left: r.left + self.s(42), right: r.right - self.s(8), ..r }, self.fonts.field, color, DT_END_ELLIPSIS);
+        }
+        if p.rows.is_empty() {
+            let across = if self.nav_width() > 0 { l } else { page };
+            c.text(p.empty, RECT { left: across.left, right: across.right, ..rect(0, l.top + self.s(60), 0, self.s(24)) }, self.fonts.field, dim(), DT_CENTER | DT_END_ELLIPSIS);
+        }
+        let (view, most) = (l.bottom - l.top, self.most_scroll());
+        if most > 0 {
+            let size = (view as i64 * view as i64 / (view + most) as i64).max(self.s(30) as i64) as i32;
+            let y = l.top + ((view - size) as i64 * p.scroll as i64 / most as i64) as i32;
+            c.round(rect(page.right - self.s(10), y, self.s(6), size), self.s(3), hover());
+        }
+    }
+
+    /// A row of the settings, with its detail under the title.
+    fn paint_tall_row(&self, c: &Canvas, r: &Row, at: RECT, lit: bool) {
+        if r.heading {
+            return c.text(&r.title, RECT { left: at.left + self.s(4), top: at.top + self.s(16), ..at }, self.fonts.field, text(), DT_END_ELLIPSIS);
+        }
+        if lit {
+            let edge = self.s(4);
+            c.round(RECT { left: at.left + edge, top: at.top + edge, right: at.right - edge, bottom: at.bottom - edge }, self.s(9), mix(surface(), hover(), 45));
+        }
+        let mut left = at.left + self.s(16);
+        if r.icon.is_some() || !r.glyph.is_empty() {
+            self.icon(c, r.icon.as_ref(), r.glyph, rect(left - self.s(2), at.top, self.s(24), at.bottom - at.top), dim());
+            left += self.s(36);
+        }
+        let right = self.paint_control(c, r, at, lit);
+        let right = self.paint_note(c, r, at, right);
+        let mid = (at.top + at.bottom) / 2;
+        let title = if r.detail.is_empty() { at } else { RECT { top: mid - self.s(20), bottom: mid, ..at } };
+        c.text(&r.title, RECT { left, right, ..title }, self.fonts.field, text(), DT_END_ELLIPSIS);
+        c.text(&r.detail, RECT { left, right, top: mid + self.s(1), bottom: mid + self.s(19) }, self.fonts.text, dim(), DT_END_ELLIPSIS);
+    }
+
+    /// Draws what is at the right end of a row, and returns where the room for text ends.
+    fn paint_control(&self, c: &Canvas, r: &Row, at: RECT, lit: bool) -> i32 {
+        let (edge, mid) = (at.right - self.s(16), (at.top + at.bottom) / 2);
+        // A long value leaves more than half of the row to the title.
+        let width = |s: &str, around| (c.width(s, self.fonts.text) + self.s(around)).min((at.right - at.left) * 2 / 5);
+        let height = self.s(28);
+        let left = match &r.control {
+            Control::Remove => {
+                let x = RECT { left: at.right - self.s(36), right: at.right - self.s(4), ..at };
+                if lit {
+                    let over = matches!(self.hover, Hit::Remove(_));
+                    c.text("\u{E8BB}", x, self.fonts.small, if over { accent() } else { dim() }, DT_CENTER);
+                }
+                return x.left;
+            }
+            Control::Switch(on) => {
+                let (w, h, gap) = (self.s(38), self.s(20), self.s(3));
+                let track = rect(edge - w, mid - h / 2, w, h);
+                c.round(track, h / 2 - 1, if *on { accent() } else { faint() });
+                let knob = h - 2 * gap;
+                let x = if *on { track.right - gap - knob } else { track.left + gap };
+                c.round(rect(x, track.top + gap, knob, knob), knob / 2 - 1, if *on { ink(accent()) } else { 0xffffff });
+                track.left
+            }
+            Control::Choice(value) => {
+                let b = rect(edge - width(value, 38), mid - height / 2, width(value, 38), height);
+                c.round(b, self.s(8), bg());
+                let arrow = b.right - self.s(24);
+                c.text(value, RECT { left: b.left + self.s(12), right: arrow, ..b }, self.fonts.text, text(), DT_END_ELLIPSIS);
+                c.text("\u{E70D}", RECT { left: arrow, right: b.right - self.s(6), ..b }, self.fonts.small, dim(), DT_CENTER);
+                b.left
+            }
+            Control::Button(label) => {
+                let b = rect(edge - width(label, 28), mid - height / 2, width(label, 28), height);
+                c.round(b, self.s(8), if lit { mix(hover(), text(), 15) } else { hover() });
+                c.text(label, RECT { left: b.left + self.s(8), right: b.right - self.s(8), ..b }, self.fonts.text, text(), DT_CENTER | DT_END_ELLIPSIS);
+                b.left
+            }
+        };
+        left - self.s(12)
+    }
+
+    fn paint_note(&self, c: &Canvas, r: &Row, at: RECT, right: i32) -> i32 {
+        if r.note.is_empty() {
+            return right;
+        }
+        let w = c.width(&r.note, self.fonts.text);
+        c.text(&r.note, RECT { left: right - w, right, ..at }, self.fonts.text, faint(), DT_LEFT);
+        right - w - self.s(12)
+    }
+
+    fn paint_row(&self, c: &Canvas, r: &Row, at: RECT, lit: bool, on_page: bool) {
+        if r.heading {
+            c.text(&r.title, RECT { left: at.left + self.s(8), top: at.top + self.s(8), ..at }, self.fonts.field, dim(), DT_LEFT);
+            return;
+        }
+        if lit {
+            c.round(at, self.s(8), if on_page { surface() } else { hover() });
+        }
+        let icon = rect(at.left + self.s(8), at.top, self.s(24), at.bottom - at.top);
+        self.icon(c, r.icon.as_ref(), r.glyph, icon, if r.glyph == STAR { accent() } else { dim() });
+        let right = if on_page { self.paint_control(c, r, at, lit) } else { at.right - self.s(12) };
+        let right = self.paint_note(c, r, at, right);
+        let left = icon.right + self.s(8);
+        let room = right - left;
+        // Long titles still leave a third of the row to the address.
+        let title = c.width(&r.title, self.fonts.field).min(if r.detail.is_empty() { room } else { room * 2 / 3 });
+        c.text(&r.title, RECT { left, right: left + title, ..at }, self.fonts.field, text(), DT_END_ELLIPSIS);
+        c.text(&r.detail, RECT { left: left + title + self.s(12), right, ..at }, self.fonts.text, dim(), DT_END_ELLIPSIS);
+    }
+
+    fn paint_tabs(&self, c: &Canvas) {
+        let at = self.tab_rects();
+        if let Some(name) = &self.workspace {
+            let (r, lit) = (at.workspace, self.hover == Hit::Workspace);
+            c.round(r, self.s(8), if lit { hover() } else { surface() });
+            let arrow = r.right - self.s(22);
+            c.text(name, RECT { left: r.left + self.s(11), right: arrow, ..r }, self.fonts.bold, text(), DT_END_ELLIPSIS);
+            c.text("\u{E70D}", RECT { left: arrow, right: r.right - self.s(5), ..r }, self.fonts.small, dim(), DT_CENTER);
+        }
+        for (i, r) in at.groups.iter().enumerate().filter(|(_, r)| r.right > r.left) {
+            self.paint_group(c, i, *r);
+        }
+        for (i, t) in self.tabs.iter().enumerate().filter(|(i, _)| at.tabs[*i].right > at.tabs[*i].left) {
+            self.paint_tab(c, i, t, at.tabs[i]);
+        }
+        if !self.vertical {
+            return self.glyph(c, Hit::Plus, "\u{E710}", text());
+        }
+        let (r, lit) = (at.plus, self.hover == Hit::Plus);
+        if lit {
+            c.round(r, self.s(8), hover());
+        }
+        c.text("\u{E710}", rect(r.left + self.s(8), r.top, self.s(20), r.bottom - r.top), self.fonts.icon, text(), DT_CENTER);
+        c.text("New tab", RECT { left: r.left + self.s(34), ..r }, self.fonts.text, if lit { text() } else { dim() }, DT_END_ELLIPSIS);
+        // A thin bar shows that there are more tabs than fit.
+        let all = self.lines().len();
+        let ((top, fit), first) = (self.column_lines(all), self.first_line(all));
+        if all > fit {
+            let room = fit as i32 * self.s(ROW);
+            let size = (room * fit as i32 / all as i32).max(self.s(16));
+            let y = top + (room - size) * first as i32 / (all - fit) as i32;
+            c.round(rect(self.column().right - self.s(6), y, self.s(4), size), self.s(2), hover());
+        }
+    }
+
+    fn paint_group(&self, c: &Canvas, i: usize, r: RECT) {
+        let g = &self.groups[i];
+        let count = self.count(i);
+        let color = if self.hover == Hit::Group(i) { mix(g.color, 0xffffff, 25) } else { g.color };
+        let chip = if self.vertical {
+            // As wide as in the strip, but the whole row can be clicked.
+            let w = self.chip_width(c, i).min(r.right - r.left);
+            rect(r.left, (r.top + r.bottom - self.s(20)) / 2, w, self.s(20))
+        } else {
+            r
+        };
+        if g.name.is_empty() && count.is_empty() || chip.right - chip.left < self.s(18) {
+            return c.round(middle(chip, self.s(14)), self.s(7), color);
+        }
+        c.round(chip, self.s(7), color);
+        let mut right = chip.right - self.s(7);
+        if !count.is_empty() {
+            let w = c.width(&count, self.fonts.bold);
+            let left = if g.name.is_empty() { chip.left + (chip.right - chip.left - w) / 2 } else { right - w };
+            c.text(&count, RECT { left, right: chip.right, ..chip }, self.fonts.bold, mix(color, ink(color), 65), DT_LEFT);
+            right = left - self.s(5);
+        }
+        c.text(&g.name, RECT { left: chip.left + self.s(8), right, ..chip }, self.fonts.bold, ink(color), DT_END_ELLIPSIS);
+    }
+
+    fn paint_tab(&self, c: &Canvas, i: usize, t: &TabView, r: RECT) {
+        let active = i == self.active;
+        let hovered = matches!(self.hover, Hit::Tab(n) | Hit::Close(n) if n == i);
+        let partner = self.split.is_some() && self.partner == Some(i);
+        if self.vertical {
+            if active || hovered || partner {
+                c.round(r, self.s(8), if active { surface() } else { tint() });
+            }
+            if active {
+                c.round(rect(r.left + self.s(1), r.top + self.s(8), self.s(3), self.s(16)), self.s(1), accent());
+            }
+        } else if active {
+            // Runs past the strip so the tab joins the toolbar.
+            c.round(RECT { bottom: r.bottom + self.s(8), ..r }, self.s(9), surface());
+        } else if hovered || partner {
+            c.round(RECT { bottom: r.bottom - self.s(4), ..r }, self.s(8), tint());
+        }
+        if let Some(g) = self.group_of(i) {
+            if self.vertical {
+                // Joins the line of the next tab, unless that is the last one.
+                let more = self.group_of(i + 1).is_some_and(|n| ptr::eq(n, g)) && !g.collapsed;
+                c.fill(RECT { left: r.left - self.s(7), right: r.left - self.s(5), top: r.top - self.s(2), bottom: r.bottom + if more { self.s(2) } else { -self.s(2) } }, g.color);
+            } else {
+                c.fill(rect(r.left + self.s(2), r.bottom - self.s(2), r.right - r.left - self.s(3), self.s(2)), g.color);
+            }
+        }
+        let color = if active || partner { text() } else if t.asleep { faint() } else { dim() };
+        let width = r.right - r.left;
+        let narrow = t.pinned && !self.vertical;
+        let mut x = r.left + if narrow { (width - self.s(16)) / 2 } else { self.s(10) };
+        let line = |x| rect(x, r.top + self.s(if self.vertical { 8 } else { 9 }), self.s(16), self.s(16));
+        let sound = if t.muted { "\u{E74F}" } else if t.playing { "\u{E767}" } else { "" };
+        // A small tab has room for one of the two.
+        let beside = width > self.s(100);
+        // A pinned tab keeps its icon, as nothing else says what it is.
+        let corner = narrow && width > self.s(34);
+        let close = self.close_rect(i, r);
+        // Nor is there room for the icon beside the button of a small tab.
+        let covered = close.is_some_and(|c| c.left < x + self.s(16));
+        if width > self.s(if narrow { 18 } else { 34 }) && !covered {
+            let box_ = line(x);
+            if !sound.is_empty() && !beside && !corner {
+                c.text(sound, box_, self.fonts.icon, if t.muted { dim() } else { accent() }, DT_CENTER);
+            } else if t.loading {
+                c.text("\u{E895}", box_, self.fonts.small, accent(), DT_CENTER);
+            } else if t.private {
+                c.text("\u{E727}", box_, self.fonts.icon, PRIVATE, DT_CENTER);
+            } else if let Some(icon) = &t.icon {
+                c.image(icon, box_);
+            } else {
+                c.text("\u{E774}", box_, self.fonts.icon, color, DT_CENTER);
+            }
+            x += self.s(24);
+            if corner && !sound.is_empty() {
+                let at = rect(box_.right - self.s(5), box_.top - self.s(6), self.s(15), self.s(15));
+                c.round(at, self.s(7), if active { surface() } else if hovered || partner { tint() } else { bg() });
+                c.text(sound, at, self.fonts.small, if t.muted { dim() } else { accent() }, DT_CENTER);
+            }
+        }
+        if narrow {
+            return;
+        }
+        let mut right = close.map_or(r.right - self.s(6), |c| c.left - self.s(2));
+        if t.pinned {
+            right -= self.s(18);
+            c.text("\u{E718}", line(right), self.fonts.small, faint(), DT_CENTER);
+            right -= self.s(4);
+        }
+        if !sound.is_empty() && beside {
+            right -= self.s(18);
+            c.text(sound, line(right), self.fonts.icon, if t.muted { dim() } else { accent() }, DT_CENTER);
+            right -= self.s(2);
+        }
+        c.text(&t.title, RECT { left: x, top: r.top, right, bottom: r.bottom - self.s(1) }, self.fonts.text, color, DT_END_ELLIPSIS);
+        if let Some(cr) = close.filter(|_| active || hovered) {
+            if self.hover == Hit::Close(i) {
+                c.round(cr, self.s(5), hover());
+            }
+            c.text("\u{E8BB}", cr, self.fonts.small, color, DT_CENTER);
+        }
+    }
+
+    fn paint_bar(&self, c: &Canvas) {
+        c.fill(rect(self.side_width(), self.s(self.strip()), self.width - self.side_width(), self.s(BAR)), surface());
+        let on = |b| if b { text() } else { faint() };
+        let loading = self.tabs.get(self.active).is_some_and(|t| t.loading);
+        self.glyph(c, Hit::Back, "\u{E72B}", on(self.back));
+        self.glyph(c, Hit::Forward, "\u{E72A}", on(self.forward));
+        self.glyph(c, Hit::Reload, if loading { "\u{E711}" } else { "\u{E72C}" }, text());
+        c.round(self.field_rect(), self.s(10), field());
+        self.glyph(c, Hit::Star, if self.starred { "\u{E735}" } else { "\u{E734}" }, if self.starred { accent() } else { dim() });
+        if self.key_shows() {
+            self.glyph(c, Hit::Key, "\u{E8D7}", dim());
+        }
+        if self.pop_ups_show() {
+            let (r, lit) = (self.button(Hit::PopUps), self.hover == Hit::PopUps);
+            if lit {
+                c.round(r, self.s(8), hover());
+            }
+            let window = rect(r.left + self.s(5), r.top, self.s(18), r.bottom - r.top);
+            c.text("\u{E737}", window, self.fonts.icon, if lit { text() } else { dim() }, DT_CENTER);
+            // Crossed out: the sign for something blocked at its corner.
+            let sign = rect(window.right - self.s(8), r.top + self.s(14), self.s(11), self.s(11));
+            c.round(sign, self.s(5), if lit { hover() } else { field() });
+            c.text("\u{E733}", sign, self.fonts.small, accent(), DT_CENTER);
+            let count = if self.pop_ups > 9 { "9+".into() } else { self.pop_ups.to_string() };
+            c.text(&count, RECT { left: r.left + self.s(27), ..r }, self.fonts.text, text(), DT_LEFT);
+        }
+        if self.search_here().is_some() {
+            c.text(PLACEHOLDER, self.field_text(), self.fonts.field, dim(), DT_END_ELLIPSIS);
+        }
+        self.glyph(c, Hit::Menu, "\u{E712}", text());
+
+        if self.insecure {
+            let f = self.field_rect();
+            c.text("\u{E7BA}", rect(f.left + self.s(10), f.top, self.s(20), f.bottom - f.top), self.fonts.icon, accent(), DT_CENTER);
+        }
+        if let Some(light) = self.vpn {
+            let r = self.button(Hit::Vpn);
+            if self.hover == Hit::Vpn {
+                c.round(r, self.s(8), hover());
+            }
+            let (glyph, color, text) = match light {
+                VpnLight::On => ("\u{E72E}", GOOD, text()),
+                VpnLight::Off => ("\u{E785}", faint(), faint()),
+                VpnLight::Connecting => ("\u{E895}", dim(), dim()),
+                VpnLight::Failing => ("\u{E7BA}", BAD, text()),
+            };
+            c.text(glyph, rect(r.left + self.s(3), r.top, self.s(20), r.bottom - r.top), self.fonts.icon, color, DT_CENTER);
+            c.text("VPN", RECT { left: r.left + self.s(25), ..r }, self.fonts.text, text, DT_LEFT);
+        }
+
+        let r = self.button(Hit::Shield);
+        if self.hover == Hit::Shield {
+            c.round(r, self.s(8), hover());
+        }
+        let color = if self.shield_on && self.shield_ready { accent() } else { faint() };
+        c.text("\u{EA18}", rect(r.left + self.s(4), r.top, self.s(26), r.bottom - r.top), self.fonts.icon, color, DT_CENTER);
+        let label = match (self.shield_on, self.shield_ready, self.blocked) {
+            (false, ..) => "off".into(),
+            (_, false, _) => "…".into(),
+            (.., n) if n > 999 => "999+".into(),
+            (.., n) => n.to_string(),
+        };
+        c.text(&label, RECT { left: r.left + self.s(31), ..r }, self.fonts.text, if self.shield_on { text() } else { faint() }, DT_LEFT);
+    }
+
+    fn glyph(&self, c: &Canvas, h: Hit, glyph: &str, color: u32) {
+        let r = self.hit_rect(h);
+        if self.hover == h {
+            c.round(r, self.s(8), hover());
+        }
+        c.text(glyph, r, self.fonts.icon, color, DT_CENTER);
+    }
+}
+
+/// The first letters of up to two words.
+fn initials(name: &str) -> String {
+    name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(2).flat_map(char::to_uppercase).collect()
+}
+
+/// Measures text with nothing to draw on.
+fn measure<T>(with: impl FnOnce(&Canvas) -> T) -> T {
+    unsafe {
+        let dc = GetDC(None);
+        let out = with(&Canvas { dc, g: ptr::null_mut(), x: 0, y: 0 });
+        ReleaseDC(None, dc);
+        out
+    }
+}
+
+/// Draws a part of the window off screen and copies the result in one go, so nothing flickers.
+fn buffered(target: HDC, at: RECT, draw: impl FnOnce(&Canvas, RECT)) {
+    let (width, height) = (at.right - at.left, at.bottom - at.top);
+    if height <= 0 || width <= 0 {
+        return;
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(Some(target));
+        let bmp = CreateCompatibleBitmap(target, width, height);
+        let old = SelectObject(dc, bmp.into());
+        SetBkMode(dc, TRANSPARENT);
+        let mut g = ptr::null_mut();
+        GdipCreateFromHDC(dc, &mut g);
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+        draw(&Canvas { dc, g, x: at.left, y: at.top }, at);
+        GdipFlush(g, FlushIntentionSync);
+        GdipDeleteGraphics(g);
+        let _ = BitBlt(target, at.left, at.top, width, height, Some(dc), 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+    }
+}
+
+const PLACEHOLDER: &str = "Search or enter address";
+pub const STAR: &str = "\u{E735}";
+pub const CLOCK: &str = "\u{E81C}";
+pub const FOLDER: &str = "\u{E8B7}";
+pub const GLOBE: &str = "\u{E774}";
+pub const SEARCH: &str = "\u{E721}";
+
+/// A picture of the part of the window that begins at (x, y). Everything is drawn in the window's own coordinates.
+struct Canvas { dc: HDC, g: *mut GpGraphics, x: i32, y: i32 }
+impl Canvas {
+    fn at(&self, r: RECT) -> RECT {
+        RECT { left: r.left - self.x, top: r.top - self.y, right: r.right - self.x, bottom: r.bottom - self.y }
+    }
+
+    fn image(&self, icon: &Icon, r: RECT) {
+        let r = self.at(r);
+        unsafe { GdipDrawImageRectI(self.g, icon.0 as *mut GpImage, r.left, r.top, r.right - r.left, r.bottom - r.top); }
+    }
+
+    /// The moving logo, as it last was.
+    fn logo(&self) {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let _ = SetViewportOrgEx(self.dc, -self.x, -self.y, None);
+            crate::dust::paint(self.dc);
+            let _ = SetViewportOrgEx(self.dc, 0, 0, None);
+        }
+    }
+
+    fn fill(&self, r: RECT, rgb: u32) {
+        let r = self.at(r);
+        unsafe {
+            let b = CreateSolidBrush(colorref(rgb));
+            FillRect(self.dc, &r, b);
+            let _ = DeleteObject(b.into());
+        }
+    }
+
+    fn round(&self, r: RECT, radius: i32, rgb: u32) {
+        let r = self.at(r);
+        let (x, y, w, h, d) = (r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1, radius * 2);
+        unsafe {
+            let (mut path, mut brush) = (ptr::null_mut(), ptr::null_mut());
+            GdipCreatePath(FillModeAlternate, &mut path);
+            GdipAddPathArcI(path, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArcI(path, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(path);
+            GdipCreateSolidFill(0xff00_0000 | rgb, &mut brush);
+            GdipFillPath(self.g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+            GdipDeletePath(path);
+            GdipFlush(self.g, FlushIntentionSync);
+        }
+    }
+
+    fn width(&self, s: &str, font: HFONT) -> i32 {
+        let wide: Vec<u16> = s.encode_utf16().take(300).collect();
+        let mut size = SIZE::default();
+        unsafe {
+            let old = SelectObject(self.dc, font.into());
+            let _ = GetTextExtentPoint32W(self.dc, &wide, &mut size);
+            SelectObject(self.dc, old);
+        }
+        size.cx + 2
+    }
+
+    fn text(&self, s: &str, r: RECT, font: HFONT, rgb: u32, flags: DRAW_TEXT_FORMAT) {
+        let mut r = self.at(r);
+        let mut wide: Vec<u16> = s.encode_utf16().take(300).collect();
+        if wide.is_empty() || r.right <= r.left {
+            return;
+        }
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let old = SelectObject(self.dc, font.into());
+            SetTextColor(self.dc, colorref(rgb));
+            DrawTextW(self.dc, &mut wide, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(self.dc, old);
+        }
+    }
+}
+
+pub fn start_gdiplus() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let mut token = 0usize;
+        unsafe { GdiplusStartup(&mut token, &input, ptr::null_mut::<c_void>() as *mut _) };
+    });
+}
+
+/// Held by tests that look at colours, as those are the same for the whole program.
+#[cfg(test)]
+pub fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(marks: &[(&str, bool)]) -> View {
+        start_gdiplus();
+        let mut v = View { engine: String::new(), pop_ups: 0, typing_on_top: false,
+            width: 1000, height: 600, dpi: 96, tabs: vec![], active: 0, back: false, forward: false, starred: false, shield_on: true,
+            shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), logo: None, panel: None, marks: vec![], drop: None,
+            groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, side_blank: None,
+            split: None, key: false, dials: vec![], dial_add: false, fullscreen: false, hover: Hit::None, fonts: Fonts::new(96),
+        };
+        v.set_marks(marks.iter().map(|(t, f)| (t.to_string(), *f, None)).collect());
+        v
+    }
+
+    fn tab(title: &str) -> TabView {
+        TabView { title: title.into(), ..Default::default() }
+    }
+
+    /// Everything the window can have, at once.
+    fn full(width: i32, height: i32, dpi: u32, vertical: bool) -> View {
+        let icon = |argb| Icon::from_png(&test_png(32, argb));
+        let mut v = view(&[]);
+        (v.width, v.height, v.dpi, v.fonts, v.vertical) = (width, height, dpi, Fonts::new(dpi), vertical);
+        v.set_marks(vec![("Mail".into(), false, icon(0xffe05040)), ("Games".into(), true, None), ("News".into(), false, None)]);
+        let t = |title: &str, group, argb: u32| TabView { group, icon: if argb == 0 { None } else { icon(argb) }, ..tab(title) };
+        v.tabs = vec![t("Inbox", None, 0xffe05040), t("Patch notes for the new season", Some(0), 0xff4080f0), TabView { playing: true, ..t("Live: finals", Some(0), 0xff9146ff) },
+            t("Hidden one", Some(1), 0), t("Hidden two", Some(1), 0), TabView { muted: true, ..t("Radio", None, 0xff30b060) }, t("New tab", None, 0),
+            TabView { asleep: true, ..t("Recipes", Some(2), 0) }];
+        v.groups = [("Raids", 0, false), ("Work", 5, true), ("", 3, false), ("No tabs", 1, false)].map(|(name, c, collapsed)| GroupView { name: name.into(), color: GROUP_COLORS[c].1, collapsed }).into();
+        (v.active, v.partner, v.split) = (6, Some(2), Some(true));
+        v.workspace = Some("Gaming".into());
+        let app = |name: &str, glyph, color| SideView { name: name.into(), glyph, color, icon: None, open: false, live: false, playing: false };
+        v.side = vec![SideView { open: true, live: true, ..app("Discord", "", 0x5865f2) }, SideView { live: true, icon: icon(0xff9146ff), ..app("Twitch", "", 0) },
+            SideView { playing: true, ..app("Spotify", "", 0x1ed760) }, app("Google Gemini", "", 0xf2f2f2), app("Notes", "\u{E70B}", 0xffc23d)];
+        v.side_open = Some("Discord".into());
+        (v.key, v.vpn, v.insecure, v.blocked, v.back, v.starred) = (true, Some(VpnLight::On), true, 27, true, true);
+        v.dials = [("YouTube", 0xffff0033), ("Reddit", 0xffff4500), ("Steam", 0), ("GitHub", 0xffeeeeee), ("A site with a long name", 0), ("Mail", 0xff4080f0)]
+            .map(|(t, c)| DialView { title: t.into(), icon: if c == 0 { None } else { icon(c) } }).into();
+        v.dial_add = true;
+        (v.engine, v.pop_ups) = ("DuckDuckGo".into(), 3);
+        v.logo = Some((1, false));
+        v.blank = Some(("Ember".into(), "Type a search or an address above".into()));
+        v
+    }
+
+    /// The window's pixels after drawing on a window full of `under`.
+    fn pixels(v: &View, under: u32) -> Vec<u32> {
+        if let Some(l) = v.logo_rect() {
+            crate::dust::hold(l, v.logo.unwrap().1, 3.2);
+        }
+        let (width, height) = (v.width, v.height);
+        unsafe {
+            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let (dc, mut bits) = (CreateCompatibleDC(None), ptr::null_mut());
+            let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bmp.into());
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+            px.fill(under);
+            v.paint(dc);
+            let _ = GdiFlush();
+            let out = px.iter().map(|c| c & 0xff_ffff).collect();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            out
+        }
+    }
+
+    fn picture(v: &View, name: &str) {
+        let dir = std::path::PathBuf::from(std::env::var_os("EMBER_PICTURES").unwrap());
+        let mut out = format!("P6 {} {} 255\n", v.width, v.height).into_bytes();
+        out.extend(pixels(v, 0x808080).iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
+    }
+
+    /// Pictures to look at: `cargo test look_at_new_tabs -- --ignored`
+    #[test]
+    #[ignore]
+    fn look_at_new_tabs() {
+        for (name, width, height, private) in [("wide", 3440, 1390, false), ("small", 900, 620, true)] {
+            let mut v = view(&[]);
+            (v.width, v.height, v.logo) = (width, height, Some((1, private)));
+            v.blank = Some(if private { ("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into()) } else { ("Ember".into(), "Type a search or an address above".into()) });
+            picture(&v, name);
+        }
+    }
+
+    /// A page of settings with every kind of row.
+    fn settings(v: &mut View) {
+        let row = |title: &str, detail: &str, control| Row { title: title.into(), detail: detail.into(), control, ..Default::default() };
+        let heading = |t: &str| Row { title: t.into(), heading: true, ..Default::default() };
+        let mut rows = vec![];
+        for title in ["General", "Look", "Shields", "Privacy", "Updates"] {
+            rows.extend([heading(title), row("Block ads and trackers", "Uses the same lists as Brave. Pages load faster and follow you less.", Control::Switch(true)),
+                row("Ask before closing many tabs", "", Control::Switch(false)), row("Search engine", "For what you type in the address field", Control::Choice("DuckDuckGo".into())),
+                Row { glyph: GLOBE, note: "today".into(), ..row("example.com", "May open windows", Control::Remove) }, row("Version 1.4", "Up to date", Control::Button("Check now".into()))]);
+        }
+        let sections = vec![("\u{E713}", "General"), ("\u{E790}", "Look"), ("\u{EA18}", "Shields"), ("\u{E72E}", "Privacy"), ("\u{E895}", "Updates")];
+        v.panel = Some(Panel { title: "Settings", empty: "Nothing found", scroll: 0, tall: true, sections, rows });
+    }
+
+    /// Pictures of new tabs, pinned tabs and settings: `cargo test look_at_the_search_box -- --ignored`
+    #[test]
+    #[ignore]
+    fn look_at_the_search_box() {
+        let _theme = theme_lock();
+        for (dpi, k) in [(96, 2), (144, 3)] {
+            let v = |w: i32, h: i32, vertical| {
+                let mut v = full(w * k / 2, h * k / 2, dpi, vertical);
+                (v.split, v.side_open, v.insecure, v.active) = (None, None, false, 5);
+                (v.tabs[0].pinned, v.tabs[5].pinned) = (true, true);
+                let radio = v.tabs.remove(5);
+                v.tabs.insert(1, radio);
+                v.tabs.insert(2, TabView { pinned: true, loading: true, ..tab("Loading") });
+                v
+            };
+            let name = |what: &str| format!("{what}-{dpi}");
+            let private = |v: &mut View| {
+                v.logo = Some((1, true));
+                v.blank = Some(("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into()));
+            };
+            let mut n = v(1280, 800, false);
+            picture(&n, &name("new"));
+            (n.active, n.hover, n.typing_on_top) = (1, Hit::Engine, true);
+            private(&mut n);
+            picture(&n, &name("new-private"));
+            (n.dials, n.dial_add, n.vertical) = (vec![], false, true);
+            picture(&n, &name("new-private-bare"));
+            (n.logo, n.vertical, n.side, n.hover) = (Some((1, false)), false, vec![], Hit::PopUps);
+            picture(&n, &name("new-bare"));
+            for (w, h) in [(420, 300), (700, 460)] {
+                let mut n = v(w, h, false);
+                n.typing_on_top = true;
+                picture(&n, &name(&format!("new-{w}")));
+                private(&mut n);
+                n.side.clear();
+                picture(&n, &name(&format!("new-private-{w}")));
+            }
+            for (w, h, vertical) in [(1280, 800, false), (1100, 700, true), (700, 460, false)] {
+                let mut own = v(w, h, vertical);
+                settings(&mut own);
+                own.hover = Hit::Row(3);
+                picture(&own, &name(&format!("settings-{w}")));
+                own.show_section(4);
+                own.hover = Hit::Section(1);
+                picture(&own, &name(&format!("settings-end-{w}")));
+            }
+        }
+    }
+
+    /// Pictures of the newer parts: `cargo test look_at_everything -- --ignored`
+    #[test]
+    #[ignore]
+    fn look_at_everything() {
+        let _theme = theme_lock();
+        for (dpi, k) in [(96, 2), (144, 3)] {
+            for vertical in [false, true] {
+                let name = |what: &str| format!("{what}-{}-{dpi}", if vertical { "column" } else { "strip" });
+                let v = |w: i32, h: i32| full(w * k / 2, h * k / 2, dpi, vertical);
+                let mut all = v(1600, 900);
+                all.hover = Hit::Side(3);
+                all.partner_blank = Some(("Live: finals".into(), "Click to wake this tab".into()));
+                all.side_blank = Some("Loading…".into());
+                picture(&all, &name("all"));
+                (all.split, all.side_open, all.active, all.hover) = (None, None, 1, Hit::Dial(1));
+                picture(&all, &name("dials"));
+                all.dials.extend((0..9).map(|i| DialView { title: format!("Site {i}"), icon: None }));
+                (all.logo, all.active, all.hover) = (Some((1, true)), 3, Hit::DialAdd);
+                all.blank = Some(("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into()));
+                picture(&all, &name("many"));
+                let mut own = v(1280, 760);
+                (own.split, own.partner, own.hover) = (Some(false), Some(7), Hit::Row(1));
+                own.side_open = None;
+                own.panel = Some(Panel { title: "History", empty: "", scroll: 20, tall: false, sections: vec![], rows: (0..40).map(|i| Row { heading: i == 0, glyph: GLOBE, title: if i == 0 { "Today".into() } else { format!("Page {i}") }, detail: "example.com".into(), note: "12:30".into(), ..Default::default() }).collect() });
+                picture(&own, &name("own"));
+                let mut small = v(420, 300);
+                small.hover = Hit::PanelClose;
+                picture(&small, &name("small"));
+                let mut low = v(900, 420);
+                (low.split, low.side_open) = (None, None);
+                picture(&low, &name("low"));
+            }
+        }
+        for (i, t) in THEMES.iter().enumerate() {
+            set_theme(i, None);
+            let mut v = full(1280, 720, 96, i % 2 == 1);
+            (v.split, v.side_open, v.hover) = (None, None, Hit::Dial(1));
+            picture(&v, &format!("theme{i}-{}", t.name));
+        }
+        set_theme(0, None);
+    }
+
+    #[test]
+    fn themes_can_be_read() {
+        let _theme = theme_lock();
+        let light = |c: u32| [(16, 0.2126), (8, 0.7152), (0, 0.0722)].iter().map(|(s, k)| k * ((c >> s & 0xff) as f64 / 255.0).powf(2.2)).sum::<f64>();
+        let contrast = |a: u32, b: u32| { let (a, b) = (light(a).max(light(b)), light(a).min(light(b))); (a + 0.05) / (b + 0.05) };
+        for (i, t) in THEMES.iter().enumerate() {
+            set_theme(i, None);
+            for back in [bg(), surface(), field(), hover()] {
+                assert!(contrast(text(), back) > 7.0, "{} text", t.name);
+                assert!(contrast(dim(), back) > 3.9, "{} dim {}", t.name, contrast(dim(), back));
+                assert!(contrast(accent(), back) > 3.0, "{} accent", t.name);
+            }
+            assert!(contrast(faint(), surface()) > 2.2, "{} faint {}", t.name, contrast(faint(), surface()));
+        }
+        assert!(GROUP_COLORS.len() == 8 && GROUP_COLORS.iter().all(|c| contrast(c.1, ink(c.1)) > 4.5));
+        set_theme(3, Some(0x123456));
+        assert_eq!((bg(), accent()), (THEMES[3].bg, 0x123456));
+        set_theme(99, None);
+        assert_eq!((bg(), accent(), tint()), (0x17181c, 0xff7a3d, 0x222429));
+        assert_eq!(["#ff7a3d", "ff7a3d", "#f73", " #F73 "].map(parse_color), [Some(0xff7a3d), Some(0xff7a3d), Some(0xff7733), Some(0xff7733)]);
+        assert!(["", "#", "#ff", "+f7a3d", "#ff7a3d0", "red", "é#1"].iter().all(|s| parse_color(s).is_none()));
+    }
+
+    /// One number for everything that can be hit and every rectangle, with none of the newer features in use.
+    fn plain(width: i32, height: i32, dpi: u32, tabs: usize, vpn: bool) -> (RECT, RECT, Option<RECT>, u64) {
+        let mut v = view(&[]);
+        (v.width, v.height, v.dpi, v.active) = (width, height, dpi, tabs / 2);
+        v.tabs = (0..tabs).map(|_| tab("Tab")).collect();
+        (v.vpn, v.insecure, v.logo) = (vpn.then_some(VpnLight::On), vpn, Some((1, false)));
+        let logo = v.logo_rect();
+        v.logo = None;
+        v.panel = Some(Panel { title: "", empty: "", scroll: 7, tall: false, sections: vec![], rows: (0..40).map(|i| Row { heading: i == 3, ..Default::default() }).collect() });
+        let mut all = format!("{:?}{:?}{:?}{:?}", v.list_rect(), v.find_rect(), v.drop_down_rect(5), (v.vpn_anchor(), v.menu_anchor(), v.more_rect()));
+        for y in (0..height).step_by(3) {
+            all.extend((0..width).step_by(3).map(|x| format!("{:?}", v.hit(x, y))));
+        }
+        (v.page_rect(), v.edit_rect(), logo, all.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+    }
+
+    /// Without the newer features the window is as it was before there were any. These numbers were made with that version.
+    #[test]
+    fn plain_windows_stay_the_same() {
+        for ((w, h, dpi, tabs, vpn), page, edit, logo, all) in [
+            ((420, 300, 96, 1, false), [0, 86, 420, 300], [136, 54, 264, 74], None, 0x575bbe7d303747cc),
+            ((420, 300, 96, 12, true), [0, 86, 420, 300], [158, 54, 208, 74], None, 0xe3c2b5481dbfb2f0),
+            ((900, 620, 96, 5, true), [0, 86, 900, 620], [158, 54, 688, 74], Some([156, 132, 744, 503]), 0xdf768c6b17fb6930),
+            ((1280, 820, 96, 1, false), [0, 86, 1280, 820], [136, 54, 1124, 74], Some([219, 148, 1061, 679]), 0xc1c1f43b3baca37f),
+            ((1280, 820, 144, 7, true), [0, 129, 1280, 820], [237, 81, 962, 111], Some([268, 190, 1011, 658]), 0xbb5378c564f972fd),
+            ((1920, 1040, 144, 40, false), [0, 129, 1920, 1040], [204, 81, 1686, 111], Some([448, 208, 1471, 852]), 0x5afbc17517fba073),
+            ((3440, 1390, 96, 3, true), [0, 86, 3440, 1390], [158, 54, 3228, 74], Some([1075, 264, 2365, 1077]), 0x98ae6565dec7759),
+        ] {
+            let r = |[left, top, right, bottom]: [i32; 4]| RECT { left, top, right, bottom };
+            assert_eq!(plain(w, h, dpi, tabs, vpn), (r(page), r(edit), logo.map(r), all), "{w} {h}");
+        }
+    }
+
+    /// Every combination of the newer features, in several sizes.
+    fn many(mut test: impl FnMut(&mut View)) {
+        for (w, h, dpi) in [(420, 300, 96), (404, 261, 96), (900, 620, 96), (1920, 1040, 96), (630, 450, 144), (1920, 1040, 144), (1050, 750, 240)] {
+            for bits in 0..64 {
+                let on = |bit: i32| bits & 1 << bit != 0;
+                let mut v = full(w, h, dpi, on(0));
+                if !on(1) { v.side.clear(); }
+                if !on(2) { v.side_open = None; }
+                v.split = match (on(3), on(4)) { (true, side) => Some(side), _ => None };
+                if on(4) { v.workspace = None; }
+                if on(5) { (v.dials, v.dial_add, v.partner_blank) = (vec![], false, Some(Default::default())); }
+                if bits == 30 { v.dials.extend((0..30).map(|_| DialView { title: String::new(), icon: None })); }
+                test(&mut v);
+            }
+        }
+    }
+
+    fn overlap(a: RECT, b: RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn nothing_overlaps_and_everything_can_be_hit() {
+        many(|v| {
+            let mut hits = vec![Hit::Plus, Hit::Workspace, Hit::Back, Hit::Forward, Hit::Reload, Hit::Star, Hit::Key, Hit::PopUps, Hit::Vpn, Hit::Shield, Hit::Menu, Hit::Field, Hit::SearchBox, Hit::Engine,
+                Hit::SideAdd, Hit::PanelReload, Hit::PanelOut, Hit::PanelClose, Hit::DialAdd, Hit::Partner];
+            hits.extend((0..v.tabs.len()).flat_map(|i| [Hit::Tab(i), Hit::Close(i)]));
+            hits.extend((0..v.groups.len()).map(Hit::Group));
+            hits.extend((0..v.side.len()).map(Hit::Side));
+            hits.extend((0..v.dials.len()).map(Hit::Dial));
+            hits.extend((0..v.mark_rects().len()).map(Hit::Mark));
+            let shown: Vec<_> = hits.into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
+            let what = format!("{}x{} at {}, column {}, split {:?}, side {}, panel {:?}", v.width, v.height, v.dpi, v.vertical, v.split, v.side.len(), v.side_open);
+            for (i, &(h, r)) in shown.iter().enumerate() {
+                let hit = v.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                // The active tab keeps its close button even when it is small, and the address field its star.
+                assert!(hit == h || matches!((h, hit), (Hit::Tab(a), Hit::Close(b)) if a == b && r.right - r.left < v.s(70)) || (h, hit) == (Hit::Field, Hit::Star) && r.right - r.left < v.s(70), "{h:?} gives {hit:?}: {what}");
+                assert_eq!(v.anchor(h), (r.left, r.bottom));
+                assert!(r.left >= 0 && r.top >= 0 && r.right <= v.width && r.bottom <= v.height, "{h:?} {r:?} is outside: {what}");
+                for &(other, o) in &shown[i + 1..] {
+                    let inside = matches!((h, other), (Hit::Tab(a), Hit::Close(b)) if a == b) || matches!((h, other), (Hit::Star | Hit::Key | Hit::PopUps, Hit::Field));
+                    assert!(inside || !overlap(r, o), "{h:?} {r:?} and {other:?} {o:?}: {what}");
+                }
+            }
+            assert!(shown.iter().any(|s| s.0 == Hit::Tab(v.active)) || v.vertical, "{what}");
+        });
+    }
+
+    #[test]
+    fn pages_never_overlap_or_turn_negative() {
+        many(|v| {
+            let all = [v.page_rect(), v.partner_rect(), v.side_page_rect()];
+            for (i, r) in all.iter().enumerate() {
+                let there = [true, v.split.is_some(), v.side_open.is_some()][i];
+                assert!(if there { r.right > r.left && r.bottom > r.top } else { *r == RECT::default() }, "{all:?}");
+                assert!(!there || r.left >= v.side_width() + v.column_width() && r.right <= v.width && r.bottom == v.height);
+                assert!(!all[i + 1..].iter().any(|o| overlap(*r, *o)), "{all:?}");
+            }
+            assert!(v.logo_rect().is_none_or(|l| l.left >= all[0].left && l.right <= all[0].right && l.top >= all[0].top && l.bottom <= all[0].bottom));
+        });
+        let mut v = full(420, 300, 144, true);
+        for (w, h) in [(420, 300), (100, 100), (0, 0)] {
+            (v.width, v.height) = (w, h);
+            assert!([v.page_rect(), v.partner_rect(), v.side_page_rect(), v.list_rect()].iter().all(|r| r.right >= r.left && r.left >= 0), "{w}");
+            v.hit(5, 5);
+        }
+        v.fullscreen = true;
+        (v.width, v.height) = (800, 600);
+        assert_eq!((v.page_rect(), v.partner_rect(), v.side_page_rect()), (rect(0, 0, 800, 600), RECT::default(), RECT::default()));
+    }
+
+    /// The live pages stay untouched, and nothing else does.
+    #[test]
+    fn draws_all_but_the_pages() {
+        const UNDER: u32 = 0x0123fe;
+        many(|v| {
+            if v.width > 700 {
+                return;
+            }
+            let blank = |on: bool| on.then(|| ("Ember".to_string(), "Hint".to_string()));
+            for live in 0..4 {
+                (v.blank, v.partner_blank, v.side_blank) = (blank(live != 0), blank(live == 2), (live == 3).then(|| "Loading…".into()));
+                let mut pages = vec![];
+                if live != 0 { pages.push(v.page_rect()); } // drawn by Ember
+                if live == 2 { pages.push(v.partner_rect()); }
+                if live == 3 { pages.push(v.side_page_rect()); }
+                let all = [v.page_rect(), v.partner_rect(), v.side_page_rect()];
+                for (i, c) in pixels(v, UNDER).iter().enumerate() {
+                    let (x, y) = (i as i32 % v.width, i as i32 / v.width);
+                    let page = all.iter().find(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                    assert_eq!(page.is_some_and(|p| !pages.contains(p)), *c == UNDER, "{x} {y}, {live}");
+                }
+            }
+        });
+    }
+
+    fn within(a: RECT, b: RECT) -> bool {
+        a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom
+    }
+
+    #[test]
+    fn new_tabs_have_a_search_box() {
+        many(|v| for private in [false, true] {
+            v.logo = Some((1, private));
+            let (n, p) = (v.new_tab(), v.page_rect());
+            let what = format!("{}x{} at {}, {p:?}, private {private}", v.width, v.height, v.dpi);
+            let line = |y: Option<i32>| y.map(|y| RECT { top: y, bottom: y + v.s(24), ..p });
+            let parts: Vec<RECT> = [n.logo, line(n.heading), line(n.hint), n.search].into_iter().flatten().chain(n.tiles.iter().copied()).collect();
+            for (i, a) in parts.iter().enumerate() {
+                assert!(within(*a, p), "{a:?}: {what}");
+                assert!(!parts[i + 1..].iter().any(|b| overlap(*a, *b)), "{a:?}: {what}");
+            }
+            assert_eq!(n.search.is_some(), p.right - p.left >= v.s(232) && p.bottom - p.top >= v.s(62), "{what}");
+            v.typing_on_top = true;
+            let (top, list) = (v.edit_rect(), v.drop_down_rect(3));
+            assert!(within(top, v.field_rect()) && list.top == v.field_rect().bottom + v.s(4));
+            v.typing_on_top = false;
+            match n.search {
+                Some(b) => {
+                    let (e, list) = (v.edit_rect(), v.drop_down_rect(3));
+                    assert!(within(e, v.hit_rect(Hit::SearchBox)) && e.right - e.left >= v.s(80), "{e:?}: {what}");
+                    assert_eq!((list.left, list.right, list.top), (b.left, b.right, b.bottom + v.s(4)));
+                    assert_eq!((v.hit(e.left, e.top), v.hit(b.left + v.s(12), e.top)), (Hit::SearchBox, Hit::Engine));
+                }
+                None => assert_eq!((v.edit_rect(), v.drop_down_rect(3)), (top, list)),
+            }
+        });
+        let mut v = full(1280, 800, 96, false);
+        settings(&mut v);
+        assert!(within(v.edit_rect(), v.field_rect()) && v.logo_rect().is_none());
+    }
+
+    #[test]
+    fn pinned_tabs_are_small_and_stay() {
+        let mut v = view(&[]);
+        v.tabs = (0..5).map(|i| TabView { pinned: i < 2, ..tab("Tab") }).collect();
+        let widths = |v: &View| (0..v.tabs.len()).map(|i| v.hit_rect(Hit::Tab(i))).map(|r| r.right - r.left).collect::<Vec<_>>();
+        assert_eq!(widths(&v), [39, 39, 227, 227, 227]);
+        let mid = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        assert_eq!((v.close_rect(0, v.hit_rect(Hit::Tab(0))), v.hit_rect(Hit::Close(1))), (None, RECT::default()));
+        assert!(v.hit_rect(Hit::Close(2)) != RECT::default());
+        v.tabs.extend((0..35).map(|_| tab("Tab")));
+        assert!(widths(&v)[1] == 39 && widths(&v)[2] < 30);
+        v.tabs.extend((0..25).map(|_| tab("Tab")));
+        assert!(widths(&v)[1] < 39 && widths(&v)[1] >= widths(&v)[2] && v.hit_rect(Hit::Tab(64)).right <= v.width);
+        v.tabs.truncate(2); // only pinned ones
+        assert_eq!(widths(&v), [39, 39]);
+        v.vertical = true;
+        let r = v.hit_rect(Hit::Tab(1));
+        assert_eq!((r.right - r.left, v.hit(r.right - 16, mid(r).1), v.hit_rect(Hit::Close(1))), (COLUMN - 17, Hit::Tab(1), RECT::default()));
+    }
+
+    #[test]
+    fn buttons_in_the_address_field() {
+        let mut v = view(&[]);
+        for (width, dpi, bits) in [420, 470, 520, 1000].iter().flat_map(|w| [96, 144, 240].iter().flat_map(move |d| (0..16).map(move |b| (*w, *d, b)))) {
+            (v.width, v.dpi, v.key, v.pop_ups) = (width * dpi as i32 / 96, dpi, bits & 1 != 0, if bits & 2 != 0 { 12 } else { 0 });
+            (v.insecure, v.vpn) = (bits & 4 != 0, (bits & 8 != 0).then_some(VpnLight::On));
+            let there: Vec<_> = [Hit::PopUps, Hit::Key, Hit::Star].into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
+            let (e, f) = (v.edit_rect(), v.field_rect());
+            let mut left = e.right;
+            for (h, r) in &there {
+                assert!(r.left >= left && within(*r, f), "{h:?} {width} {dpi} {bits}");
+                assert_eq!(v.hit(r.left + 1, r.top + 1), *h);
+                left = r.right;
+            }
+            assert!(e.right - e.left >= v.s(24) || there.len() == 1, "{e:?} {width} {dpi} {bits}");
+            assert!(width < 1000 || there.len() == 1 + (bits & 1) + (bits >> 1 & 1));
+        }
+    }
+
+    #[test]
+    fn settings_have_sections_and_controls() {
+        for (w, h, dpi) in [(1280, 800, 96), (1920, 700, 144), (780, 300, 96), (420, 300, 96), (1280, 9000, 96)] {
+            let mut v = view(&[]);
+            (v.width, v.height, v.dpi) = (w, h, dpi);
+            settings(&mut v);
+            let l = v.list_rect();
+            let wide = w >= v.s(760);
+            assert_eq!(v.section_rects().len(), if wide { 5 } else { 0 });
+            assert!(l.left >= 0 && l.right <= w && v.find_field().left >= l.left);
+            for i in 0..5 {
+                v.show_section(i);
+                let at = v.hit_rect(Hit::Row(i * 6));
+                assert!(at.bottom - at.top == v.s(TALL_ROW) && (at.top == l.top || !wide && i == 4));
+                assert!(!wide || v.section() == i);
+                for (n, r) in v.section_rects().into_iter().enumerate().filter(|(_, r)| r.right > r.left) {
+                    assert!(r.left >= 0 && r.right < l.left && r.bottom <= h && v.hit(r.left + 9, r.top + 9) == Hit::Section(n));
+                }
+                assert!(!wide || v.section_rects()[i].right > 0, "{w} {h} {i}");
+                let scroll = v.panel.as_ref().unwrap().scroll;
+                v.scroll_panel(0);
+                assert_eq!(v.panel.as_ref().unwrap().scroll, scroll);
+            }
+            v.show_section(0);
+            assert_eq!(v.hit(l.right - 9, l.top + v.s(TALL_ROW) + 9), Hit::Row(1)); // a switch
+            v.scroll_panel(4);
+            assert_eq!(v.hit(l.right - 9, l.top + 9), if v.panel.as_ref().unwrap().scroll > 0 { Hit::Remove(4) } else { Hit::None });
+            assert_eq!((v.hit_rect(Hit::Remove(1)), v.hit_rect(Hit::Remove(4)).right), (RECT::default(), l.right));
+            v.show_section(99);
+            v.panel.as_mut().unwrap().rows.truncate(3); // a search
+            v.scroll_panel(0);
+            v.show_section(4);
+            assert_eq!(v.section(), 0);
+        }
+    }
+
+    #[test]
+    fn the_column_scrolls_by_rows() {
+        let mut v = full(900, 400, 96, true);
+        v.groups.clear();
+        v.tabs = (0..30).map(|i| tab(&i.to_string())).collect();
+        v.active = 20;
+        let shown = |v: &View| (0..30).filter(|i| v.anchor(Hit::Tab(*i)).1 > 0).collect::<Vec<_>>();
+        assert_eq!(shown(&v)[0], 0);
+        v.reveal_tab();
+        assert_eq!(shown(&v).last(), Some(&20));
+        v.scroll_tabs(1);
+        assert_eq!(shown(&v).last(), Some(&21));
+        v.scroll_tabs(99);
+        assert_eq!(shown(&v).last(), Some(&29));
+        assert!(v.anchor(Hit::Plus).1 <= v.height);
+        v.scroll_tabs(-99);
+        assert_eq!((shown(&v)[0], v.tab_scroll), (0, 0));
+        v.tab_scroll = 29;
+        v.tabs.truncate(3); // tabs were closed
+        assert_eq!(shown(&v), [0, 1, 2]);
+        assert!(v.over_tabs(60, 200) && !v.over_tabs(20, 200) && !v.over_tabs(500, 200) && !v.over_tabs(500, 10));
+        v.vertical = false;
+        assert!(v.over_tabs(500, 10) && !v.over_tabs(60, 200));
+    }
+
+    #[test]
+    fn collapsed_groups_hide_all_but_the_active_tab() {
+        let mut v = full(1600, 900, 96, false);
+        let there = |v: &View, h| v.hit_rect(h).right > 0;
+        assert!(there(&v, Hit::Group(1)) && !there(&v, Hit::Tab(3)) && !there(&v, Hit::Tab(4)) && !there(&v, Hit::Group(3)));
+        v.active = 4;
+        assert!(!there(&v, Hit::Tab(3)) && there(&v, Hit::Tab(4)));
+        v.groups[1].collapsed = false;
+        assert!(there(&v, Hit::Tab(3)));
+        v.tabs[0].group = Some(77); // a group that is no longer there
+        assert!(there(&v, Hit::Tab(0)));
+    }
+
+    #[test]
+    fn dropping_on_the_bar() {
+        let v = view(&[("One", false), ("Folder", true), ("Two", false)]);
+        let r = v.mark_rects();
+        let mid = |i: usize| (r[i].left + r[i].right) / 2;
+        assert_eq!(v.drop_place(0, 2), Place::Before(0));
+        assert_eq!(v.drop_place(mid(1), 0), Place::Into(1));
+        assert_eq!(v.drop_place(mid(1) - 1, 1), Place::Before(1)); // not into itself
+        assert_eq!(v.drop_place(r[1].right - 1, 0), Place::Before(2));
+        assert_eq!(v.drop_place(999, 0), Place::Before(3));
+    }
+
+    #[test]
+    fn toolbar_makes_room() {
+        let mut v = view(&[]);
+        let plain = v.edit_rect();
+        assert_eq!((v.hit(830, 60), v.hit(860, 60)), (Hit::Field, Hit::Star));
+        v.vpn = Some(VpnLight::On);
+        v.insecure = true;
+        let e = v.edit_rect();
+        assert!(e.right < plain.right && e.left > plain.left);
+        assert_eq!((v.hit(860, 60), v.hit(910, 60), v.hit(970, 60)), (Hit::Vpn, Hit::Shield, Hit::Menu));
+    }
+
+    /// Draws the whole window off screen. Set EMBER_PICTURE to a folder to keep the pictures.
+    #[test]
+    fn draws_every_state() {
+        let _theme = theme_lock();
+        let red = Icon::from_png(&test_png(32, 0xffe03030)).unwrap();
+        assert!(red.menu_bitmap(16).is_some_and(|b| unsafe { DeleteObject(b.into()).as_bool() }));
+        for (n, (light, drop)) in [(VpnLight::On, Some(Place::Into(1))), (VpnLight::Off, Some(Place::Before(1))), (VpnLight::Connecting, None),
+            (VpnLight::Failing, Some(Place::Before(3)))].into_iter().enumerate() {
+            let mut v = view(&[("One", false), ("Folder", true), ("Two", false)]);
+            v.tabs = vec![TabView { title: "Bookmarks".into(), icon: Some(red.clone()), ..Default::default() }];
+            v.marks[0].icon = Some(red.clone());
+            (v.vpn, v.insecure, v.drop) = (Some(light), n % 2 == 1, drop);
+            v.panel = Some(Panel { title: "Site permissions", empty: "", scroll: 0, tall: false, sections: vec![], rows: vec![
+                Row { title: "example.com".into(), heading: true, ..Default::default() },
+                Row { glyph: "\u{E722}", title: "Camera".into(), detail: "Allowed".into(), ..Default::default() },
+                Row { glyph: STAR, icon: Some(red.clone()), title: "With an icon".into(), detail: "a.com".into(), ..Default::default() }] });
+            unsafe {
+                let mut bmp = ptr::null_mut();
+                GdipCreateBitmapFromScan0(v.width, v.height, 0, 0x26200a, None, &mut bmp);
+                let bmp = Icon(bmp);
+                let mut g = ptr::null_mut();
+                GdipGetImageGraphicsContext(bmp.0 as _, &mut g);
+                let mut dc = HDC::default();
+                GdipGetDC(g, &mut dc);
+                v.paint(dc);
+                let light = GetPixel(dc, 5, 100);
+                GdipReleaseDC(g, dc);
+                GdipDeleteGraphics(g);
+                assert_eq!(light, colorref(surface()));
+                if let Some(dir) = std::env::var_os("EMBER_PICTURE") {
+                    let path = windows::core::HSTRING::from(std::path::Path::new(&dir).join(format!("ui{n}.png")).as_path());
+                    let png = windows::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+                    GdipSaveImageToFile(bmp.0 as _, &path, &png, ptr::null());
+                }
+            }
+        }
+    }}

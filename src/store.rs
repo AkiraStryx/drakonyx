@@ -1,0 +1,242 @@
+//! Settings, bookmarks and the open-tab session, kept in one small JSON file.
+
+use crate::{bookmarks::Bookmark, nord::Account};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct Page {
+    pub title: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+    #[serde(skip_serializing_if = "is_first")]
+    pub workspace: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+}
+fn is_first(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Tabs that belong together, with a name and a colour.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Group {
+    pub id: u32,
+    pub name: String,
+    pub color: u32,
+    pub collapsed: bool,
+}
+
+/// A website in the sidebar.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct SideApp {
+    pub name: String,
+    pub url: String,
+}
+
+/// What a site may use, as last reported by the web engine.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Permission {
+    pub site: String,
+    pub kind: i32,
+    pub allow: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// Seconds in the background before a tab is suspended. 0 = never.
+    pub sleep_secs: u64,
+    /// Seconds in the background before a tab's memory is freed. 0 = never.
+    pub discard_secs: u64,
+    pub search: String,
+    pub shields_off: BTreeSet<String>,
+    /// Block ads and trackers, and windows that pages open by themselves.
+    pub block_ads: bool,
+    pub block_popups: bool,
+    /// Sites that may open windows by themselves.
+    pub popup_sites: BTreeSet<String>,
+    /// Open the tabs from last time. Pinned ones always come back.
+    pub restore_tabs: bool,
+    /// Install a downloaded update before Ember opens.
+    pub auto_update: bool,
+    pub bookmarks: Vec<Bookmark>,
+    /// The strip under the address bar, which shows only when there are bookmarks.
+    pub bookmarks_bar: bool,
+    /// Site data is to be deleted as soon as the web engine next starts.
+    pub clear_pending: bool,
+    /// Still true at the start if Ember didn't end properly last time.
+    pub running: bool,
+    /// Open sites with HTTPS, and ask before opening one that doesn't have it.
+    pub https: bool,
+    pub permissions: Vec<Permission>,
+    /// Changes the web engine is still to be told: (site, kind, new state).
+    pub permission_changes: Vec<(String, i32, i32)>,
+    /// Kinds of permission that no site gets.
+    pub refused: BTreeSet<i32>,
+    pub nord: Option<Account>,
+    pub theme: usize,
+    /// A colour of the user's own in place of the theme's.
+    pub accent: Option<u32>,
+    pub sounds: bool,
+    pub sidebar: bool,
+    pub side_apps: Vec<SideApp>,
+    pub speed_dial: bool,
+    pub dials: Vec<Page>,
+    pub vertical_tabs: bool,
+    pub groups: Vec<Group>,
+    pub workspaces: Vec<String>,
+    pub workspace: usize,
+    /// Show every site dark, except these.
+    pub dark_pages: bool,
+    pub light_sites: BTreeSet<String>,
+    /// In MB, percent of the whole PC, and KB per second. 0 = no limit.
+    pub ram_limit: u64,
+    pub cpu_limit: u32,
+    pub net_limit: u64,
+    /// Addresses of block lists the user added.
+    pub lists: Vec<String>,
+    /// Make this PC harder to recognise from its graphics, sound and hardware.
+    pub disguise: bool,
+    pub clear_on_exit: bool,
+    pub offer_passwords: bool,
+    pub window: Option<[i32; 4]>,
+    pub maximized: bool,
+    pub tabs: Vec<Page>,
+    pub active: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sleep_secs: 30,
+            discard_secs: 5 * 60,
+            search: crate::address::ENGINES[0].1.into(),
+            shields_off: BTreeSet::new(),
+            block_ads: true,
+            block_popups: true,
+            popup_sites: BTreeSet::new(),
+            restore_tabs: true,
+            auto_update: true,
+            bookmarks: vec![],
+            bookmarks_bar: true,
+            clear_pending: false,
+            running: false,
+            https: true,
+            permissions: vec![],
+            permission_changes: vec![],
+            refused: BTreeSet::new(),
+            nord: None,
+            theme: 0,
+            accent: None,
+            sounds: false,
+            sidebar: false,
+            side_apps: [("Discord", "https://discord.com/app"), ("WhatsApp", "https://web.whatsapp.com/"), ("Twitch", "https://www.twitch.tv/"), ("YouTube Music", "https://music.youtube.com/")]
+                .map(|(name, url)| SideApp { name: name.into(), url: url.into() }).into(),
+            speed_dial: true,
+            dials: vec![],
+            vertical_tabs: false,
+            groups: vec![],
+            workspaces: vec!["Main".into()],
+            workspace: 0,
+            dark_pages: false,
+            light_sites: BTreeSet::new(),
+            ram_limit: 0,
+            cpu_limit: 0,
+            net_limit: 0,
+            lists: vec![],
+            disguise: false,
+            clear_on_exit: false,
+            offer_passwords: true,
+            window: None,
+            maximized: false,
+            tabs: vec![],
+            active: 0,
+        }
+    }
+}
+
+/// `EMBER_DATA_DIR` overrides the profile location (used for testing).
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("EMBER_DATA_DIR") {
+        return d.into();
+    }
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Ember")
+}
+
+/// Reads one of Ember's own files. `None` if there is none yet.
+/// If it exists but can't be read, Ember stops: it would soon replace what is in it with nothing.
+pub fn read(file: &Path) -> Option<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match fs::read(file) {
+            Ok(text) => return Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            // Another program, such as a virus scanner, may have it open for a moment.
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => stop(&format!("Ember can't read one of its files, so it didn't start.\n\n{e}\n\n{}", file.display())),
+        }
+    }
+}
+
+fn stop(text: &str) -> ! {
+    crate::app::alert(text);
+    std::process::exit(1)
+}
+
+pub fn load(dir: &Path) -> State {
+    let file = dir.join("state.json");
+    let Some(text) = read(&file) else { return State::default() };
+    let state = serde_json::from_slice(&text).map(|mut s: State| {
+        // The defaults of the first version, which kept far more tabs in memory.
+        if (s.sleep_secs, s.discard_secs) == (60, 900) {
+            (s.sleep_secs, s.discard_secs) = (30, 300);
+        }
+        if s.workspaces.is_empty() {
+            s.workspaces.push("Main".into());
+        }
+        let last = s.workspaces.len() - 1;
+        s.workspace = s.workspace.min(last);
+        s.tabs.iter_mut().for_each(|t| t.workspace = t.workspace.min(last));
+        s
+    });
+    state.unwrap_or_else(|_| {
+        // Keep the unreadable file, so bookmarks can be recovered by hand.
+        let kept = (1..100).map(|n| dir.join(if n == 1 { "state.damaged.json".into() } else { format!("state.damaged{n}.json") })).find(|p| !p.exists());
+        if kept.is_none_or(|p| fs::rename(&file, p).is_err()) {
+            stop(&format!("Ember's settings file is damaged and could not be set aside, so it didn't start.\n\n{}", file.display()));
+        }
+        State::default()
+    })
+}
+
+/// Returns whether it is safely on disk.
+pub fn save(dir: &Path, state: &State) -> bool {
+    thread_local!(static LAST: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(vec![]) });
+    let Ok(json) = serde_json::to_vec(state) else { return false };
+    LAST.with_borrow_mut(|last| {
+        if *last == json {
+            return true; // some pages change their title all the time
+        }
+        let saved = write_atomic(&dir.join("state.json"), &json).is_ok();
+        if saved {
+            *last = json;
+        }
+        saved
+    })
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut file, data)?;
+    // Without this, a power cut could leave the new name on an empty file.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)
+}

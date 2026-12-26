@@ -1,0 +1,37 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod address;
+mod app;
+mod bookmarks;
+mod brave;
+mod dialog;
+mod dust;
+mod glyphs;
+mod history;
+mod icons;
+mod nord;
+mod security;
+mod setup;
+mod shields;
+mod signin;
+mod store;
+mod disguise;
+mod limits;
+mod sounds;
+mod tools;
+mod vault;
+mod ui;
+mod update;
+mod vpn;
+mod web;
+
+pub use app::{ctrl_down, post, Cmd, Ev};
+
+fn main() {
+    if let Some(code) = update::run().or_else(setup::run) {
+        std::process::exit(code);
+    }
+    if let Err(e) = app::run() {
+        app::alert(&format!("Ember could not start.\n\n{e}\n\nIt needs the Microsoft WebView2 Runtime, which is part of Windows 11."));
+    }
+}

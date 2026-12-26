@@ -1,0 +1,1037 @@
+//! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
+
+use crate::{address, disguise, post, vault, security::{self, Guard, Window}, shields::{self, Shields, Verdict}, store::Permission, Cmd, Ev};
+use std::{cell::{Cell, RefCell}, path::Path, rc::Rc, time::Instant};
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream};
+
+/// Per-tab facts that callbacks need to read synchronously.
+#[derive(Default)]
+pub struct Shared {
+    pub page: RefCell<String>,
+    pub blocked: Cell<u32>,
+    /// Addresses of the windows this page was not allowed to open, oldest first.
+    pub popups: RefCell<Vec<String>>,
+    pub downloads: Cell<u32>,
+    /// The input watcher is installed, so pages may load.
+    pub ready: Cell<bool>,
+    /// Counts navigations, so a late reply about an old early script is recognised.
+    navigation: Cell<u32>,
+    early_script: RefCell<String>,
+    /// The user has clicked or pressed a key in the current document.
+    touched: Cell<bool>,
+    /// Counts clicks and keys, in the page and the frames directly in it.
+    clicks: Cell<u32>,
+    /// The click that last opened a window, and when: one click is good for one window.
+    spent: Cell<Option<(u32, Instant)>>,
+    /// Counts documents, so that a refused window isn't noted for the next page.
+    document: Cell<u32>,
+    /// The page that opened this window, until the window has a page of its own.
+    from: RefCell<Option<Opener>>,
+    /// The window was stopped from showing an ad. It closes once the engine has given up on that address:
+    /// if it closed before, the engine would still ask for it.
+    closing: Cell<bool>,
+    /// The page that was stopped because it is on the block lists.
+    stopped: RefCell<String>,
+    /// What says so is on screen, so a click is one on that.
+    stopped_shown: Cell<bool>,
+    /// The user has typed in the current page or a frame in it, so it must not be unloaded.
+    pub typed: Cell<bool>,
+    /// The HTTPS address being tried in place of an HTTP one, and since when.
+    pub trying: RefCell<Option<(String, Instant)>>,
+    trying_id: Cell<u64>,
+    /// The last HTTPS address that worked in place of an HTTP one, and when.
+    worked: RefCell<Option<(String, Instant)>>,
+    /// Ember stopped the attempt because it took too long.
+    pub gave_up: Cell<bool>,
+    /// The last address that tracking codes were removed from, so a site that insists isn't asked forever.
+    cleaned: RefCell<String>,
+    /// The address that a cancelled navigation was for. The engine asks for it anyway, before it
+    /// hears of the cancelling, so that request has to be stopped as well.
+    replaced: RefCell<String>,
+    /// How often a page was replaced since the user last did something, to end loops between sites.
+    replacements: Cell<u32>,
+    replaced_at: Cell<Option<Instant>>,
+    /// An address the page changed to by itself, too soon after the last to go in the history at once.
+    pub passed: RefCell<Option<String>>,
+}
+
+/// The page that opened a window.
+#[derive(Clone)]
+struct Opener { page: String, shared: Rc<Shared>, document: u32 }
+impl Opener {
+    /// Notes a window it was not allowed to open.
+    fn refuse(&self, url: String) {
+        if self.shared.document.get() == self.document && security::note_popup(&mut self.shared.popups.borrow_mut(), url) {
+            post(Ev::Refresh);
+        }
+    }
+}
+
+/// A new window that a page asked for. It becomes a tab, which stays linked to the page: sign-in
+/// windows report back that way, and a form sent to a new window arrives whole.
+pub struct PopUp { args: ICoreWebView2NewWindowRequestedEventArgs, deferral: ICoreWebView2Deferral, from: Opener }
+impl PopUp {
+    fn new(args: &ICoreWebView2NewWindowRequestedEventArgs, from: Opener) -> Result<Self> {
+        unsafe {
+            // Handled without a window means none is opened, if the tab is gone before it is ready.
+            args.SetHandled(true)?;
+            Ok(PopUp { args: args.clone(), deferral: args.GetDeferral()?, from })
+        }
+    }
+    /// The page opens in `view` by itself once this is dropped.
+    fn open_in(&self, view: &ICoreWebView2) -> Result<()> {
+        unsafe { self.args.SetNewWindow(view) }
+    }
+}
+impl Drop for PopUp {
+    fn drop(&mut self) {
+        unsafe { let _ = self.deferral.Complete(); }
+    }
+}
+
+/// A site that wants to show notifications. Refused unless answered.
+pub struct Question { args: ICoreWebView2PermissionRequestedEventArgs, deferral: ICoreWebView2Deferral }
+impl Question {
+    pub fn site(&self) -> String {
+        string(|p| unsafe { self.args.Uri(p) })
+    }
+    pub fn allow(&self) {
+        unsafe { let _ = self.args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW); }
+    }
+}
+impl Drop for Question {
+    fn drop(&mut self) {
+        unsafe { let _ = self.deferral.Complete(); }
+    }
+}
+
+pub struct Live {
+    pub controller: ICoreWebView2Controller,
+    pub view: ICoreWebView2,
+}
+impl Shared {
+    /// The user opens an address themselves, so nothing the last page did counts any more.
+    pub fn fresh_start(&self) {
+        self.worked.take();
+        self.cleaned.borrow_mut().clear();
+        self.replacements.set(0);
+        self.from.take();
+    }
+    /// The page that decides what is blocked. A blank window belongs to the page that opened it.
+    fn owner(&self, page: &str) -> String {
+        match &*self.from.borrow() {
+            Some(from) if address::host(page).is_none() => from.page.clone(),
+            _ => page.to_string(),
+        }
+    }
+    /// A navigation was cancelled, and the one to the better address hasn't started yet.
+    pub fn being_replaced(&self) -> bool {
+        !self.replaced.borrow().is_empty()
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        unsafe { let _ = self.controller.Close(); }
+    }
+}
+
+fn string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+    let mut p = PWSTR::null();
+    if get(&mut p).is_ok() { take_pwstr(p) } else { String::new() }
+}
+fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
+    let mut b = BOOL(0);
+    get(&mut b).is_ok() && b.as_bool()
+}
+
+/// `proxy` is the port of the VPN's proxy on this PC. It can only be chosen when the engine starts.
+/// With `strict`, nothing may use another route, which matters for the VPN but not for a speed limit.
+pub fn create_environment(dir: &Path, proxy: Option<(u16, bool)>) -> Result<()> {
+    // Tabs on the same site share a process; different sites stay isolated.
+    // The engine would also look up the Windows user's Microsoft account by itself, outside the proxy and so outside the VPN.
+    // Ember has no use for that. The switch isn't documented: check for outside connections after engine updates.
+    let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM");
+    if let Some((port, strict)) = proxy {
+        // Devices on the home network are reached directly.
+        arguments += &format!(" --proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;<local>;*.local");
+        if strict {
+            // Video calls may not use other routes either, which would show the real address.
+            arguments += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp --webrtc-ip-handling-policy=disable_non_proxied_udp";
+        }
+    }
+    let options = CoreWebView2EnvironmentOptions::default();
+    unsafe {
+        options.set_additional_browser_arguments(arguments);
+        // Crash reports stay on this PC. The engine would send them to Microsoft by itself, perhaps outside the VPN.
+        options.set_is_custom_crash_reporting_enabled(true);
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            &HSTRING::from(dir.join("profile").as_path()),
+            &ICoreWebView2EnvironmentOptions::from(options),
+            &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|code, env| {
+                post(Ev::Environment(code.and_then(|_| env.ok_or(E_POINTER.into()))));
+                Ok(())
+            })),
+        )
+    }
+}
+
+/// Posts `Ev::EngineGone` once every process of the engine has ended.
+pub fn watch_exit(env: &ICoreWebView2Environment) -> Result<()> {
+    let mut token = 0i64;
+    unsafe {
+        env.cast::<ICoreWebView2Environment5>()?.add_BrowserProcessExited(&BrowserProcessExitedEventHandler::create(Box::new(|_, _| {
+            post(Ev::EngineGone);
+            Ok(())
+        })), &mut token)
+    }
+}
+
+pub fn create_controller(env: &ICoreWebView2Environment, hwnd: HWND, id: u32, private: bool) -> Result<()> {
+    let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, c| {
+        post(Ev::Controller(id, code.and_then(|_| c.ok_or(E_POINTER.into()))));
+        Ok(())
+    }));
+    unsafe {
+        let env: ICoreWebView2Environment10 = env.cast()?;
+        let options = env.CreateCoreWebView2ControllerOptions()?;
+        options.SetIsInPrivateModeEnabled(private)?;
+        env.CreateCoreWebView2ControllerWithOptions(hwnd, &options, &done)
+    }
+}
+
+pub fn attach(
+    controller: ICoreWebView2Controller, id: u32, private: bool,
+    shared: Rc<Shared>, shields: Rc<Shields>, guard: Rc<Guard>,
+) -> Result<Live> {
+    let mut token = 0i64;
+    let t = &mut token;
+    unsafe {
+        let view = controller.CoreWebView2()?;
+        // Private tabs never offer to save passwords, so their pages don't report them either.
+        let watch = Rc::new(watch_input(!private && guard.logins.get()));
+        let c2: ICoreWebView2Controller2 = controller.cast()?;
+        c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
+
+        view.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new({
+            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
+            move |view, args| {
+                if let Some(args) = args {
+                    if ad_in_blank_window(&args, &shared, &shields)? {
+                        return Ok(());
+                    }
+                    let opened_anyway = shared.stopped.take();
+                    if shared.stopped_shown.take() && !opened_anyway.is_empty() && shared.touched.get() && flag(|b| args.IsUserInitiated(b)) && *shared.page.borrow() == opened_anyway
+                        && address::without_fragment(&string(|p| args.Uri(p))) == address::without_fragment(&opened_anyway) {
+                        shields.pass(&opened_anyway);
+                    }
+                    if redirected_to_safety(id, &args, &shared, &shields, &guard)? {
+                        return Ok(());
+                    }
+                    *shared.page.borrow_mut() = string(|p| args.Uri(p));
+                    if !flag(|b| args.IsRedirected(b)) {
+                        shared.blocked.set(0);
+                    }
+                    if let Some(view) = view {
+                        set_early_script(&view, &shared, &shields, &guard);
+                    }
+                    post(Ev::Loading(id, true));
+                }
+                Ok(())
+            }
+        })), t)?;
+
+        // Opening an address counts as a click for its first seconds, so WebView2 reports pop-ups
+        // the page opens by itself as wanted. This tells us about the real clicks.
+        // It also reports typing, in frames too, so unsaved text is never lost.
+        view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(watch.as_str()),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
+                post(Ev::Ready(id));
+                Ok(())
+            })))?;
+        view.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new({
+            let shared = shared.clone();
+            move |_, args| {
+                if let Some(args) = args {
+                    if let Some((user, pass)) = note_input(&shared, &args).filter(|_| !private) {
+                        // The engine says which page sent it, so a page can't pass as another.
+                        if let Some(origin) = address::origin(&string(|p| args.Source(p))) {
+                            post(Ev::Login { id, login: vault::Login { origin, user, pass, used: 0 } });
+                        }
+                    }
+                }
+                Ok(())
+            }
+        })), t)?;
+        if let Ok(v4) = view.cast::<ICoreWebView2_4>() {
+            let shared = shared.clone();
+            v4.add_FrameCreated(&FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let shared = shared.clone();
+                let mut token = 0i64;
+                args.Frame()?.cast::<ICoreWebView2Frame2>()?.add_WebMessageReceived(
+                    &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            note_input(&shared, &args); // sign-ins in frames are not saved
+                        }
+                        Ok(())
+                    })), &mut token)
+            })), t)?;
+        }
+
+        view.add_ContentLoading(&ContentLoadingEventHandler::create(Box::new({
+            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
+            move |view, args| {
+                if let Some(args) = args {
+                    let mut n = 0;
+                    args.NavigationId(&mut n)?;
+                    // The HTTPS address answered. From here the page may take its time.
+                    if n == shared.trying_id.get() && !flag(|b| args.IsErrorPage(b)) {
+                        if let Some((url, _)) = shared.trying.take() {
+                            *shared.worked.borrow_mut() = Some((url, Instant::now()));
+                        }
+                    }
+                }
+                shared.touched.set(false);
+                shared.typed.set(false);
+                shared.document.set(shared.document.get().wrapping_add(1));
+                shared.popups.borrow_mut().clear();
+                if let Some(view) = view {
+                    let page = shared.page.borrow();
+                    shared.stopped_shown.set(!page.is_empty() && *shared.stopped.borrow() == *page);
+                    if address::host(&page).is_some() {
+                        shared.from.take(); // it has a page of its own now
+                    }
+                    // Scripts registered during a navigation can miss the page they were meant for,
+                    // so these run again here. They do nothing if they are already in place.
+                    run(&view, &watch);
+                    for js in [early_script(&page, &shields, &guard).map(|js| once(&js)), shields.page_script(&page)].into_iter().flatten() {
+                        run(&view, &js);
+                    }
+                }
+                Ok(())
+            }
+        })), t)?;
+
+        view.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&DOMContentLoadedEventHandler::create(Box::new({
+            let (shared, shields) = (shared.clone(), shields.clone());
+            move |view, _| {
+                if let Some(view) = view {
+                    hide_generic(&view, &shared, &shields);
+                }
+                Ok(())
+            }
+        })), t)?;
+
+        view.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new({
+            let (shared, shields) = (shared.clone(), shields.clone());
+            move |view, args| {
+                if let Some(view) = view {
+                    let ok = args.as_ref().is_some_and(|a| flag(|b| a.IsSuccess(b)));
+                    if let Some(args) = &args {
+                        check_attempt(id, args, ok, &shared);
+                    }
+                    if ok {
+                        post(Ev::Visited { id, url: string(|p| view.Source(p)), title: string(|p| view.DocumentTitle(p)) });
+                    }
+                    // A cancelled navigation (such as a download) leaves the old page in place.
+                    *shared.page.borrow_mut() = string(|p| view.Source(p));
+                    hide_generic(&view, &shared, &shields);
+                }
+                post(Ev::Loading(id, false));
+                if shared.closing.take() {
+                    post(Ev::CloseTab(id));
+                }
+                Ok(())
+            }
+        })), t)?;
+
+        let (swapped, passed) = (Cell::new(None), shared.clone());
+        view.add_SourceChanged(&SourceChangedEventHandler::create(Box::new(move |view, args| {
+            if let Some(view) = view {
+                let url = string(|p| view.Source(p));
+                // Sites that swap pages without loading a new document.
+                // Not every one of them, so a page can't push everything else out of the history.
+                if args.is_some_and(|a| !flag(|b| a.IsNewDocument(b))) {
+                    if swapped.get().is_none_or(|t: Instant| t.elapsed().as_secs() >= 2) {
+                        swapped.set(Some(Instant::now()));
+                        passed.passed.take();
+                        post(Ev::Visited { id, url: url.clone(), title: String::new() });
+                    } else {
+                        *passed.passed.borrow_mut() = Some(url.clone()); // the last one is noted a little later
+                    }
+                }
+                post(Ev::Url(id, url));
+            }
+            Ok(())
+        })), t)?;
+        view.add_HistoryChanged(&HistoryChangedEventHandler::create(Box::new(move |_, _| {
+            post(Ev::Refresh);
+            Ok(())
+        })), t)?;
+        view.add_DocumentTitleChanged(&DocumentTitleChangedEventHandler::create(Box::new(move |view, _| {
+            if let Some(view) = view {
+                post(Ev::Title(id, string(|p| view.DocumentTitle(p))));
+            }
+            Ok(())
+        })), t)?;
+        view.add_ContainsFullScreenElementChanged(&ContainsFullScreenElementChangedEventHandler::create(Box::new(move |view, _| {
+            if let Some(view) = view {
+                post(Ev::Fullscreen(id, flag(|b| view.ContainsFullScreenElement(b))));
+            }
+            Ok(())
+        })), t)?;
+        view.add_WindowCloseRequested(&WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            post(Ev::CloseTab(id));
+            Ok(())
+        })), t)?;
+        view.add_ProcessFailed(&ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(args) = args {
+                args.ProcessFailedKind(&mut kind)?;
+            }
+            match kind {
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => post(Ev::EngineDied),
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => post(Ev::Crashed(id)),
+                _ => {}
+            }
+            Ok(())
+        })), t)?;
+
+        let _ = view.Settings()?.SetAreHostObjectsAllowed(false);
+        view.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new({
+            let (guard, touched) = (guard.clone(), shared.clone());
+            move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                if guard.refused.borrow().contains(&kind.0) {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    if let Ok(a) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        a.SetSavesInProfile(false)?; // so the site can ask again once the switch is off
+                    }
+                } else {
+                    // The engine refuses these without asking, so the question is ours. Only after a click: many sites ask at once.
+                    if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                        if touched.touched.get() && flag(|b| args.IsUserInitiated(b)) {
+                            args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                            post(Ev::Notify(Question { deferral: args.GetDeferral()?, args }));
+                        } else {
+                            args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                            if let Ok(a) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                                a.SetSavesInProfile(false)?;
+                            }
+                        }
+                    }
+                    if !private {
+                        post(Ev::Asked);
+                    }
+                }
+                Ok(())
+            }
+        })), t)?;
+
+        let opener = shared.clone();
+        view.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(move |view, args| {
+            let (Some(view), Some(args)) = (view, args) else { return Ok(()) };
+            let sized = args.WindowFeatures().is_ok_and(|f| flag(|b| f.HasSize(b)));
+            // Clicks inside an embedded frame (such as a sign-in button) are reported correctly.
+            let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || !from_main_frame(&args));
+            args.SetHandled(true)?;
+            let url = string(|p| args.Uri(p));
+            // What is on screen counts, not what is about to load, and not the frame that asked.
+            let from = Opener { page: opener.owner(&string(|p| view.Source(p))), shared: opener.clone(), document: opener.document.get() };
+            // Clicks in frames within frames aren't counted, so there only the time tells.
+            let again = opener.spent.get().is_some_and(|(n, t)| n == opener.clicks.get() && t.elapsed().as_millis() < 1000);
+            match security::opens(Window {
+                own: security::own(&url), ad: shields.ad_window(&url, &from.page), free: guard.free(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
+            }) {
+                Some(background) => {
+                    opener.spent.set(Some((opener.clicks.get(), Instant::now())));
+                    post(Ev::PopUp { opener: id, url, private, background, sized, pop_up: PopUp::new(&args, from)? });
+                }
+                None => from.refuse(url),
+            }
+            Ok(())
+        })), t)?;
+
+        if let Ok(v4) = view.cast::<ICoreWebView2_4>() {
+            let shared = shared.clone();
+            v4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                shared.downloads.set(shared.downloads.get() + 1);
+                let (shared, finished) = (shared.clone(), Cell::new(false));
+                let mut token = 0i64;
+                args.DownloadOperation()?.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| {
+                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    if let Some(op) = op {
+                        op.State(&mut state)?;
+                    }
+                    if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && !finished.replace(true) {
+                        shared.downloads.set(shared.downloads.get().saturating_sub(1));
+                    }
+                    Ok(())
+                })), &mut token)
+            })), t)?;
+        }
+
+        if let Ok(v15) = view.cast::<ICoreWebView2_15>() {
+            v15.add_FaviconChanged(&FaviconChangedEventHandler::create(Box::new(move |view, _| {
+                let Some(view) = view else { return Ok(()) };
+                let (url, page) = (string(|p| view.Source(p)), view.clone());
+                view.cast::<ICoreWebView2_15>()?.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                    &GetFaviconCompletedHandler::create(Box::new(move |_, stream| {
+                        // Without the address if the tab has moved on, so another site can't get this icon.
+                        let url = if string(|p| page.Source(p)) == url { url.clone() } else { String::new() };
+                        post(Ev::Favicon { id, url, png: stream.map(|s| read(&s)).unwrap_or_default() });
+                        Ok(())
+                    })))
+            })), t)?;
+        }
+
+        controller.add_GotFocus(&FocusChangedEventHandler::create(Box::new(move |_, _| {
+            post(Ev::Focused(id));
+            Ok(())
+        })), t)?;
+        if let Ok(v8) = view.cast::<ICoreWebView2_8>() {
+            v8.add_IsDocumentPlayingAudioChanged(&IsDocumentPlayingAudioChangedEventHandler::create(Box::new(|_, _| {
+                post(Ev::Refresh);
+                Ok(())
+            })), t)?;
+        }
+
+        controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut key)?;
+            if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+                // Pages have the engine's own find bar, zoom and tools.
+                if let Some(cmd) = Cmd::from_key(key).filter(|c| !matches!(c, Cmd::Find | Cmd::Zoom(_) | Cmd::DevTools)) {
+                    args.SetHandled(true)?;
+                    let mut held = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    let _ = args.PhysicalKeyStatus(&mut held);
+                    if !(held.WasKeyDown.as_bool() && cmd.once()) {
+                        post(Ev::PageKey(id, cmd));
+                    }
+                }
+            }
+            Ok(())
+        })), t)?;
+
+        Ok(Live { controller, view })
+    }
+}
+
+/// Installs blocking, then opens the tab's page. A page that asked for this window gets it first,
+/// because the engine forgets request handlers that were added before that.
+pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared>, shields: Rc<Shields>, pop_up: Option<PopUp>, url: &str) -> Result<()> {
+    let view = &live.view;
+    let mut token = 0i64;
+    let t = &mut token;
+    if let Some(p) = &pop_up {
+        *shared.from.borrow_mut() = Some(p.from.clone());
+    }
+    let waiting = pop_up.filter(|p| p.open_in(view).is_ok());
+    unsafe {
+        // Includes requests from workers and cross-site frames where the runtime supports it.
+        let every = HSTRING::from("*");
+        match view.cast::<ICoreWebView2_22>() {
+            Ok(v) => v.AddWebResourceRequestedFilterWithRequestSourceKinds(&every,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)?,
+            Err(_) => view.AddWebResourceRequestedFilter(&every, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+        }
+        let env = env.clone();
+        view.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let url = string(|p| args.Request().and_then(|r| r.Uri(p)));
+            // Asks sites not to sell or share data. Some places require them to respect it.
+            let _ = args.Request().and_then(|r| r.Headers()).and_then(|h| h.SetHeader(w!("Sec-GPC"), w!("1")));
+            let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+            args.ResourceContext(&mut context)?;
+            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && address::without_fragment(&url) == *shared.replaced.borrow() {
+                return args.SetResponse(&env.CreateWebResourceResponse(None, 403, &HSTRING::from("Replaced"), &HSTRING::new())?);
+            }
+            let page = shared.page.borrow();
+            let kind = match context {
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => {
+                    if address::without_fragment(&page) == address::without_fragment(&url) { // the page itself
+                        if shields.stops(&url) {
+                            shared.stopped.borrow_mut().clone_from(&page);
+                            let headers = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'";
+                            args.SetResponse(&env.CreateWebResourceResponse(SHCreateMemStream(Some(stopped_page(&url).as_bytes())).as_ref(), 403,
+                                &HSTRING::from("Blocked"), &HSTRING::from(headers))?)?;
+                        }
+                        return Ok(());
+                    }
+                    "subdocument"
+                }
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE => "xmlhttprequest",
+                _ => "other",
+            };
+            let response = match shields.check(&url, &shared.owner(&page), kind) {
+                Verdict::Allow => return Ok(()),
+                Verdict::Block => env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?,
+                Verdict::Replace(mime, body) => {
+                    let headers = format!("Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *");
+                    env.CreateWebResourceResponse(SHCreateMemStream(Some(&body)).as_ref(), 200, &HSTRING::from("OK"), &HSTRING::from(headers))?
+                }
+            };
+            args.SetResponse(&response)?;
+            shared.blocked.set(shared.blocked.get() + 1);
+            post(Ev::Refresh);
+            Ok(())
+        })), t)?;
+    }
+    match waiting {
+        Some(p) => drop(p), // its page starts loading now
+        None => live.navigate(url),
+    }
+    Ok(())
+}
+
+/// Stops a window from going on to an ad, and closes it. That is looked at until its first page arrives, redirects included.
+fn ad_in_blank_window(args: &ICoreWebView2NavigationStartingEventArgs, shared: &Shared, shields: &Shields) -> Result<bool> {
+    let url = string(|p| unsafe { args.Uri(p) });
+    if address::host(&url).is_none() {
+        return Ok(false);
+    }
+    let Some(from) = shared.from.borrow().clone().filter(|f| shields.ad_window(&url, &f.page)) else { return Ok(false) };
+    unsafe { args.SetCancel(true)?; }
+    *shared.replaced.borrow_mut() = address::without_fragment(&url).to_string();
+    from.refuse(url);
+    // If the user is busy in it, it stays, blank.
+    if !shared.touched.get() && !shared.typed.get() {
+        shared.closing.set(true);
+    }
+    Ok(true)
+}
+
+/// Shown in place of a page that is on the block lists.
+fn stopped_page(url: &str) -> String {
+    let text = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+    format!("<!doctype html><meta charset=utf-8><meta name=color-scheme content=\"light dark\"><title>Blocked</title>\
+        <style>body{{font:16px/1.5 'Segoe UI',sans-serif;max-width:34em;margin:18vh auto;padding:0 1em;overflow-wrap:anywhere}}</style>\
+        <h1>Ember blocked this page</h1><p><b>{}</b> is on a list of advertising, tracking or dangerous sites.\
+        <p>If you trust it, you can <a href=\"{}\">open it anyway</a>.", text(&address::host(url).unwrap_or_default()), text(address::without_fragment(url)))
+}
+
+/// Cancels a navigation that should go to a better address, and posts that address.
+fn redirected_to_safety(id: u32, args: &ICoreWebView2NavigationStartingEventArgs, shared: &Shared, shields: &Shields, guard: &Guard) -> Result<bool> {
+    unsafe {
+        let url = string(|p| args.Uri(p));
+        shared.replaced.borrow_mut().clear();
+        if shared.trying.borrow().as_ref().is_some_and(|t| t.0 == url) {
+            let mut n = 0;
+            args.NavigationId(&mut n)?;
+            shared.trying_id.set(n);
+            // The wait counts from here: the attempt may have been held up by an open question.
+            if let Some(t) = shared.trying.borrow_mut().as_mut() {
+                t.1 = Instant::now();
+            }
+        } else if !flag(|b| args.IsRedirected(b)) {
+            // Something else was opened meanwhile, so how the attempt ends no longer matters.
+            shared.trying.take();
+            shared.trying_id.set(0);
+        }
+        // A form that was sent can't be sent again to another address.
+        if args.RequestHeaders().is_ok_and(|h| flag(|b| h.Contains(w!("Content-Type"), b))) {
+            return Ok(false);
+        }
+        if guard.https.get() && address::host(&url).is_some_and(|h| !guard.plain.borrow().contains(&h)) {
+            if let Some(safe) = security::upgraded(&url) {
+                let safe = security::cleaned(&safe).filter(|_| shields.wanted_on(&url)).unwrap_or(safe);
+                args.SetCancel(true)?;
+                *shared.replaced.borrow_mut() = address::without_fragment(&url).to_string();
+                // A loop is quick. A page that refreshes itself now and then is not one.
+                if shared.replaced_at.replace(Some(Instant::now())).is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                    shared.replacements.set(0);
+                }
+                // The HTTPS address leads straight back here: this site only works without it.
+                // It may do so in the answer, or with a script once the page is open.
+                let forced = flag(|b| args.IsRedirected(b)) && shared.trying.borrow().as_ref().is_some_and(|t| t.0 == safe)
+                    || shared.replacements.get() >= 8
+                    || !(shared.touched.get() && flag(|b| args.IsUserInitiated(b))) && shared.worked.borrow().as_ref().is_some_and(|w| w.0 == safe && w.1.elapsed().as_secs() < 3);
+                if forced {
+                    shared.trying.take();
+                    post(Ev::NoHttps { id, url });
+                } else {
+                    shared.replacements.set(shared.replacements.get() + 1);
+                    shared.gave_up.set(false);
+                    shared.trying_id.set(0);
+                    *shared.trying.borrow_mut() = Some((safe.clone(), Instant::now()));
+                    post(Ev::Instead(id, safe));
+                }
+                return Ok(true);
+            }
+        }
+        if !flag(|b| args.IsRedirected(b)) && shields.wanted_on(&url) {
+            if let Some(clean) = security::cleaned(&url).filter(|c| *c != *shared.cleaned.borrow()) {
+                args.SetCancel(true)?;
+                *shared.replaced.borrow_mut() = address::without_fragment(&url).to_string();
+                shared.cleaned.borrow_mut().clone_from(&clean);
+                post(Ev::Instead(id, clean));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// After the HTTPS form of an address was tried: did it work?
+fn check_attempt(id: u32, args: &ICoreWebView2NavigationCompletedEventArgs, ok: bool, shared: &Shared) {
+    let (mut n, mut status) = (0, COREWEBVIEW2_WEB_ERROR_STATUS::default());
+    unsafe {
+        let _ = args.NavigationId(&mut n);
+        let _ = args.WebErrorStatus(&mut status);
+    }
+    if n != shared.trying_id.get() {
+        return;
+    }
+    let Some((url, _)) = shared.trying.take() else { return };
+    let gave_up = shared.gave_up.take();
+    if ok {
+        return;
+    }
+    let unrelated = [COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED];
+    if gave_up || !unrelated.contains(&status) {
+        // An answer with an error page also counts as not ok, but then HTTPS itself worked.
+        let mut code = 0;
+        if let Ok(a) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+            unsafe { let _ = a.HttpStatusCode(&mut code); }
+        }
+        if code == 0 {
+            post(Ev::NoHttps { id, url: url.replacen("https://", "http://", 1) });
+        }
+    }
+}
+
+/// Wraps a script so that it runs only once per document. The marker depends on the script, so one
+/// left over from the previous site can't stand in for another, and on a random key, so that
+/// websites can't look for it.
+fn once(js: &str) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let name = format!("_{:x}", KEY.get_or_init(RandomState::new).hash_one(js));
+    format!("if(!window.{name}){{Object.defineProperty(window,'{name}',{{value:1}});{js}}}")
+}
+
+/// Reports real clicks (for pop-ups), typing (so unsaved text is never unloaded), and sign-ins if `logins` is on.
+fn watch_input(logins: bool) -> String {
+    once(&("const w=window.chrome?.webview,p=w&&w.postMessage.bind(w);try{".to_string() + "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true,enumerable:true})}catch{}\
+        const o={capture:true,once:true,passive:true},\
+        s=m=>{try{p('KEY'+m)}catch{}};addEventListener('input',()=>s('typed'),o);\
+        for(const n of['pointerdown','keydown']){if(top===self)addEventListener(n,e=>{if(e.isTrusted)s('touched')},o);\
+        addEventListener(n,e=>{if(e.isTrusted&&!e.repeat)s('click')},{capture:true,passive:true})}" + ";" + &if logins { vault::capture_script("s") } else { String::new() }).replace("KEY", input_key()))
+}
+
+/// Marks our own messages, so a website can't claim that the user clicked.
+fn input_key() -> &'static str {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| format!("{:x}{:x} ", RandomState::new().hash_one(1), RandomState::new().hash_one(2)))
+}
+
+/// Returns the user name and password if the message is about a sign-in.
+fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<(String, String)> {
+    let text = string(|p| unsafe { args.TryGetWebMessageAsString(p) });
+    match text.strip_prefix(input_key()) {
+        Some("typed") => shared.typed.set(true),
+        Some("click") => shared.clicks.set(shared.clicks.get().wrapping_add(1)),
+        Some("touched") => {
+            shared.touched.set(true);
+            shared.replacements.set(0);
+            shared.cleaned.borrow_mut().clear(); // the same link again is a new visit
+        }
+        Some(m) => return m.strip_prefix(vault::NOTE).and_then(vault::parse_note),
+        None => {}
+    }
+    None
+}
+
+fn from_main_frame(args: &ICoreWebView2NewWindowRequestedEventArgs) -> bool {
+    let kind = || unsafe {
+        let info = args.cast::<ICoreWebView2NewWindowRequestedEventArgs3>()?.OriginalSourceFrameInfo()?;
+        let mut kind = COREWEBVIEW2_FRAME_KIND_MAIN_FRAME;
+        info.cast::<ICoreWebView2FrameInfo2>()?.FrameKind(&mut kind)?;
+        Result::Ok(kind)
+    };
+    kind().is_ok_and(|k| k == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME)
+}
+
+/// Everything that has to run before the page's own scripts. Turning the shield off for a site turns all of it off.
+fn early_script(page: &str, shields: &Shields, guard: &Guard) -> Option<String> {
+    use std::hash::{BuildHasher, RandomState};
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ads = shields.early_script(page);
+    if !guard.disguise.get() || !shields.wanted_on(page) {
+        return ads;
+    }
+    Some(disguise::script(*SEED.get_or_init(|| RandomState::new().hash_one(3))) + ";" + &ads.unwrap_or_default())
+}
+
+/// Swaps in the ad-disarming script for the site being opened. Running it once the page has
+/// started is too late: the page's first scripts have already read the ad settings.
+fn set_early_script(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shields>, guard: &Guard) {
+    let number = shared.navigation.get().wrapping_add(1);
+    shared.navigation.set(number);
+    let old = shared.early_script.take();
+    unsafe {
+        if !old.is_empty() {
+            let _ = view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
+        }
+        let Some(js) = early_script(&shared.page.borrow(), shields, guard) else { return };
+        let (again, shared) = (view.clone(), shared.clone());
+        let _ = view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(once(&js)),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, script| {
+                if shared.navigation.get() == number {
+                    *shared.early_script.borrow_mut() = script;
+                } else {
+                    let _ = again.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(script));
+                }
+                Ok(())
+            })));
+    }
+}
+
+pub fn run(view: &ICoreWebView2, js: &str) {
+    unsafe {
+        let _ = view.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+    }
+}
+
+fn hide_generic(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shields>) {
+    let page = shared.page.borrow().clone();
+    if !shields.ready() || !shields.enabled_for(&page) {
+        return;
+    }
+    let (again, shields) = (view.clone(), shields.clone());
+    unsafe {
+        let _ = view.ExecuteScript(&HSTRING::from(shields::COLLECT), &ExecuteScriptCompletedHandler::create(Box::new(move |_, names| {
+            if let Some(js) = shields.generic_script(&page, &names) {
+                run(&again, &js);
+            }
+            Ok(())
+        })));
+    }
+}
+
+pub fn read(stream: &IStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    unsafe {
+        loop {
+            let mut n = 0u32;
+            let hr = stream.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut n));
+            if hr.is_err() || n == 0 || out.len() > 1 << 20 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+}
+
+impl Live {
+    /// The address of the page that is showing.
+    pub fn source(&self) -> String {
+        string(|p| unsafe { self.view.Source(p) })
+    }
+
+    pub fn navigate(&self, url: &str) {
+        unsafe { let _ = self.view.Navigate(&HSTRING::from(url)); }
+    }
+    pub fn can_go(&self) -> (bool, bool) {
+        unsafe { (flag(|b| self.view.CanGoBack(b)), flag(|b| self.view.CanGoForward(b))) }
+    }
+    pub fn zoom(&self) -> f64 {
+        let mut z = 1.0;
+        unsafe { let _ = self.controller.ZoomFactor(&mut z); }
+        z
+    }
+    pub fn set_zoom(&self, zoom: f64) {
+        if zoom.is_finite() {
+            unsafe { let _ = self.controller.SetZoomFactor(zoom.clamp(0.25, 5.0)); }
+        }
+    }
+    /// Asks where to save the page. Its window opens within the engine.
+    pub fn save_as(&self) {
+        if let Ok(v) = self.view.cast::<ICoreWebView2_25>() {
+            unsafe { let _ = v.ShowSaveAsUI(&ShowSaveAsUICompletedHandler::create(Box::new(|_, _| Ok(())))); }
+        }
+    }
+    pub fn dev_tools(&self) {
+        unsafe { let _ = self.view.OpenDevToolsWindow(); }
+    }
+    /// Opens the engine's own find bar, which is also what Ctrl+F in a page does.
+    pub fn find(&self, text: &str) {
+        let _ = (|| unsafe {
+            let options = self.view.cast::<ICoreWebView2_2>()?.Environment()?.cast::<ICoreWebView2Environment15>()?.CreateFindOptions()?;
+            options.SetFindTerm(&HSTRING::from(text))?;
+            options.SetShouldHighlightAllMatches(true)?;
+            let find = self.view.cast::<ICoreWebView2_28>()?.Find()?;
+            find.Start(&options, &FindStartCompletedHandler::create(Box::new(|_| Ok(()))))
+        })();
+    }
+
+    pub fn playing_audio(&self) -> bool {
+        self.view.cast::<ICoreWebView2_8>().is_ok_and(|v| unsafe { flag(|b| v.IsDocumentPlayingAudio(b)) })
+    }
+
+    pub fn show(&self, visible: bool) {
+        unsafe {
+            let _ = self.controller.SetIsVisible(visible);
+            if let Ok(v) = self.view.cast::<ICoreWebView2_19>() {
+                let _ = v.SetMemoryUsageTargetLevel(if visible { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW });
+            }
+        }
+    }
+
+    /// Notes where the user was (scroll position and history), then posts `Ev::Sleep`.
+    pub fn prepare_sleep(&self, id: u32) {
+        let view = self.view.clone();
+        unsafe {
+            let _ = self.view.ExecuteScript(&HSTRING::from("(()=>{let o={};try{const s={...sessionStorage};if(JSON.stringify(s).length<2e6)o=s}catch{}return[Math.round(scrollY),o,location.origin]})()"),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
+                    let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+                    let scroll = answer[0].as_i64().unwrap_or(0);
+                    let stored = answer.get_mut(1).map(serde_json::Value::take).unwrap_or_default();
+                    let packed = RefCell::new(crate::signin::pack(answer[2].as_str().unwrap_or_default(), stored));
+                    view.CallDevToolsProtocolMethod(&HSTRING::from("Page.getNavigationHistory"), &HSTRING::from("{}"),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
+                            let (past, future) = parse_history(&json);
+                            post(Ev::Sleep { id, scroll, past, future, packed: packed.take() });
+                            Ok(())
+                        })))
+                })));
+        }
+    }
+
+    /// Opens a page in place of the current one, without adding to the engine's own history.
+    pub fn replace(&self, url: &str) {
+        run(&self.view, &format!("location.replace({})", serde_json::to_string(url).unwrap_or_default()));
+    }
+
+    /// Returns to a scroll position, waiting briefly for the page to grow and yielding to the user.
+    pub fn scroll_to(&self, y: i64) {
+        run(&self.view, &format!("(()=>{{let n=0,stop=scrollY>2;for(const e of['wheel','pointerdown','keydown'])\
+            addEventListener(e,()=>stop=true,{{once:true,passive:true,capture:true}});const f=()=>{{if(stop)return;\
+            scrollTo({{top:{y},behavior:'instant'}});if(Math.abs(scrollY-{y})>2&&++n<20)setTimeout(f,200)}};f()}})()"));
+    }
+
+    pub fn suspend(&self, id: u32) {
+        if let Ok(v) = self.view.cast::<ICoreWebView2_3>() {
+            unsafe {
+                let _ = v.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(move |code, ok| {
+                    post(Ev::Slept(id, code.is_ok() && ok));
+                    Ok(())
+                })));
+            }
+        }
+    }
+
+    /// Posts the sites that were allowed or refused something.
+    pub fn list_permissions(&self) -> Result<()> {
+        unsafe {
+            self.view.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile4>()?
+                .GetNonDefaultPermissionSettings(&GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(|code, list| {
+                    let (Ok(()), Some(list)) = (code, list) else { return Ok(()) };
+                    let mut n = 0;
+                    list.Count(&mut n)?;
+                    let mut found = vec![];
+                    for i in 0..n {
+                        let s = list.GetValueAtIndex(i)?;
+                        let (mut kind, mut state) = Default::default();
+                        s.PermissionKind(&mut kind)?;
+                        s.PermissionState(&mut state)?;
+                        found.push(Permission { site: string(|p| s.PermissionOrigin(p)), kind: kind.0, allow: state == COREWEBVIEW2_PERMISSION_STATE_ALLOW });
+                    }
+                    post(Ev::Permissions(found));
+                    Ok(())
+                })))
+        }
+    }
+
+    /// Ends every site's permission of these kinds, also for sites that are no longer open.
+    pub fn take_back(&self, kinds: Vec<i32>) -> Result<()> {
+        unsafe {
+            let profile: ICoreWebView2Profile4 = self.view.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+            let same = profile.clone();
+            profile.GetNonDefaultPermissionSettings(&GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |code, list| {
+                let (Ok(()), Some(list)) = (code, list) else { return Ok(()) };
+                let mut n = 0;
+                list.Count(&mut n)?;
+                for i in 0..n {
+                    let s = list.GetValueAtIndex(i)?;
+                    let mut kind = Default::default();
+                    s.PermissionKind(&mut kind)?;
+                    if kinds.contains(&kind.0) {
+                        let _ = same.SetPermissionState(kind, &HSTRING::from(string(|p| s.PermissionOrigin(p))), COREWEBVIEW2_PERMISSION_STATE(0),
+                            &SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(()))));
+                    }
+                }
+                Ok(())
+            })))
+        }
+    }
+
+    /// `state` is one of WebView2's: 0 to ask again, 1 to allow, 2 to refuse.
+    pub fn set_permission(&self, site: &str, kind: i32, state: i32) -> Result<()> {
+        unsafe {
+            self.view.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile4>()?.SetPermissionState(
+                COREWEBVIEW2_PERMISSION_KIND(kind), &HSTRING::from(site), COREWEBVIEW2_PERMISSION_STATE(state),
+                &SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(()))))
+        }
+    }
+
+    /// `done` is called with whether everything was deleted.
+    pub fn clear_data(&self, done: impl Fn(bool) + 'static) -> Result<()> {
+        unsafe {
+            let profile = self.view.cast::<ICoreWebView2_13>()?.Profile()?;
+            profile.cast::<ICoreWebView2Profile2>()?
+                .ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(Box::new(move |code| {
+                    done(code.is_ok());
+                    Ok(())
+                })))
+        }
+    }
+}
+
+/// Splits the engine's history into the addresses before and after the current page.
+fn parse_history(json: &str) -> (Vec<String>, Vec<String>) {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let at = v["currentIndex"].as_u64().unwrap_or(0) as usize;
+    let urls: Vec<&str> = v["entries"].as_array().into_iter().flatten().map(|e| e["url"].as_str().unwrap_or("")).collect();
+    let keep = |part: Option<&[&str]>| part.unwrap_or_default().iter()
+        .filter(|u| u.starts_with("http")).map(|u| u.to_string()).collect();
+    (keep(urls.get(..at)), keep(urls.get(at + 1..)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stopped_page_is_harmless() {
+        let page = super::stopped_page("https://a.test/?x=\"><script>'&y#top");
+        assert!(page.contains("<b>a.test</b>") && page.contains("href=\"https://a.test/?x=&quot;&gt;&lt;script&gt;&#39;&amp;y\""), "{page}");
+        assert!(!page.contains("<script"));
+    }
+
+    #[test]
+    fn splits_history() {
+        let json = r#"{"currentIndex":2,"entries":[{"url":"about:blank"},{"url":"https://a.test/"},{"url":"https://b.test/"},{"url":"https://c.test/"}]}"#;
+        assert_eq!(super::parse_history(json), (vec!["https://a.test/".into()], vec!["https://c.test/".into()]));
+        assert_eq!(super::parse_history("junk"), (vec![], vec![]));
+    }
+}

@@ -1,0 +1,154 @@
+//! Turns what was typed in the address bar into a URL.
+
+pub const ENGINES: &[(&str, &str)] = &[
+    ("Brave Search", "https://search.brave.com/search?q="),
+    ("DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("Google", "https://www.google.com/search?q="),
+    ("Bing", "https://www.bing.com/search?q="),
+];
+
+/// Ember's own pages. They are drawn natively and never reach the web engine.
+pub const HISTORY: &str = "ember:history";
+pub const BOOKMARKS: &str = "ember:bookmarks";
+pub const PERMISSIONS: &str = "ember:permissions";
+pub const TABS: &str = "ember:tabs";
+pub const PASSWORDS: &str = "ember:passwords";
+pub const SETTINGS: &str = "ember:settings";
+
+pub fn is_own_page(url: &str) -> bool {
+    [HISTORY, BOOKMARKS, PERMISSIONS, TABS, PASSWORDS, SETTINGS].contains(&url)
+}
+
+pub fn to_url(input: &str, search: &str) -> String {
+    let text = input.trim();
+    let lower = text.to_ascii_lowercase();
+    // Habits from other browsers.
+    let own = ["brave://", "chrome://", "opera://", "edge://"].iter().find_map(|p| lower.strip_prefix(p)).map(|page| match page.trim_end_matches('/') {
+        "extensions" | "flags" | "version" => SETTINGS.into(),
+        page => format!("ember:{}", page.split('/').next().unwrap_or("")),
+    });
+    let lower = own.unwrap_or(lower);
+    if is_own_page(&lower) {
+        return lower;
+    }
+    if ["http://", "https://", "file:///"].iter().any(|p| lower.starts_with(p)) {
+        return text.to_string();
+    }
+    if !text.contains(char::is_whitespace) {
+        let authority = text.split(['/', '?', '#']).next().unwrap_or("");
+        let (host, port_ok) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            None => (authority, true),
+        };
+        if port_ok && !host.contains('@') {
+            if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok() {
+                return format!("http://{text}");
+            }
+            if looks_like_domain(host) {
+                return format!("https://{text}");
+            }
+        }
+    }
+    format!("{search}{}", encode(text))
+}
+
+fn looks_like_domain(host: &str) -> bool {
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    let valid = |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    labels.len() >= 2
+        && labels.iter().all(valid)
+        && labels.last().is_some_and(|t| t.chars().count() >= 2 && !t.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The host part of an http(s) URL, lower-cased, without credentials or port.
+pub fn host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let h = authority.rsplit('@').next()?;
+    let h = if h.starts_with('[') { h.split_inclusive(']').next()? } else { h.split(':').next()? };
+    (!h.is_empty()).then(|| h.to_ascii_lowercase())
+}
+
+/// "https://example.org" for any page of that site: what permissions are given to.
+pub fn origin(url: &str) -> Option<String> {
+    let host = host(url)?;
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let port = authority.rsplit_once(':').map(|(_, p)| p).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    Some(format!("{scheme}://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default()))
+}
+
+pub fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins() {
+        let o = |u| origin(u).unwrap_or_default();
+        assert_eq!(o("https://a:b@Example.org:8443/x?y#z"), "https://example.org:8443");
+        assert_eq!(o("http://example.org/a:80"), "http://example.org");
+        assert_eq!(o("https://[::1]/"), "https://[::1]");
+        assert_eq!(o("https://[::1]:90/"), "https://[::1]:90");
+        assert_eq!(origin("file:///C:/x"), None);
+    }
+    const S: &str = "https://s.test/?q=";
+
+    #[test]
+    fn addresses() {
+        for (input, want) in [
+            ("example.com", "https://example.com"),
+            (" example.com/a?b=c ", "https://example.com/a?b=c"),
+            ("http://example.com", "http://example.com"),
+            ("localhost:8080/x", "http://localhost:8080/x"),
+            ("192.168.0.1", "http://192.168.0.1"),
+            ("example.com:8443", "https://example.com:8443"),
+        ] {
+            assert_eq!(to_url(input, S), want);
+        }
+    }
+
+    #[test]
+    fn searches() {
+        for (input, want) in [
+            ("rust", "https://s.test/?q=rust"),
+            ("what is example.com", "https://s.test/?q=what+is+example.com"),
+            ("3.14", "https://s.test/?q=3.14"),
+            ("a&b=c", "https://s.test/?q=a%26b%3Dc"),
+            ("javascript:alert(1)", "https://s.test/?q=javascript%3Aalert%281%29"),
+            ("me@example.com", "https://s.test/?q=me%40example.com"),
+        ] {
+            assert_eq!(to_url(input, S), want);
+        }
+    }
+
+    #[test]
+    fn hosts() {
+        assert_eq!(host("https://u:p@Example.com:443/x").as_deref(), Some("example.com"));
+        assert_eq!(host("http://[::1]:80/").as_deref(), Some("[::1]"));
+        assert_eq!(host("file:///c:/x"), None);
+    }
+
+    #[test]
+    fn settings_open_by_the_names_of_other_browsers() {
+        for typed in ["ember:settings", "brave://settings", "Chrome://Settings/privacy", "opera://settings/"] {
+            assert_eq!(to_url(typed, "s:"), SETTINGS, "{typed}");
+        }
+        assert_eq!(to_url("brave://history", "s:"), HISTORY);
+    }
+}
