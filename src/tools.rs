@@ -32,6 +32,11 @@ pub fn ask(view: &ICoreWebView2, method: &str, params: Value, done: impl Fn(Resu
     }
 }
 
+/// Loads the page again without anything the engine has saved of it. Unlike its own Ctrl+F5, this also works from the menu.
+pub fn reload_fresh(view: &ICoreWebView2) {
+    ask(view, "Page.reload", json!({ "ignoreCache": true }), |_| {});
+}
+
 /// Darkens pages that have no dark design of their own, or keeps those light that have one.
 pub fn dark(view: &ICoreWebView2, on: bool, light: bool) {
     let wish = if light { json!([{ "name": "prefers-color-scheme", "value": "light" }]) } else { json!([]) };

@@ -109,6 +109,8 @@ pub enum Hit { SearchBox, Engine, PopUps, Section(usize), None, Tab(usize), Clos
     Dial(usize), DialAdd,
     /// The other half of a split view, when it has no page.
     Partner,
+    /// The button on a page that stopped working, to load it again.
+    Again,
     /// In the address field, for the passwords of this site.
     Key }
 
@@ -286,6 +288,8 @@ pub struct View {
     pub vpn: Option<VpnLight>,
     /// Shown when the active tab has no page: (heading, hint).
     pub blank: Option<(String, String)>,
+    /// With a button under it that loads the page again.
+    pub again: bool,
     /// A new tab shows the animated logo: which tab, and whether it is private.
     pub logo: Option<(u32, bool)>,
     /// The history or bookmarks page, when that is what the active tab shows.
@@ -815,9 +819,23 @@ impl View {
                 let tiles = self.new_tab().tiles;
                 tiles.iter().enumerate().find(|(i, _)| self.dial_hit(*i, tiles.len()) == h).map_or(RECT::default(), |t| *t.1)
             }
+            Hit::Again => self.again_rect(),
             Hit::Partner => if self.partner_blank.is_some() { self.partner_rect() } else { RECT::default() },
             _ => self.button(h),
         }
+    }
+
+    /// Under the message of a page that stopped working, if there is room.
+    fn again_rect(&self) -> RECT {
+        let p = self.page_rect();
+        let r = rect((p.left + p.right - self.s(120)) / 2, self.message_middle(p) + self.s(48), self.s(120), self.s(36));
+        let room = r.left >= p.left && r.bottom <= p.bottom;
+        if self.again && self.blank.is_some() && self.panel.is_none() && self.logo.is_none() && room { r } else { RECT::default() }
+    }
+
+    /// Between the heading and the hint of a message.
+    fn message_middle(&self, at: RECT) -> i32 {
+        at.top + (at.bottom - at.top) * 2 / 5
     }
 
     /// How many apps fit in the sidebar. The others can only be reached through the button at its end.
@@ -1011,7 +1029,7 @@ impl View {
                 return Hit::Partner;
             }
             return if self.panel.is_some() { self.hit_panel(x, y) } else {
-                match first(&[Hit::Engine, Hit::SearchBox]) { Hit::None => self.hit_dials(inside), h => h }
+                match first(&[Hit::Again, Hit::Engine, Hit::SearchBox]) { Hit::None => self.hit_dials(inside), h => h }
             };
         }
         if y >= self.s(self.strip() + BAR) {
@@ -1158,7 +1176,7 @@ impl View {
 
     fn paint_message(&self, c: &Canvas, at: RECT, title: &str, font: HFONT, hint: &str) {
         c.fill(at, bg());
-        let mid = at.top + (at.bottom - at.top) * 2 / 5;
+        let mid = self.message_middle(at);
         let line = |y, height| RECT { top: y, bottom: y + self.s(height), ..at };
         c.text(title, line(mid - self.s(50), 50), font, text(), DT_CENTER | DT_END_ELLIPSIS);
         c.text(hint, line(mid + self.s(8), 24), self.fonts.field, dim(), DT_CENTER | DT_END_ELLIPSIS);
@@ -1175,7 +1193,14 @@ impl View {
         let centred = DT_CENTER | DT_END_ELLIPSIS;
         let n = self.new_tab();
         if n.logo.is_none() && n.search.is_none() && n.tiles.is_empty() {
-            return self.paint_message(c, page, title, self.fonts.big, hint);
+            let narrow = self.again && page.right - page.left < self.s(480);
+            self.paint_message(c, page, title, if narrow { self.fonts.title } else { self.fonts.big }, hint);
+            let b = self.again_rect();
+            if b.right > b.left {
+                c.round(b, self.s(10), if self.hover == Hit::Again { hover() } else { surface() });
+                c.text("Reload", b, self.fonts.bold, accent(), DT_CENTER);
+            }
+            return;
         }
         if n.logo.is_some() {
             c.logo();
@@ -1825,7 +1850,7 @@ mod tests {
         start_gdiplus();
         let mut v = View { engine: String::new(), pop_ups: 0, typing_on_top: false,
             width: 1000, height: 600, dpi: 96, tabs: vec![], active: 0, back: false, forward: false, starred: false, shield_on: true,
-            shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), logo: None, panel: None, marks: vec![], drop: None,
+            shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), again: false, logo: None, panel: None, marks: vec![], drop: None,
             groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, side_blank: None,
             split: None, key: false, dials: vec![], dial_add: false, fullscreen: false, hover: Hit::None, fonts: Fonts::new(96),
         };
@@ -2197,6 +2222,20 @@ mod tests {
         let mut v = full(1280, 800, 96, false);
         settings(&mut v);
         assert!(within(v.edit_rect(), v.field_rect()) && v.logo_rect().is_none());
+    }
+
+    #[test]
+    fn a_page_that_stopped_working_has_a_button() {
+        many(|v| {
+            (v.logo, v.again) = (None, false);
+            assert_eq!(v.hit_rect(Hit::Again), RECT::default());
+            v.again = true;
+            let (b, p) = (v.hit_rect(Hit::Again), v.page_rect());
+            assert!(b == RECT::default() || within(b, p) && v.hit((b.left + b.right) / 2, (b.top + b.bottom) / 2) == Hit::Again, "{b:?} in {p:?}");
+            assert!(b != RECT::default() || p.right - p.left < v.s(120) || p.bottom - p.top < v.s(150), "no button in {p:?}");
+            v.blank = None; // the page is back
+            assert_eq!(v.hit_rect(Hit::Again), RECT::default());
+        });
     }
 
     #[test]

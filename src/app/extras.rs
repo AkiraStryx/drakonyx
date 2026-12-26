@@ -99,14 +99,14 @@ impl App {
             v.partner = partner.and_then(|p| strip.iter().position(|&i| i == p));
             v.split = self.split.filter(|_| partner.is_some()).map(|(left, _)| left == t.id);
             v.partner_blank = partner.map(|p| &self.tabs[p]).filter(|p| p.live().is_none()).map(|p| if p.loading { (String::new(), String::new()) }
-                else { (title(p), "Click here to use this side".into()) });
+                else { (if p.crashed { page::STOPPED.into() } else { title(p) }, "Click here to use this side".into()) });
             v.groups = self.state.groups.iter().map(|g| GroupView { name: g.name.clone(), color: g.color, collapsed: g.collapsed }).collect();
             v.vertical = self.state.vertical_tabs;
             v.workspace = (self.state.workspaces.len() > 1).then(|| self.state.workspaces[self.state.workspace].clone());
             v.side_on = self.state.sidebar;
             v.side_open = open.map(|o| self.side_name(&self.tabs[o]));
             v.side_blank = open.map(|o| &self.tabs[o]).filter(|o| o.live().is_none())
-                .map(|o| if o.crashed { "This page stopped working" } else { "Loading…" }.into());
+                .map(|o| if o.crashed { page::STOPPED } else { "Loading…" }.into());
             v.side = if self.state.sidebar { &self.state.side_apps[..] } else { &[] }.iter().map(|a| {
                 let at = self.tabs.iter().position(|t| t.side.as_ref() == Some(&a.url));
                 let page = at.map(|i| &self.tabs[i]);
@@ -210,6 +210,7 @@ impl App {
         match c {
             Cmd::CloseTab => self.command(Cmd::PanelClose),
             Cmd::Reload => self.command(Cmd::PanelReload),
+            Cmd::ReloadFresh => if let Some(l) = self.tabs[i].live() { tools::reload_fresh(&l.view) },
             Cmd::Back => self.tabs[i].go(true),
             Cmd::Forward => self.tabs[i].go(false),
             _ => self.command(c),
@@ -788,6 +789,10 @@ impl App {
             }),
             Hit::Shield => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_shield(menu, item)),
             Hit::PopUps => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_pop_ups(menu, item)),
+            Hit::Reload => self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
+                item(menu, "Reload\tCtrl+R", Cmd::Reload, false);
+                item(menu, "Reload without saved files\tCtrl+Shift+R", Cmd::ReloadFresh, false);
+            }),
             Hit::Key => {
                 let source = self.tabs[self.active].live().map(Live::source).unwrap_or_default();
                 let origin = address::origin(&source).unwrap_or_default();
@@ -868,6 +873,9 @@ impl App {
             }
             if pop_ups > 0 {
                 sub(menu, "Open a blocked pop-up", |m| self.fill_blocked(m, item));
+            }
+            if t.live().is_some() {
+                item(menu, "Connection and certificate…", Cmd::Certificate, false);
             }
             line(menu);
         }
@@ -967,6 +975,7 @@ impl App {
         sub(menu, "More tools", |m| {
             self.fill_page(m, item);
             line(m);
+            item(m, "Reload without saved files\tCtrl+Shift+R", Cmd::ReloadFresh, false);
             item(m, "Copy the address of this page", Cmd::CopyLink, false);
             item(m, "Memory and CPU by tab", Cmd::TaskManager, false);
             item(m, "Developer tools\tF12", Cmd::DevTools, false);
@@ -990,6 +999,9 @@ impl App {
             match &self.update {
                 Update::Ready { version, .. } => item(m, &format!("Update to Ember {version} now"), Cmd::InstallUpdate, false),
                 _ => item(m, "Check for updates", Cmd::UpdatePage, false),
+            }
+            if self.reportable().is_some() {
+                item(m, "Report a broken site…", Cmd::ReportSite, false);
             }
             item(m, "About Ember", Cmd::About, false);
         });
@@ -1336,6 +1348,8 @@ impl App {
                 self.shields.off.borrow_mut().remove(&h);
             },
             Cmd::OpenDownloads => unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL); },
+            Cmd::Certificate => self.ask_certificate(),
+            Cmd::ReportSite => self.report_site(),
             Cmd::CopyLink => {
                 let url = self.tabs[self.active].url.clone();
                 if address::host(&url).is_some() {

@@ -95,7 +95,7 @@ pub fn awaits_approval(url: &str) -> bool {
 }
 
 /// On this PC or the home network, where HTTPS is rarely available.
-fn local(host: &str) -> bool {
+pub fn local(host: &str) -> bool {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),

@@ -149,7 +149,7 @@ impl Drop for Live {
     }
 }
 
-fn string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+pub fn string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
     let mut p = PWSTR::null();
     if get(&mut p).is_ok() { take_pwstr(p) } else { String::new() }
 }

@@ -39,6 +39,7 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 - The animated logo on new tabs is drawn without the web engine. It moves only while Ember is the program in use, and rests after 2 minutes without a key or the mouse. It stays still if Windows' "Animation effects" setting is off.
 - Tabs that are playing sound, sending a file or downloading are left alone, and for 10 minutes so are sign-in pages that may wait for an approval on your phone. A tab you muted may sleep, unless it can be a call. Tabs you have typed in, and private tabs, are never unloaded.
 - Restored tabs load only when you open them. Blank tabs use no engine at all.
+- If a page stops working, its tab stays and has a Reload button. Ember doesn't load it again by itself.
 - Tabs on the same site share a process.
 
 ## History, suggestions and bookmarks
@@ -86,6 +87,8 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 - **Pop-ups** you ask for, such as sign-in windows, open as tabs, so blocking, HTTPS and the VPN cover them too. One click opens one window. Others are stopped, and a button in the address bar lists them, opens one, or allows the site. Windows that show ads are stopped even if you clicked.
 - **The shield** in the address bar shows what was blocked and switches blocking for this site or everywhere.
 - **Links** lose codes that only identify who clicked, such as `fbclid` and `gclid`, unless a site adds them while redirecting you. Sites are also sent the Global Privacy Control signal, though not always with the first request of a link that opens in a new tab. Turning the shield off for a site leaves its links as they are.
+- **Connection and certificate** in the shield menu shows who a site's certificate is for, who issued it and until when it is valid.
+- **Report a broken site** under Help in the menu opens a filled-in report on GitHub. It holds the site's name, the versions of Ember and WebView2, and whether blocking is on. Ember shows this first, and nothing is published until you submit it there. It isn't offered in private tabs.
 - Microsoft SmartScreen, site isolation and certificate checks are the web engine's own and stay on. SmartScreen sends information about sites and downloads to Microsoft to check them. WebView2 also sends Microsoft crash reports and diagnostic data; Windows Settings > Privacy & security > Diagnostics & feedback controls the optional part. See [Microsoft's privacy statement](https://aka.ms/privacy).
 
 - **Notifications:** a site can ask to show them only after you click something on it.
@@ -126,6 +129,7 @@ Settings, open tabs, bookmarks, history, site permissions, cookies, cached files
 | --- | --- |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T | New, close, reopen tab |
 | Ctrl+Shift+N | New private tab |
+| Ctrl+R, Ctrl+Shift+R | Reload, reload without saved files |
 | Ctrl+Tab, Ctrl+1 to 9 | Switch tab |
 | Ctrl+L | Address bar |
 | Ctrl+H, Ctrl+Shift+O | History, bookmarks |

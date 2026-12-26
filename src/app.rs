@@ -1,6 +1,7 @@
 //! The window, the tabs and the rules for putting idle tabs to sleep.
 
 mod extras;
+mod page;
 mod settings;
 
 use crate::{signin, update::{self, Status as Update}, address, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
@@ -29,6 +30,9 @@ const OPEN_URL: usize = 0x454d4252;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
     NewTab, NewPrivate, CloseTab, Reopen, Next, Previous, Go(usize), Last, FocusAddress, Back, Forward, Reload,
+    /// Fetches everything again, even what the engine has saved.
+    ReloadFresh,
+    Certificate, ReportSite,
     Bookmark, Shields, Fullscreen, Print, Downloads, TaskManager, ClearData, Default, About, Source, Quit,
     History, Bookmarks, OpenBookmark(usize), OpenBookmarkTab { index: usize, private: bool }, RemoveBookmark(usize), BookmarksBar,
     ImportBookmarks(usize), ImportHistory(usize), Search(usize), UnloadAfter(u64),
@@ -103,6 +107,7 @@ impl Cmd {
             (false, false, true, LEFT) => Cmd::Back,
             (false, false, true, RIGHT) => Cmd::Forward,
             (false, false, false, F5) => Cmd::Reload,
+            (true, false, false, F5) => Cmd::ReloadFresh,
             (false, false, false, F11) => Cmd::Fullscreen,
             (false, false, false, F9) => Cmd::Reader,
             (false, false, false, F12) => Cmd::DevTools,
@@ -111,7 +116,7 @@ impl Cmd {
             (true, false, false, 0x30 | 0x60) => Cmd::Zoom(0),
             (true, true, false, DELETE) => Cmd::ClearData,
             (true, true, false, _) => match letter { 'O' => Cmd::Bookmarks, 'B' => Cmd::BookmarksBar, 'N' => Cmd::NewPrivate, 'T' => Cmd::Reopen,
-                'A' => Cmd::TabSearch, 'E' => Cmd::Sidebar, 'S' => Cmd::Screenshot(false), _ => return None },
+                'A' => Cmd::TabSearch, 'E' => Cmd::Sidebar, 'S' => Cmd::Screenshot(false), 'R' => Cmd::ReloadFresh, _ => return None },
             (false, false, true, _) if letter == 'D' => Cmd::FocusAddress,
             (true, false, false, _) => match letter {
                 'T' => Cmd::NewTab,
@@ -133,7 +138,7 @@ impl Cmd {
 
     /// Holding the keys down does it only once.
     pub fn once(self) -> bool {
-        matches!(self, Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData)
+        matches!(self, Cmd::ReloadFresh | Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData)
     }
 }
 
@@ -170,6 +175,8 @@ pub enum Ev {
     Picture { title: String, png: std::result::Result<Vec<u8>, String> },
     /// Something the user asked for could not be done.
     Tell(&'static str),
+    /// What the engine says about the connection of a tab's page, and the address it was asked about.
+    Certificate { id: u32, url: String, found: Option<page::Certificate> },
     /// The same for data that should have been deleted earlier.
     Swept(u32, bool),
     /// The data to be deleted on exit is gone, or could not be deleted.
@@ -580,7 +587,7 @@ pub fn run() -> Result<()> {
         let dpi = GetDpiForWindow(hwnd);
         VIEW.set(Some(View {
             width: 0, height: 0, dpi, tabs: vec![], active: 0, back: false, forward: false, starred: false,
-            shield_on: true, shield_ready: false, blocked: 0, insecure: false, vpn: None, blank: None, logo: None, panel: None, marks: vec![], drop: None, fullscreen: false, hover: Hit::None,
+            shield_on: true, shield_ready: false, blocked: 0, insecure: false, vpn: None, blank: None, again: false, logo: None, panel: None, marks: vec![], drop: None, fullscreen: false, hover: Hit::None,
             fonts: Fonts::new(dpi), groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None,
             key: false, pop_ups: 0, engine: String::new(), typing_on_top: false, dials: vec![], dial_add: false,
         }));
@@ -1137,8 +1144,10 @@ impl App {
                 }
             }
             Ev::Crashed(id) => if let Some(i) = self.index(id) {
+                self.tabs[i].url = self.tabs[i].lasting_url().into();
                 self.empty(i);
                 self.tabs[i].crashed = true;
+                self.after_crash(&[id]);
             },
             Ev::EngineDied if self.closing.is_some() => {}
             Ev::EngineDied => {
@@ -1146,12 +1155,18 @@ impl App {
                 for p in &self.parting {
                     post(Ev::Kept(p.1, vec![]));
                 }
+                // The other tabs load when they are opened, like any that was put away.
+                let seen = [Some(self.tabs[self.active].id), self.partner(), self.side_open];
+                let mut stopped = vec![];
                 for t in &mut self.tabs {
                     if !matches!(t.content, Content::Empty) {
+                        t.url = t.lasting_url().into();
                         t.unload();
-                        t.crashed = true;
+                        t.crashed = seen.contains(&Some(t.id));
+                        stopped.push(t.id);
                     }
                 }
+                self.after_crash(&stopped);
             }
             Ev::EngineGone => self.engine_gone(),
             Ev::Instead(id, url) => self.with(id, |t| if let Some(l) = t.live() { l.navigate(&url) }),
@@ -1281,6 +1296,7 @@ impl App {
                 self.sound(Sound::Error);
                 alert(text);
             }
+            Ev::Certificate { id, url, found } => self.show_certificate(id, &url, found),
             Ev::PoppedOut(id, out) => self.with(id, |t| t.popped = out),
             Ev::Reading(id) => self.with(id, |t| t.reading = true),
             Ev::Swept(n, _) if n != self.sweep => {}
@@ -1420,7 +1436,7 @@ impl App {
             Cmd::FocusAddress => self.focus_address(),
             Cmd::Back => self.tabs[self.active].go(true),
             Cmd::Forward => self.tabs[self.active].go(false),
-            Cmd::Reload if live.is_some() && self.tabs[self.active].refused.is_some() => {
+            Cmd::Reload | Cmd::ReloadFresh if live.is_some() && self.tabs[self.active].refused.is_some() => {
                 let t = &mut self.tabs[self.active];
                 t.shared.fresh_start();
                 self.declined = None;
@@ -1432,6 +1448,10 @@ impl App {
                 Some(l) => unsafe {
                     let _ = if self.tabs[self.active].loading { l.view.Stop() } else { l.view.Reload() };
                 },
+                None => self.load(self.active),
+            },
+            Cmd::ReloadFresh => match live {
+                Some(l) => tools::reload_fresh(&l.view),
                 None => self.load(self.active),
             },
             Cmd::Bookmark => self.toggle_bookmark(),
@@ -1619,7 +1639,7 @@ impl App {
             Hit::Plus => self.command(Cmd::NewTab),
             Hit::Back => self.command(Cmd::Back),
             Hit::Forward => self.command(Cmd::Forward),
-            Hit::Reload => self.command(Cmd::Reload),
+            Hit::Reload | Hit::Again => self.command(Cmd::Reload),
             Hit::Star => self.command(Cmd::Bookmark),
             Hit::Vpn => self.vpn_menu(),
             Hit::Field => self.type_at(true),
@@ -1717,9 +1737,9 @@ impl App {
         self.changed = true;
         self.state.workspace = self.tabs[i].workspace;
         self.last_in.insert(self.state.workspace, self.tabs[i].id);
-        self.load(i);
-        if let Some(p) = self.partner().and_then(|p| self.index(p)) {
-            self.load(p);
+        // A page that stopped working is only loaded again when the user asks for it.
+        for i in [Some(i), self.partner().and_then(|p| self.index(p))].into_iter().flatten().filter(|&i| !self.tabs[i].crashed).collect::<Vec<_>>() {
+            self.load(i);
         }
         self.layout();
         self.show_address();
@@ -2408,7 +2428,7 @@ impl App {
         let mut item = |menu: HMENU, text: &str, cmd: Cmd, checked: bool| unsafe {
             cmds.push(cmd);
             let label: String = text.replace('&', "&&").chars().take(80).collect();
-            let needs_page = matches!(cmd, Cmd::Bookmark | Cmd::Print | Cmd::Reader | Cmd::PopOut | Cmd::Screenshot(_) | Cmd::Find | Cmd::SaveAs | Cmd::DevTools | Cmd::Zoom(_) | Cmd::CopyLink);
+            let needs_page = matches!(cmd, Cmd::Bookmark | Cmd::Print | Cmd::Reader | Cmd::PopOut | Cmd::Screenshot(_) | Cmd::Find | Cmd::SaveAs | Cmd::DevTools | Cmd::Zoom(_) | Cmd::CopyLink | Cmd::ReloadFresh);
             let usable = if needs_page && !has_page { MF_GRAYED } else { MF_STRING };
             let _ = AppendMenuW(menu, usable | if checked { MF_CHECKED } else { MF_STRING }, cmds.len(), &HSTRING::from(label));
             pictures.add(menu, cmds.len(), cmd);
@@ -2912,11 +2932,12 @@ impl App {
             v.engine = address::ENGINES.iter().find(|e| e.1 == self.state.search).map_or("the web", |e| e.0).into();
             v.blank = match t.content {
                 Content::Live(_) => None,
-                _ if t.crashed => Some(("This page stopped working".into(), "Press F5 to load it again".into())),
+                _ if t.crashed => Some((page::STOPPED.into(), "Press the button or F5 to load it again".into())),
                 Content::Creating => Some((String::new(), String::new())),
                 Content::Empty if t.private => Some(("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into())),
                 Content::Empty => Some(("Ember".into(), "Type a search or an address above".into())),
             };
+            v.again = t.crashed && !matches!(t.content, Content::Live(_));
             v.logo = (matches!(t.content, Content::Empty) && t.url.is_empty() && !t.crashed).then_some((t.id, t.private));
             placed != Some(places(v))
         });
@@ -3075,6 +3096,9 @@ mod tests {
         assert_eq!(key('3', true, false, false), Some(Cmd::Go(2)));
         assert_eq!(key('B', true, true, false), Some(Cmd::BookmarksBar));
         assert_eq!(key('T', false, false, false), None);
+        assert_eq!((key('R', true, false, false), key('R', true, true, false)), (Some(Cmd::Reload), Some(Cmd::ReloadFresh)));
+        let f5 = |ctrl| Cmd::from_chord(VK_F5.0 as u32, ctrl, false, false);
+        assert_eq!((f5(false), f5(true)), (Some(Cmd::Reload), Some(Cmd::ReloadFresh)));
         // AltGr arrives as Ctrl+Alt and types characters on many keyboards.
         assert_eq!(key('L', true, false, true), None);
     }
