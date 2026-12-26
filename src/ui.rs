@@ -827,8 +827,8 @@ impl View {
         let f = self.field_rect();
         match f.right - f.left {
             _ if self.addons.offer.is_none() => 0,
-            w if w >= self.s(300) => self.s(OFFER.0),
-            w if w >= self.s(140) => self.s(OFFER.1),
+            w if w >= self.s(340) => self.s(OFFER.0),
+            w if w >= self.s(120) => self.s(OFFER.1),
             _ => 0,
         }
     }
@@ -841,7 +841,7 @@ impl View {
     /// The button for all extensions. In a very narrow window they are only in the main menu.
     fn addons_show(&self) -> bool {
         let (left, right) = self.field_room();
-        self.addons.any && right - left >= self.s(100 + ADDON)
+        self.addons.any && right - left >= self.s(ADDON + if self.addons.offer.is_some() { 120 } else { 80 })
     }
 
     /// How many extensions with a button of their own fit. The others are in the menu of all.
@@ -878,7 +878,7 @@ impl View {
         (r.left, r.bottom)
     }
 
-    fn hit_rect(&self, h: Hit) -> RECT {
+    pub fn hit_rect(&self, h: Hit) -> RECT {
         let at = |rects: Vec<RECT>, i: usize| rects.get(i).copied().unwrap_or_default();
         match h {
             Hit::None => RECT::default(),
@@ -1901,7 +1901,7 @@ impl View {
             self.glyph(c, Hit::Addons, "\u{EA86}", if self.addons.private { faint() } else { text() });
             if self.addons.news {
                 // In a ring of the background, to stand out from the picture.
-                let dot = |size: i32, color| c.round(rect(r.right - self.s(9) - size / 2, r.top + self.s(9) - size / 2, size + 1, size + 1), size / 2, color);
+                let dot = |size: i32, color| c.round(rect(r.right - self.s(11) - size / 2, r.top + self.s(11) - size / 2, size + 1, size + 1), size / 2, color);
                 dot(self.s(12), if lit { hover() } else { surface() });
                 dot(self.s(8), accent());
             }
@@ -2153,6 +2153,22 @@ mod tests {
         std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
     }
 
+    /// Pictures of the toolbar with extensions, in several sizes and themes.
+    #[test]
+    #[ignore]
+    fn look_at_extensions() {
+        let _theme = theme_lock();
+        for (dpi, theme) in [(96, 0), (120, 3), (144, 8), (192, 5)] {
+            set_theme(theme, None);
+            for (width, vertical, offer, hover) in [(1300, false, Offering::Add, Hit::Offer), (1300, true, Offering::Adding, Hit::Addon(0)), (900, false, Offering::Added, Hit::Offer), (560, false, Offering::Add, Hit::Addons)] {
+                let mut v = full(width * dpi / 96, 240 * dpi / 96, dpi as u32, vertical);
+                (v.split, v.side_open, v.addons.offer, v.hover) = (None, None, Some(offer), hover);
+                picture(&v, &format!("extensions-{dpi}-{width}-{vertical}"));
+            }
+        }
+        set_theme(0, None);
+    }
+
     /// Pictures to look at: `cargo test look_at_new_tabs -- --ignored`
     #[test]
     #[ignore]
@@ -2363,7 +2379,8 @@ mod tests {
             for (i, &(h, r)) in shown.iter().enumerate() {
                 let hit = v.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2);
                 // The active tab keeps its close button even when it is small, and the address field its star.
-                assert!(hit == h || matches!((h, hit), (Hit::Tab(a), Hit::Close(b)) if a == b && r.right - r.left < v.s(70)) || (h, hit) == (Hit::Field, Hit::Star) && r.right - r.left < v.s(70), "{h:?} gives {hit:?}: {what}");
+                assert!(hit == h || matches!((h, hit), (Hit::Tab(a), Hit::Close(b)) if a == b && r.right - r.left < v.s(70)) || (h, hit) == (Hit::Field, Hit::Star) && r.right - r.left < v.s(70)
+                    || (h, hit) == (Hit::Field, Hit::Offer) && r.right - r.left < v.s(480), "{h:?} gives {hit:?}: {what}");
                 assert_eq!(v.anchor(h), (r.left, r.bottom));
                 assert!(r.left >= 0 && r.top >= 0 && r.right <= v.width && r.bottom <= v.height, "{h:?} {r:?} is outside: {what}");
                 for &(other, o) in &shown[i + 1..] {
@@ -2499,7 +2516,7 @@ mod tests {
         for (width, dpi, bits) in [420, 470, 520, 1000].iter().flat_map(|w| [96, 144, 240].iter().flat_map(move |d| (0..32).map(move |b| (*w, *d, b)))) {
             (v.width, v.dpi, v.key, v.pop_ups) = (width * dpi as i32 / 96, dpi, bits & 1 != 0, if bits & 2 != 0 { 12 } else { 0 });
             (v.insecure, v.vpn) = (bits & 4 != 0, (bits & 8 != 0).then_some(VpnLight::On));
-            v.addons.offer = (bits & 16 != 0).then_some(Offering::Add);
+            v.addons.offer = (bits & 20 == 16).then_some(Offering::Add);
             let there: Vec<_> = [Hit::Offer, Hit::PopUps, Hit::Key, Hit::Star].into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
             let (e, f) = (v.edit_rect(), v.field_rect());
             let mut left = e.right;
@@ -2509,7 +2526,7 @@ mod tests {
                 left = r.right;
             }
             assert!(e.right - e.left >= v.s(24) || there.len() == 1, "{e:?} {width} {dpi} {bits}");
-            assert!(width < 1000 || there.len() == 1 + (bits & 1) + (bits >> 1 & 1) + (bits >> 4));
+            assert!(width < 1000 || there.len() == 1 + (bits & 1) + (bits >> 1 & 1) + (bits & 20 == 16) as usize);
         }
     }
 
@@ -2524,8 +2541,12 @@ mod tests {
             assert_eq!((v.field_rect(), v.pinned_shown()), (before, 0)); // none installed
             v.addons.any = true;
             let (f, shown) = (v.field_rect(), v.pinned_shown());
-            assert!(v.addons_show() && f.left == before.left && (shown == 0 || f.right - f.left >= v.s(FIELD) + v.offer_width()), "{width} {dpi} {f:?}");
+            assert!((v.addons_show() || width < 460) && f.left == before.left && (shown == 0 || f.right - f.left >= v.s(FIELD) + v.offer_width()), "{width} {dpi} {f:?}");
             assert!(width < 900 || shown >= 3, "{width} {dpi} {shown}");
+            if !v.addons_show() {
+                continue;
+            }
+            assert!(!offer || v.offer_width() > 0 || width < 460, "{width} {dpi}");
             let row: Vec<_> = (0..shown).map(Hit::Addon).chain([Hit::Addons, if vpn { Hit::Vpn } else { Hit::Shield }]).map(|h| (h, v.hit_rect(h))).collect();
             assert!(row[0].1.left >= f.right && row.windows(2).all(|w| w[0].1.right <= w[1].1.left));
             assert!(row.iter().all(|(h, r)| v.hit(r.left, r.top) == *h && v.hit(r.right - 1, r.bottom - 1) == *h));

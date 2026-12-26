@@ -123,7 +123,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     for (i, (name, detail, on)) in addons::described(&s.extensions).enumerate() {
         add(EXTENSIONS, addons::PUZZLE, name, &detail, Control::More(on), Item::Do(Cmd::SwitchAddon(i)));
     }
-    add(EXTENSIONS, "\u{E710}", "Get more extensions", "Small programs that add something to Ember. Opens the Chrome Web Store: on the page of one, press \"Add to Ember\" in the address bar.",
+    add(EXTENSIONS, "\u{E710}", "Get more extensions", "Opens the Chrome Web Store. On an extension's page, press \"Add to Ember\" in the address bar.",
         button("Open"), Item::Do(Cmd::ChromeStore));
     add(EXTENSIONS, "\u{E710}", "Opera add-ons", "Another store, which works the same way. Extensions aren't used in private tabs.", button("Open"), Item::Do(Cmd::OperaStore));
 

@@ -658,7 +658,6 @@ pub fn run() -> Result<()> {
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
             cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(),
         };
-        app.settle_updates();
         app.apply_font();
         app.apply_vpn();
         // Restored tabs cost nothing until they are opened.
@@ -694,6 +693,7 @@ pub fn run() -> Result<()> {
         let here = app.state.workspace;
         let near = (0..app.tabs.len()).filter(|&i| app.tabs[i].workspace == here).min_by_key(|&i| i.abs_diff(show));
         let show = near.unwrap_or_else(|| app.add_tab(String::new(), String::new(), false));
+        app.settle_updates();
         app.activate(show);
         if app.state.clear_on_exit {
             app.save(); // from now on, an end by force is noticed
@@ -3211,6 +3211,7 @@ mod tests {
         assert_eq!(key('T', true, true, false), Some(Cmd::Reopen));
         assert_eq!(key('3', true, false, false), Some(Cmd::Go(2)));
         assert_eq!(key('B', true, true, false), Some(Cmd::BookmarksBar));
+        assert_eq!(key('X', true, true, false), Some(Cmd::Addons));
         assert_eq!(key('T', false, false, false), None);
         assert_eq!((key('R', true, false, false), key('R', true, true, false)), (Some(Cmd::Reload), Some(Cmd::ReloadFresh)));
         let f5 = |ctrl| Cmd::from_chord(VK_F5.0 as u32, ctrl, false, false);

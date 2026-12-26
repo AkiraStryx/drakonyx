@@ -212,7 +212,9 @@ impl App {
         self.addons.untidy = true;
         self.close_popup();
         self.save();
-        self.sync_extensions();
+        if self.env.is_some() {
+            self.sync_extensions();
+        }
     }
 
     /// Newer versions that want nothing more take over while nobody is looking: before the first page, or when the window
@@ -303,7 +305,8 @@ impl App {
         }
         let size = 16 * VIEW.with_borrow(|v| v.as_ref().map_or(96, |v| v.dpi)) as i32 / 96;
         for (i, e) in all.iter().enumerate() {
-            sub(menu, &if e.on { e.name.clone() } else { format!("{} (off)", e.name) }, |m| self.fill_addon(i, m, item));
+            // Its picture is where the tick would be, so that is also said in words.
+            sub(menu, &format!("{}{}{}", e.name, if e.on { "" } else { " (off)" }, if e.pinned { "\tPinned" } else { "" }), |m| self.fill_addon(i, m, item));
             match self.addon_picture(e).and_then(|p| p.menu_bitmap(size)) {
                 Some(p) => set_picture(menu, p),
                 None => picture(menu, PUZZLE),
@@ -355,7 +358,7 @@ impl App {
         match c {
             Cmd::UseAddon(_) => {
                 let own = pinned.iter().position(|&p| p == i).map(Hit::Addon);
-                let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| own.map(|h| v.anchor(h)).filter(|a| a.1 > 0).unwrap_or(v.anchor(Hit::Addons)))).unwrap_or_default();
+                let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| v.anchor(own.filter(|h| { let r = v.hit_rect(*h); r.right > r.left }).unwrap_or(Hit::Addons)))).unwrap_or_default();
                 self.use_extension(&id, x, y);
             }
             Cmd::SwitchAddon(_) => {
