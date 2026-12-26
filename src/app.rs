@@ -23,6 +23,7 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_FILTERS: u32 = WM_APP + 2;
 const WM_NORD: u32 = WM_APP + 3;
 const WM_UPDATE: u32 = WM_APP + 40;
+const WM_ADDONS: u32 = WM_APP + 50;
 /// The timer for `App::parting`.
 const PARTING: usize = 77;
 /// How long the HTTPS form of an address gets before Ember asks about HTTP.
@@ -68,6 +69,9 @@ pub enum Cmd {
     /// 1 larger, -1 smaller, 0 back to 100%.
     Zoom(i32),
     LinkNord, GetToken, UnlinkNord, Vpn(bool), Country(Option<u32>),
+    /// Extensions: their menu, their settings, the stores, and what can be done with one of them.
+    Addons, AddonsPage, ChromeStore, OperaStore,
+    UseAddon(usize), SwitchAddon(usize), PinAddon(usize), AddonSettings(usize), AddonRights(usize), RemoveAddon(usize), UpdateAddon(usize),
 }
 
 /// The permissions that can be refused everywhere, then the others: (WebView2's number, name, glyph).
@@ -122,7 +126,7 @@ impl Cmd {
             (true, false, false, 0x30 | 0x60) => Cmd::Zoom(0),
             (true, true, false, DELETE) => Cmd::ClearData,
             (true, true, false, _) => match letter { 'O' => Cmd::Bookmarks, 'B' => Cmd::BookmarksBar, 'N' => Cmd::NewPrivate, 'T' => Cmd::Reopen,
-                'A' => Cmd::TabSearch, 'E' => Cmd::Sidebar, 'S' => Cmd::Screenshot(false), 'R' => Cmd::ReloadFresh, _ => return None },
+                'A' => Cmd::TabSearch, 'E' => Cmd::Sidebar, 'S' => Cmd::Screenshot(false), 'X' => Cmd::Addons, 'R' => Cmd::ReloadFresh, _ => return None },
             (false, false, true, _) if letter == 'D' => Cmd::FocusAddress,
             (true, false, false, _) => match letter {
                 'T' => Cmd::NewTab,
@@ -144,7 +148,7 @@ impl Cmd {
 
     /// Holding the keys down does it only once.
     pub fn once(self) -> bool {
-        matches!(self, Cmd::ReloadFresh | Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData)
+        matches!(self, Cmd::ReloadFresh | Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData | Cmd::Addons)
     }
 }
 
@@ -201,6 +205,8 @@ pub enum Ev {
     Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: Option<signin::Packed> },
     /// Cookies that would have gone with the engine; they are back in a new one; a tab's own storage is about to be.
     Update,
+    /// An extension or updates for them were fetched.
+    Addons,
     Kept(u32, Vec<serde_json::Value>), Overdue, PutBack, Unpacked { id: u32, script: String },
     Slept(u32, bool),
     Refresh,
@@ -417,6 +423,7 @@ struct App {
     declined: Option<(u32, String, Instant, u32)>,
     /// Say so once the VPN is connected for the first time.
     tell_linked: bool,
+    addons: addons::Addons,
     vpn: Option<Vpn>,
     linking: bool,
     servers_asked: Instant,
@@ -613,7 +620,7 @@ pub fn run() -> Result<()> {
             width: 0, height: 0, dpi, tabs: vec![], active: 0, back: false, forward: false, starred: false,
             shield_on: true, shield_ready: false, blocked: 0, insecure: false, vpn: None, blank: None, again: false, logo: None, panel: None, marks: vec![], drop: None, fullscreen: false, hover: Hit::None,
             fonts: Fonts::new(dpi), groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None, chosen: None,
-            key: false, pop_ups: 0, engine: String::new(), typing_on_top: false, dials: vec![], dial_add: false,
+            key: false, pop_ups: 0, engine: String::new(), typing_on_top: false, dials: vec![], dial_add: false, addons: Default::default(),
         }));
 
         let (tx, filters) = mpsc::channel();
@@ -649,8 +656,9 @@ pub fn run() -> Result<()> {
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
-            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![],
+            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(),
         };
+        app.settle_updates();
         app.apply_font();
         app.apply_vpn();
         // Restored tabs cost nothing until they are opened.
@@ -776,6 +784,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let changed = VIEW.with_borrow_mut(|v| v.as_mut().is_some_and(|v| std::mem::replace(&mut v.hover, h) != h));
         if changed {
             let _ = InvalidateRect(Some(hwnd), None, false);
+            addons::tip(hwnd, h);
         }
     };
     match msg {
@@ -783,6 +792,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_FILTERS => post(Ev::Filters),
         WM_NORD => post(Ev::Nord),
         WM_UPDATE => post(Ev::Update),
+        WM_ADDONS => post(Ev::Addons),
         WM_TIMER if wp.0 == dust::TIMER => dust::frame(hwnd),
         WM_TIMER if wp.0 == PARTING => {
             let _ = KillTimer(Some(hwnd), PARTING);
@@ -1067,6 +1077,7 @@ impl App {
                 post(Ev::Ready(id));
             }
             Ev::Update => while let Ok(s) = self.updates.1.try_recv() { self.update = s; },
+            Ev::Addons => self.addons_news(),
             Ev::Kept(n, cookies) => return self.kept(n, cookies),
             Ev::Overdue => return if let Some(n) = self.parting.first().map(|p| p.1) {
                 self.kept(n, vec![]);
@@ -1392,6 +1403,7 @@ impl App {
                 self.keep_limits();
                 self.end_fetched();
                 self.look_after();
+                self.look_after_addons();
                 dust::wake(self.hwnd);
                 self.watch_attempts();
                 for t in self.tabs.iter().filter(|t| !t.private && t.side.is_none()) {
@@ -1724,7 +1736,8 @@ impl App {
             Hit::Mark(i) => self.open_mark(i, ctrl_down()),
             Hit::More => self.open_hidden_marks(),
             Hit::SearchBox => self.type_at(false),
-            Hit::Engine | Hit::PopUps | Hit::Shield => self.menu_below(h),
+            Hit::Engine | Hit::PopUps | Hit::Shield | Hit::RowMenu(_) => self.menu_below(h),
+            Hit::Offer | Hit::Addon(_) | Hit::Addons => self.addon_clicked(h),
             Hit::Section(i) => {
                 VIEW.with_borrow_mut(|v| if let Some(v) = v { v.show_section(i); });
                 unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
@@ -2681,6 +2694,7 @@ impl App {
                 });
             }
             Some(&Item::Login(n)) => self.login_options(n, at),
+            Some(&Item::Do(Cmd::SwitchAddon(_))) => self.addon_options(Hit::RowMenu(i), at),
             _ => {}
         }
     }

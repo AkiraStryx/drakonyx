@@ -11,13 +11,14 @@ const SEARCH: &str = "Search engine";
 const LOOK: &str = "Appearance";
 const SIDE: &str = "Sidebar and sound";
 const SPEED: &str = "Performance";
+pub(super) const EXTENSIONS: &str = "Extensions";
 const DOWNLOADS: &str = "Downloads";
 pub(super) const UPDATES: &str = "Updates";
 const ABOUT: &str = "About Ember";
 
 /// The list at the left: (glyph, heading of the rows it stands for).
 pub(super) const SECTIONS: &[(&str, &str)] = &[
-    ("\u{E80F}", START), ("\u{EA18}", BLOCKER), ("\u{E72E}", PRIVACY), ("\u{E8D7}", PASSWORDS), ("\u{E721}", SEARCH), ("\u{E790}", LOOK),
+    ("\u{E80F}", START), ("\u{EA18}", BLOCKER), ("\u{E72E}", PRIVACY), ("\u{E8D7}", PASSWORDS), (addons::PUZZLE, EXTENSIONS), ("\u{E721}", SEARCH), ("\u{E790}", LOOK),
     ("\u{E7FC}", SIDE), ("\u{EC4A}", SPEED), ("\u{E896}", DOWNLOADS),
     ("\u{E895}", UPDATES),
     ("\u{E946}", ABOUT),
@@ -119,6 +120,13 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     add(PASSWORDS, "\u{E8E5}", "Import passwords from a file", "Takes the CSV file that other browsers can export. Anyone can read that file, so delete it afterwards.",
         button("Import…"), Item::Do(Cmd::ImportPasswords));
 
+    for (i, (name, detail, on)) in addons::described(&s.extensions).enumerate() {
+        add(EXTENSIONS, addons::PUZZLE, name, &detail, Control::More(on), Item::Do(Cmd::SwitchAddon(i)));
+    }
+    add(EXTENSIONS, "\u{E710}", "Get more extensions", "Small programs that add something to Ember. Opens the Chrome Web Store: on the page of one, press \"Add to Ember\" in the address bar.",
+        button("Open"), Item::Do(Cmd::ChromeStore));
+    add(EXTENSIONS, "\u{E710}", "Opera add-ons", "Another store, which works the same way. Extensions aren't used in private tabs.", button("Open"), Item::Do(Cmd::OperaStore));
+
     add(SEARCH, ui::SEARCH, "Search with", "Where words you type in the address bar are looked up.", now(Choice::Engine), Item::Choose(Choice::Engine));
 
     add(LOOK, "\u{E790}", "Theme", "The colours of Ember's own window. Choosing one replaces your own colour.", now(Choice::Theme), Item::Choose(Choice::Theme));
@@ -219,7 +227,9 @@ impl App {
             Some(Status::Connecting) => "Connecting…",
             Some(Status::Failing) => "Can't connect",
         };
-        found(rows(&self.state, is_default(), vpn, &self.update), query)
+        let mut all = found(rows(&self.state, is_default(), vpn, &self.update), query);
+        self.picture_rows(&mut all);
+        all
     }
 
     pub(super) fn welcome_rows(&self) -> Vec<(Row, Item)> {
@@ -321,7 +331,7 @@ mod tests {
         for (_, r, item) in &all {
             assert!(titles.insert(&r.title) && !r.title.is_empty() && !r.detail.is_empty() && !r.glyph.is_empty() && !r.heading, "{}", r.title);
             // A switch switches, a choice offers something, and nothing has the button that removes a row.
-            assert!(match r.control { Control::Remove => false, Control::Switch(_) => matches!(item, Item::Do(_)),
+            assert!(match r.control { Control::Remove => false, Control::Switch(_) | Control::More(_) => matches!(item, Item::Do(_)),
                 Control::Choice(_) => matches!(item, Item::Choose(_)), Control::Button(_) => matches!(item, Item::Do(_) | Item::Choose(_)) }, "{}", r.title);
         }
     }
@@ -381,6 +391,10 @@ mod tests {
         assert_eq!(titles("memory limit"), ["Memory limit"]);
         assert_eq!(titles("nordvpn"), ["NordVPN"]);
         assert_eq!(titles("search engine"), ["Search with"]); // by its heading
+        let with = State { extensions: vec![crate::extensions::Extension { name: "Page Tidier".into(), may: vec!["Read a.com".into()], ..Default::default() }], ..Default::default() };
+        for query in ["tidier", "read a.com", "extensions chrome web store tidier"] {
+            assert_eq!(found(rows(&with, false, "Off", &Update::Idle), query)[0].1.title, "Page Tidier");
+        }
         assert!(titles("pop-up").len() >= 2 && titles("no such setting").is_empty());
     }
 }

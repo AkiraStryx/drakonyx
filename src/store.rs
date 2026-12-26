@@ -106,7 +106,10 @@ pub struct State {
     pub ram_limit: u64,
     pub cpu_limit: u32,
     pub net_limit: u64,
+    #[serde(deserialize_with = "whole_ones")]
     pub extensions: Vec<crate::extensions::Extension>,
+    /// When updates for them were last looked for, in seconds since 1970.
+    pub extensions_checked: u64,
     /// Addresses of block lists the user added.
     pub lists: Vec<String>,
     /// Make this PC harder to recognise from its graphics, sound and hardware.
@@ -163,7 +166,9 @@ impl Default for State {
             ram_limit: 0,
             cpu_limit: 0,
             net_limit: 0,
-            extensions: vec![], lists: vec![],
+            extensions: vec![],
+            extensions_checked: 0,
+            lists: vec![],
             disguise: false,
             clear_on_exit: false,
             offer_passwords: true,
@@ -173,6 +178,22 @@ impl Default for State {
             active: 0,
         }
     }
+}
+
+/// The extensions that make sense. One that doesn't, perhaps from another version of Ember, must not cost the user the rest of the file.
+fn whole_ones<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Vec<crate::extensions::Extension>, D::Error> {
+    use crate::extensions::Extension;
+    let whole = |e: &Extension| e.id.len() == 32 && e.id.bytes().all(|b| (b'a'..=b'p').contains(&b)) && e.folder.starts_with(&e.id) && !e.folder.contains(['/', '\\', ':']);
+    let mut all: Vec<Extension> = vec![];
+    for mut v in serde_json::Value::deserialize(d)?.as_array_mut().into_iter().flatten().map(serde_json::Value::take) {
+        let waiting = v.as_object_mut().and_then(|o| o.remove("waiting"));
+        let Ok(mut e) = serde_json::from_value::<Extension>(v) else { continue };
+        e.waiting = waiting.and_then(|w| serde_json::from_value(w).ok()).filter(|w: &Box<Extension>| whole(w) && w.id == e.id);
+        if whole(&e) && !all.iter().any(|o| o.id == e.id) {
+            all.push(e);
+        }
+    }
+    Ok(all)
 }
 
 /// `EMBER_DATA_DIR` overrides the profile location (used for testing).
@@ -275,6 +296,25 @@ mod tests {
     fn an_old_file_skips_detours_and_forgets_nothing() {
         let s: State = serde_json::from_str(r#"{"https":false}"#).unwrap();
         assert!(s.skip_detours && s.forget_sites.is_empty() && s.forget_pending.is_empty());
+    }
+
+    #[test]
+    fn broken_extensions_cost_nothing_else() {
+        let id = |c: &str| c.repeat(32);
+        let e = |i: &str, folder: &str, more: &str| format!(r#"{{"id":"{i}","folder":"{folder}","name":"N"{more}}}"#);
+        let (a, b) = (id("a"), id("b"));
+        let good = e(&a, &format!("{a}_1"), "");
+        let list = [good.clone(), good.clone(), "7".into(), "null".into(), e("short", "short_1", ""), e(&b, "../..", ""), e(&b, &format!("{b}_/x"), ""), e(&b, &format!("{b}_1"), r#","store":"Later""#),
+            e(&b, &format!("{b}_1"), r#","on":true,"waiting":{"id":5},"of_a_newer_version":[1]"#)].join(",");
+        let s: State = serde_json::from_str(&format!(r#"{{"theme":3,"extensions":[{list}]}}"#)).unwrap();
+        assert_eq!(s.extensions.iter().map(|e| (e.id.as_str(), e.on)).collect::<Vec<_>>(), [(a.as_str(), false), (b.as_str(), true)]);
+        assert!(s.theme == 3 && s.extensions[1].waiting.is_none());
+        for odd in ["null", "{}", "5", r#""x""#] {
+            assert!(serde_json::from_str::<State>(&format!(r#"{{"theme":3,"extensions":{odd}}}"#)).is_ok_and(|s| s.theme == 3 && s.extensions.is_empty()), "{odd}");
+        }
+        let s: State = serde_json::from_str(&format!(r#"{{"extensions":[{}]}}"#, e(&a, &format!("{a}_1"), &format!(r#","waiting":{}"#, e(&a, &format!("{a}_2"), ""))))).unwrap();
+        let again: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(again.extensions == s.extensions && s.extensions[0].waiting.is_some());
     }
 
     #[test]

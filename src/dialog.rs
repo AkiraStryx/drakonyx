@@ -1,7 +1,7 @@
 //! A small window that asks for one line of text.
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::{Foundation::*, UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*}};
+use windows::core::{s, w, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::{Foundation::*, System::LibraryLoader::*, UI::{Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*}};
 
 const FIELD: i32 = 100;
 
@@ -93,6 +93,37 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
 /// Asks whether to go ahead. The safe answer is the default.
 pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
     unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), &HSTRING::from(title), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK }
+}
+
+/// Asks something that needs a longer explanation. `yes` is what the button says that goes ahead; Cancel is the default.
+pub fn agree(owner: HWND, title: &str, heading: &str, text: &str, yes: &str) -> bool {
+    const YES: i32 = 100;
+    type Show = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> HRESULT;
+    let (title, heading, wide, yes) = (HSTRING::from(title), HSTRING::from(heading), HSTRING::from(text), HSTRING::from(yes));
+    let buttons = [TASKDIALOG_BUTTON { nButtonID: YES, pszButtonText: PCWSTR(yes.as_ptr()) }];
+    let mut picked = 0;
+    unsafe {
+        // Looked up here because only the newer of Windows' two libraries has it, and tests get the older one.
+        let show = GetModuleHandleW(w!("comctl32.dll")).ok().and_then(|lib| GetProcAddress(lib, s!("TaskDialogIndirect")));
+        let shown = show.is_some_and(|show| {
+            let config = TASKDIALOGCONFIG {
+                cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+                hwndParent: owner,
+                dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+                dwCommonButtons: TDCBF_CANCEL_BUTTON,
+                pszWindowTitle: PCWSTR(title.as_ptr()),
+                Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+                pszMainInstruction: PCWSTR(heading.as_ptr()),
+                pszContent: PCWSTR(wide.as_ptr()),
+                cButtons: 1,
+                pButtons: buttons.as_ptr(),
+                nDefaultButton: IDCANCEL.0,
+                ..Default::default()
+            };
+            std::mem::transmute::<_, Show>(show)(&config, &mut picked, std::ptr::null_mut(), std::ptr::null_mut()).is_ok()
+        });
+        if shown { picked == YES } else { confirm(owner, &title.to_string(), &format!("{heading}\n\n{text}")) }
+    }
 }
 
 #[cfg(test)]

@@ -26,6 +26,11 @@ const SEARCH_BOX: (i32, i32, i32) = (46, 200, 600);
 /// A pinned tab in the strip, with the gap after it.
 const PINNED: i32 = 42;
 const POP_UPS: i32 = 44;
+/// A button of an extension with the gap after it, and what the address field keeps when there are many of them.
+const ADDON: i32 = 36;
+const FIELD: i32 = 240;
+/// The button that adds an extension, with the gap after it: with its text, and in a short address field without.
+const OFFER: (i32, i32) = (124, 34);
 
 pub struct Theme { pub name: &'static str, bg: u32, surface: u32, field: u32, hover: u32, text: u32, dim: u32, faint: u32, accent: u32 }
 
@@ -112,7 +117,11 @@ pub enum Hit { SearchBox, Engine, PopUps, Section(usize), None, Tab(usize), Clos
     /// The button on a page that stopped working, to load it again.
     Again,
     /// In the address field, for the passwords of this site.
-    Key }
+    Key,
+    /// An extension with a button of its own, the button for all of them, and the one that adds the extension on a store's page.
+    Addon(usize), Addons, Offer,
+    /// The button for more at the end of a row in the settings.
+    RowMenu(usize) }
 
 /// Where a dragged entry of the bookmarks bar would go.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -261,6 +270,22 @@ pub struct DialView {
     pub icon: Option<Rc<Icon>>,
 }
 
+/// What the toolbar shows of extensions.
+#[derive(Default)]
+pub struct AddonsView {
+    /// Some are installed, and one of them waits for an answer.
+    pub any: bool,
+    pub news: bool,
+    /// They aren't used in this tab.
+    pub private: bool,
+    pub pinned: Vec<(String, Option<Rc<Icon>>)>,
+    pub offer: Option<Offering>,
+}
+
+/// How far the extension on a store's page is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Offering { Add, Adding, Added }
+
 /// An entry on the bookmarks bar.
 pub struct Mark {
     pub title: String,
@@ -329,6 +354,7 @@ pub struct View {
     pub typing_on_top: bool,
     pub dials: Vec<DialView>,
     pub dial_add: bool,
+    pub addons: AddonsView,
     pub fullscreen: bool,
     pub hover: Hit,
     /// The row of the welcome page that the keyboard is at.
@@ -357,6 +383,8 @@ pub enum Control {
     #[default]
     Remove,
     Switch(bool),
+    /// A switch, and a button for what else can be done.
+    More(bool),
     /// The present choice, and an arrow because a click offers others.
     Choice(String),
     /// The text of a button.
@@ -763,6 +791,12 @@ impl View {
             Hit::Back => rect(x + self.s(8), y, w, bh),
             Hit::Forward => rect(x + self.s(44), y, w, bh),
             Hit::Reload => rect(x + self.s(80), y, w, bh),
+            Hit::Addon(i) => rect(self.addons_left() + self.s(ADDON) * i as i32, y, if i < self.pinned_shown() { w } else { 0 }, bh),
+            Hit::Addons => rect(self.addons_left() + self.s(ADDON) * self.pinned_shown() as i32, y, if self.addons_show() { w } else { 0 }, bh),
+            Hit::Offer => {
+                let (w, key, pop_ups) = (self.offer_width(), if self.key_shows() { 30 } else { 0 }, if self.pop_ups_show() { POP_UPS } else { 0 });
+                rect(f.right - self.s(34 + key + pop_ups) - w, f.top + self.s(5), (w - self.s(4)).max(0), self.s(24))
+            }
             Hit::Key => rect(f.right - self.s(64), f.top + self.s(2), if self.key_shows() { self.s(30) } else { 0 }, self.s(30)),
             Hit::PopUps => {
                 let w = if self.pop_ups_show() { self.s(POP_UPS) } else { 0 };
@@ -779,13 +813,63 @@ impl View {
     /// There is a button for passwords, and room for it.
     fn key_shows(&self) -> bool {
         let f = self.field_rect();
-        self.key && f.right - f.left >= self.s(130)
+        self.key && f.right - f.left >= self.s(130) + self.offer_width()
     }
 
     /// There is a button for blocked windows, and room for it beside the one for passwords.
     fn pop_ups_show(&self) -> bool {
         let f = self.field_rect();
-        self.pop_ups > 0 && f.right - f.left >= self.s(if self.key_shows() { 174 } else { 144 })
+        self.pop_ups > 0 && f.right - f.left >= self.s(if self.key_shows() { 174 } else { 144 }) + self.offer_width()
+    }
+
+    /// The part of the address field for the button that adds an extension.
+    fn offer_width(&self) -> i32 {
+        let f = self.field_rect();
+        match f.right - f.left {
+            _ if self.addons.offer.is_none() => 0,
+            w if w >= self.s(300) => self.s(OFFER.0),
+            w if w >= self.s(140) => self.s(OFFER.1),
+            _ => 0,
+        }
+    }
+
+    /// The left and right edge of the address field, if there were no buttons of extensions.
+    fn field_room(&self) -> (i32, i32) {
+        (self.side_width() + self.s(122), self.width - self.s(if self.vpn.is_some() { 174 } else { 118 }))
+    }
+
+    /// The button for all extensions. In a very narrow window they are only in the main menu.
+    fn addons_show(&self) -> bool {
+        let (left, right) = self.field_room();
+        self.addons.any && right - left >= self.s(100 + ADDON)
+    }
+
+    /// How many extensions with a button of their own fit. The others are in the menu of all.
+    fn pinned_shown(&self) -> usize {
+        let ((left, right), offer) = (self.field_room(), if self.addons.offer.is_some() { OFFER.0 } else { 0 });
+        let fit = (right - left - self.s(ADDON + FIELD + offer)) / self.s(ADDON);
+        if self.addons_show() { self.addons.pinned.len().min(fit.max(0) as usize) } else { 0 }
+    }
+
+    /// Where their buttons begin, after the address field.
+    fn addons_left(&self) -> i32 {
+        let shown = self.pinned_shown() as i32 + self.addons_show() as i32;
+        self.field_room().1 + self.s(8) - shown * self.s(ADDON)
+    }
+
+    /// What to say about a button that has no text, and where it is.
+    pub fn tip(&self, h: Hit) -> Option<(String, RECT)> {
+        let text = match (h, self.addons.offer) {
+            (Hit::Addon(i), _) => self.addons.pinned.get(i)?.0.clone(),
+            (Hit::Addons, _) if self.addons.private => "Extensions aren't used in private tabs".into(),
+            (Hit::Addons, _) if self.addons.news => "Extensions: an update waits for your answer".into(),
+            (Hit::Addons, _) => "Extensions (Ctrl+Shift+X)".into(),
+            (Hit::Offer, Some(Offering::Add)) => "Add this extension to Ember".into(),
+            (Hit::Offer, Some(Offering::Adding)) => "Fetching it. Click to stop".into(),
+            (Hit::Offer, Some(Offering::Added)) => "Remove this extension from Ember".into(),
+            _ => return None,
+        };
+        Some((text, self.hit_rect(h)))
     }
 
     /// The bottom left corner of anything that can be hit, for a menu.
@@ -804,9 +888,10 @@ impl View {
             Hit::Plus => self.tab_rects().plus,
             Hit::Workspace => self.tab_rects().workspace,
             Hit::Remove(i) if !self.removable(i) => RECT::default(),
-            Hit::Row(i) | Hit::Remove(i) => {
+            Hit::RowMenu(i) if !self.has_more(i) => RECT::default(),
+            Hit::Row(i) | Hit::Remove(i) | Hit::RowMenu(i) => {
                 let (l, row, scroll) = (self.list_rect(), self.row(), self.panel.as_ref().map_or(0, |p| p.scroll));
-                let left = if matches!(h, Hit::Row(_)) { l.left } else { l.right - self.s(36) };
+                let left = match h { Hit::Row(_) => l.left, Hit::Remove(_) => l.right - self.s(36), _ => l.right - self.s(52) };
                 RECT { left, right: l.right, ..rect(0, l.top + i as i32 * row - scroll, 0, row) }
             }
             Hit::Section(i) => at(self.section_rects(), i),
@@ -870,8 +955,8 @@ impl View {
     }
 
     fn field_rect(&self) -> RECT {
-        let x = self.side_width() + self.s(122);
-        rect(x, self.s(self.strip() + 6), (self.width - self.s(if self.vpn.is_some() { 174 } else { 118 }) - x).max(self.s(60)), self.s(34))
+        let x = self.field_room().0;
+        rect(x, self.s(self.strip() + 6), (self.addons_left() - self.s(8) - x).max(self.s(60)), self.s(34))
     }
 
     /// Where the text box goes: inside the search box of a new tab, or the rounded address field.
@@ -887,7 +972,7 @@ impl View {
     fn field_text(&self) -> RECT {
         let f = self.field_rect();
         let warning = if self.insecure { self.s(22) } else { 0 };
-        let buttons = if self.key_shows() { self.s(30) } else { 0 } + if self.pop_ups_show() { self.s(POP_UPS) } else { 0 };
+        let buttons = if self.key_shows() { self.s(30) } else { 0 } + if self.pop_ups_show() { self.s(POP_UPS) } else { 0 } + self.offer_width();
         rect(f.left + self.s(14) + warning, f.top + self.s(8), (f.right - f.left - self.s(52) - warning - buttons).max(10), self.s(20))
     }
 
@@ -962,6 +1047,10 @@ impl View {
 
     fn removable(&self, i: usize) -> bool {
         self.panel.as_ref().and_then(|p| p.rows.get(i)).is_some_and(|r| r.control == Control::Remove && !r.heading)
+    }
+
+    fn has_more(&self, i: usize) -> bool {
+        self.panel.as_ref().and_then(|p| p.rows.get(i)).is_some_and(|r| matches!(r.control, Control::More(_)))
     }
 
     /// The list of sections with the gap after it, if there is one and room for it.
@@ -1060,7 +1149,8 @@ impl View {
                 let b = self.start_button(rect(l.left, l.top + i as i32 * self.row() - p.scroll, l.right - l.left, self.row()));
                 if x >= b.left && x < b.right && y >= b.top && y < b.bottom { Hit::Row(i) } else { Hit::None }
             }
-            Some(r) if !r.heading => if r.control == Control::Remove && x >= l.right - self.s(36) { Hit::Remove(i) } else { Hit::Row(i) },
+            Some(r) if !r.heading => if r.control == Control::Remove && x >= l.right - self.s(36) { Hit::Remove(i) }
+                else if matches!(r.control, Control::More(_)) && x >= l.right - self.s(52) { Hit::RowMenu(i) } else { Hit::Row(i) },
             _ => Hit::None,
         }
     }
@@ -1088,7 +1178,10 @@ impl View {
         if y >= self.s(self.strip() + BAR) {
             return self.hit_marks(inside);
         }
-        match first(&[Hit::Back, Hit::Forward, Hit::Reload, Hit::Star, Hit::Key, Hit::PopUps, Hit::Vpn, Hit::Shield, Hit::Menu, Hit::Field]) {
+        if let Some(i) = (0..self.pinned_shown()).find(|i| inside(self.button(Hit::Addon(*i)))) {
+            return Hit::Addon(i);
+        }
+        match first(&[Hit::Back, Hit::Forward, Hit::Reload, Hit::Star, Hit::Key, Hit::PopUps, Hit::Offer, Hit::Addons, Hit::Vpn, Hit::Shield, Hit::Menu, Hit::Field]) {
             Hit::None if !self.vertical => self.hit_tabs(inside),
             h => h,
         }
@@ -1407,7 +1500,7 @@ impl View {
                 continue;
             }
             let at = rect(l.left, y, l.right - l.left, row);
-            let hovered = matches!(self.hover, Hit::Row(n) | Hit::Remove(n) if n == i);
+            let hovered = matches!(self.hover, Hit::Row(n) | Hit::Remove(n) | Hit::RowMenu(n) if n == i);
             if !p.tall {
                 self.paint_row(c, r, at, hovered, true);
                 continue;
@@ -1514,7 +1607,17 @@ impl View {
                 }
                 return x.left;
             }
-            Control::Switch(on) => {
+            Control::Switch(on) | Control::More(on) => {
+                let mut edge = edge;
+                if let Control::More(_) = r.control {
+                    let b = rect(edge - self.s(28), mid - height / 2, self.s(28), height);
+                    let over = lit && matches!(self.hover, Hit::RowMenu(_));
+                    if over {
+                        c.round(b, self.s(8), hover());
+                    }
+                    c.text("\u{E712}", b, self.fonts.icon, if over { text() } else { dim() }, DT_CENTER);
+                    edge = b.left - self.s(10);
+                }
                 let (w, h, gap) = (self.s(38), self.s(20), self.s(3));
                 let track = rect(edge - w, mid - h / 2, w, h);
                 c.round(track, h / 2 - 1, if *on { accent() } else { faint() });
@@ -1738,6 +1841,7 @@ impl View {
             let count = if self.pop_ups > 9 { "9+".into() } else { self.pop_ups.to_string() };
             c.text(&count, RECT { left: r.left + self.s(27), ..r }, self.fonts.text, text(), DT_LEFT);
         }
+        self.paint_addons(c);
         if self.search_here().is_some() {
             c.text(PLACEHOLDER, self.field_text(), self.fonts.field, dim(), DT_END_ELLIPSIS);
         }
@@ -1775,6 +1879,51 @@ impl View {
             (.., n) => n.to_string(),
         };
         c.text(&label, RECT { left: r.left + self.s(31), ..r }, self.fonts.text, if self.shield_on { text() } else { faint() }, DT_LEFT);
+    }
+
+    fn paint_addons(&self, c: &Canvas) {
+        for (i, (name, icon)) in self.addons.pinned.iter().take(self.pinned_shown()).enumerate() {
+            let r = self.button(Hit::Addon(i));
+            if self.hover == Hit::Addon(i) {
+                c.round(r, self.s(8), hover());
+            }
+            match icon {
+                Some(icon) => c.image(icon, middle(r, self.s(18))),
+                None => {
+                    let color = GROUP_COLORS[name.bytes().map(usize::from).sum::<usize>() % GROUP_COLORS.len()].1;
+                    c.round(middle(r, self.s(20)), self.s(6), color);
+                    c.text(&initials(name).chars().take(1).collect::<String>(), r, self.fonts.bold, ink(color), DT_CENTER);
+                }
+            }
+        }
+        if self.addons_show() {
+            let (r, lit) = (self.button(Hit::Addons), self.hover == Hit::Addons);
+            self.glyph(c, Hit::Addons, "\u{EA86}", if self.addons.private { faint() } else { text() });
+            if self.addons.news {
+                // In a ring of the background, to stand out from the picture.
+                let dot = |size: i32, color| c.round(rect(r.right - self.s(9) - size / 2, r.top + self.s(9) - size / 2, size + 1, size + 1), size / 2, color);
+                dot(self.s(12), if lit { hover() } else { surface() });
+                dot(self.s(8), accent());
+            }
+        }
+        let (b, lit) = (self.button(Hit::Offer), self.hover == Hit::Offer);
+        let Some(offer) = self.addons.offer.filter(|_| b.right > b.left) else { return };
+        let (glyph, label, back, front) = match offer {
+            Offering::Add => ("\u{E710}", "Add to Ember", if lit { mix(accent(), text(), 15) } else { accent() }, ink(accent())),
+            Offering::Adding if lit => ("\u{E711}", "Stop", hover(), text()),
+            Offering::Adding => ("\u{E896}", "Adding…", surface(), text()),
+            Offering::Added if lit => ("\u{E74D}", "Remove", hover(), text()),
+            Offering::Added => ("\u{E73E}", "Added", surface(), text()),
+        };
+        c.round(b, self.s(8), back);
+        let front_glyph = if (offer, lit) == (Offering::Added, false) { GOOD } else { front };
+        if b.right - b.left < self.s(60) {
+            return c.text(glyph, b, self.fonts.small, front_glyph, DT_CENTER);
+        }
+        let w = c.width(label, self.fonts.bold);
+        let left = b.left + (b.right - b.left - w - self.s(18)).max(0) / 2;
+        c.text(glyph, rect(left, b.top, self.s(14), b.bottom - b.top), self.fonts.small, front_glyph, DT_CENTER);
+        c.text(label, RECT { left: left + self.s(18), ..b }, self.fonts.bold, front, DT_LEFT);
     }
 
     fn glyph(&self, c: &Canvas, h: Hit, glyph: &str, color: u32) {
@@ -1936,7 +2085,7 @@ mod tests {
             width: 1000, height: 600, dpi: 96, tabs: vec![], active: 0, back: false, forward: false, starred: false, shield_on: true,
             shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), again: false, logo: None, panel: None, marks: vec![], drop: None,
             groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, side_blank: None,
-            split: None, key: false, dials: vec![], dial_add: false, fullscreen: false, hover: Hit::None, chosen: None, fonts: Fonts::new(96),
+            split: None, key: false, dials: vec![], dial_add: false, addons: AddonsView::default(), fullscreen: false, hover: Hit::None, chosen: None, fonts: Fonts::new(96),
         };
         v.set_marks(marks.iter().map(|(t, f)| (t.to_string(), *f, None)).collect());
         v
@@ -1968,6 +2117,7 @@ mod tests {
             .map(|(t, c)| DialView { title: t.into(), icon: if c == 0 { None } else { icon(c) } }).into();
         v.dial_add = true;
         (v.engine, v.pop_ups) = ("DuckDuckGo".into(), 3);
+        v.addons = AddonsView { any: true, news: true, private: false, pinned: vec![("Page Tidier".into(), icon(0xff4080f0)), ("Notes".into(), None), ("Colours".into(), icon(0xffffc23d))], offer: Some(Offering::Add) };
         v.logo = Some((1, false));
         v.blank = Some(("Ember".into(), "Type a search or an address above".into()));
         v
@@ -2206,6 +2356,7 @@ mod tests {
             hits.extend((0..v.groups.len()).map(Hit::Group));
             hits.extend((0..v.side.len()).map(Hit::Side));
             hits.extend((0..v.dials.len()).map(Hit::Dial));
+            hits.extend((0..3).map(Hit::Addon).chain([Hit::Addons, Hit::Offer]));
             hits.extend((0..v.mark_rects().len()).map(Hit::Mark));
             let shown: Vec<_> = hits.into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
             let what = format!("{}x{} at {}, column {}, split {:?}, side {}, panel {:?}", v.width, v.height, v.dpi, v.vertical, v.split, v.side.len(), v.side_open);
@@ -2216,7 +2367,7 @@ mod tests {
                 assert_eq!(v.anchor(h), (r.left, r.bottom));
                 assert!(r.left >= 0 && r.top >= 0 && r.right <= v.width && r.bottom <= v.height, "{h:?} {r:?} is outside: {what}");
                 for &(other, o) in &shown[i + 1..] {
-                    let inside = matches!((h, other), (Hit::Tab(a), Hit::Close(b)) if a == b) || matches!((h, other), (Hit::Star | Hit::Key | Hit::PopUps, Hit::Field));
+                    let inside = matches!((h, other), (Hit::Tab(a), Hit::Close(b)) if a == b) || matches!((h, other), (Hit::Star | Hit::Key | Hit::PopUps, Hit::Field)) || matches!((h, other), (Hit::Field, Hit::Offer));
                     assert!(inside || !overlap(r, o), "{h:?} {r:?} and {other:?} {o:?}: {what}");
                 }
             }
@@ -2345,10 +2496,11 @@ mod tests {
     #[test]
     fn buttons_in_the_address_field() {
         let mut v = view(&[]);
-        for (width, dpi, bits) in [420, 470, 520, 1000].iter().flat_map(|w| [96, 144, 240].iter().flat_map(move |d| (0..16).map(move |b| (*w, *d, b)))) {
+        for (width, dpi, bits) in [420, 470, 520, 1000].iter().flat_map(|w| [96, 144, 240].iter().flat_map(move |d| (0..32).map(move |b| (*w, *d, b)))) {
             (v.width, v.dpi, v.key, v.pop_ups) = (width * dpi as i32 / 96, dpi, bits & 1 != 0, if bits & 2 != 0 { 12 } else { 0 });
             (v.insecure, v.vpn) = (bits & 4 != 0, (bits & 8 != 0).then_some(VpnLight::On));
-            let there: Vec<_> = [Hit::PopUps, Hit::Key, Hit::Star].into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
+            v.addons.offer = (bits & 16 != 0).then_some(Offering::Add);
+            let there: Vec<_> = [Hit::Offer, Hit::PopUps, Hit::Key, Hit::Star].into_iter().map(|h| (h, v.hit_rect(h))).filter(|(_, r)| r.right > r.left).collect();
             let (e, f) = (v.edit_rect(), v.field_rect());
             let mut left = e.right;
             for (h, r) in &there {
@@ -2357,7 +2509,27 @@ mod tests {
                 left = r.right;
             }
             assert!(e.right - e.left >= v.s(24) || there.len() == 1, "{e:?} {width} {dpi} {bits}");
-            assert!(width < 1000 || there.len() == 1 + (bits & 1) + (bits >> 1 & 1));
+            assert!(width < 1000 || there.len() == 1 + (bits & 1) + (bits >> 1 & 1) + (bits >> 4));
+        }
+    }
+
+    #[test]
+    fn extensions_leave_room_for_the_address() {
+        let mut v = view(&[]);
+        for (width, dpi, vpn, offer) in (420..1400).step_by(20).flat_map(|w| [96, 120, 144, 192].into_iter().flat_map(move |d| (0..4).map(move |b| (w, d, b & 1 != 0, b & 2 != 0)))) {
+            (v.width, v.dpi, v.vpn) = (width * dpi as i32 / 96, dpi, vpn.then_some(VpnLight::On));
+            v.addons = AddonsView { offer: offer.then_some(Offering::Added), ..Default::default() };
+            let before = v.field_rect();
+            v.addons.pinned = (0..30).map(|i| (format!("E{i}"), None)).collect();
+            assert_eq!((v.field_rect(), v.pinned_shown()), (before, 0)); // none installed
+            v.addons.any = true;
+            let (f, shown) = (v.field_rect(), v.pinned_shown());
+            assert!(v.addons_show() && f.left == before.left && (shown == 0 || f.right - f.left >= v.s(FIELD) + v.offer_width()), "{width} {dpi} {f:?}");
+            assert!(width < 900 || shown >= 3, "{width} {dpi} {shown}");
+            let row: Vec<_> = (0..shown).map(Hit::Addon).chain([Hit::Addons, if vpn { Hit::Vpn } else { Hit::Shield }]).map(|h| (h, v.hit_rect(h))).collect();
+            assert!(row[0].1.left >= f.right && row.windows(2).all(|w| w[0].1.right <= w[1].1.left));
+            assert!(row.iter().all(|(h, r)| v.hit(r.left, r.top) == *h && v.hit(r.right - 1, r.bottom - 1) == *h));
+            assert!(v.hit_rect(Hit::Addon(shown)).left >= v.hit_rect(Hit::Addon(shown)).right && v.tip(Hit::Addons).is_some());
         }
     }
 

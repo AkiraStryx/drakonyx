@@ -15,20 +15,20 @@ const VOLUME: u32 = 40;
 /// How long a copied password stays on the clipboard.
 const ON_CLIPBOARD: Duration = Duration::from_secs(60);
 
-type Items<'a> = &'a mut dyn FnMut(HMENU, &str, Cmd, bool);
+pub(super) type Items<'a> = &'a mut dyn FnMut(HMENU, &str, Cmd, bool);
 
 pub fn changed_at(file: &Path) -> Option<SystemTime> {
     std::fs::metadata(file).and_then(|m| m.modified()).ok()
 }
 
-fn line(menu: HMENU) {
+pub(super) fn line(menu: HMENU) {
     unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); }
 }
-fn note(menu: HMENU, text: &str) {
+pub(super) fn note(menu: HMENU, text: &str) {
     unsafe { let _ = AppendMenuW(menu, MF_GRAYED, 0, &HSTRING::from(text)); }
 }
 /// A submenu. Names from the user may hold characters that mean something in menus.
-fn sub(menu: HMENU, text: &str, fill: impl FnOnce(HMENU)) {
+pub(super) fn sub(menu: HMENU, text: &str, fill: impl FnOnce(HMENU)) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         fill(m);
@@ -78,6 +78,8 @@ impl App {
         let partner = self.partner().and_then(|p| self.index(p));
         // Asked before the view is borrowed, in case the engine lets a message through meanwhile.
         let playing: Vec<bool> = self.tabs.iter().map(|t| t.live().is_some_and(Live::playing_audio)).collect();
+        let addons = self.addons_view();
+        let t = &self.tabs[self.active];
         let open = self.side_open.and_then(|s| self.index(s));
         VIEW.with_borrow_mut(|v| {
             let Some(v) = v else { return };
@@ -102,6 +104,7 @@ impl App {
                 else { (if p.crashed { page::STOPPED.into() } else { title(p) }, "Click here to use this side".into()) });
             v.groups = self.state.groups.iter().map(|g| GroupView { name: g.name.clone(), color: g.color, collapsed: g.collapsed }).collect();
             v.vertical = self.state.vertical_tabs;
+            v.addons = addons;
             v.workspace = (self.state.workspaces.len() > 1).then(|| self.state.workspaces[self.state.workspace].clone());
             v.side_on = self.state.sidebar;
             v.side_open = open.map(|o| self.side_name(&self.tabs[o]));
@@ -846,6 +849,7 @@ impl App {
             }),
             Hit::Shield => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_shield(menu, item)),
             Hit::PopUps => self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| app.fill_pop_ups(menu, item)),
+            Hit::Offer | Hit::Addon(_) | Hit::Addons | Hit::RowMenu(_) => self.addon_options(h, at),
             Hit::Reload => self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
                 item(menu, "Reload\tCtrl+R", Cmd::Reload, false);
                 item(menu, "Reload without saved files\tCtrl+Shift+R", Cmd::ReloadFresh, false);
@@ -976,6 +980,8 @@ impl App {
         icon("\u{E72E}");
         sub(menu, "Ember Shield", |m| self.fill_shield(m, item));
         icon("\u{EA18}");
+        sub(menu, "Extensions", |m| self.fill_addons(m, item));
+        icon(addons::PUZZLE);
         line(menu);
         sub(menu, "Passwords", |m| {
             item(m, "All passwords", Cmd::Passwords, false);
@@ -1195,6 +1201,16 @@ impl App {
         item(menu, "Offer to save passwords", Cmd::OfferPasswords, self.state.offer_passwords);
     }
 
+    /// Opens the settings at one of their sections.
+    pub(super) fn open_section(&mut self, name: &str) {
+        self.open_own_page(address::SETTINGS);
+        unsafe { let _ = SetWindowTextW(self.find, w!("")); } // a search could hide it
+        self.build_list();
+        if let Some(i) = settings::SECTIONS.iter().position(|s| s.1 == name) {
+            self.click(Hit::Section(i));
+        }
+    }
+
     pub(super) fn login_options(&mut self, i: usize, at: POINT) {
         self.pop_up(at, TPM_LEFTALIGN, |_, menu, item| {
             item(menu, "Copy the user name", Cmd::CopyUser(i), false);
@@ -1368,13 +1384,10 @@ impl App {
             Cmd::Welcome => self.open_own_page(address::WELCOME),
             Cmd::UpdatePage => {
                 self.command(Cmd::CheckUpdate);
-                self.open_own_page(address::SETTINGS);
-                unsafe { let _ = SetWindowTextW(self.find, w!("")); } // a search could hide it
-                self.build_list();
-                if let Some(i) = settings::SECTIONS.iter().position(|s| s.1 == settings::UPDATES) {
-                    self.click(Hit::Section(i));
-                }
+                self.open_section(settings::UPDATES);
             }
+            Cmd::Addons | Cmd::AddonsPage | Cmd::ChromeStore | Cmd::OperaStore | Cmd::UseAddon(_) | Cmd::SwitchAddon(_) | Cmd::PinAddon(_) | Cmd::AddonSettings(_)
+                | Cmd::AddonRights(_) | Cmd::RemoveAddon(_) | Cmd::UpdateAddon(_) => self.addon_command(c),
             Cmd::RestoreTabs => self.state.restore_tabs = !self.state.restore_tabs,
             Cmd::BlockAds => {
                 self.state.block_ads = !self.state.block_ads;
@@ -1703,13 +1716,16 @@ impl App {
 }
 
 /// Gives the last item of a menu a picture, which `track_menu` cleans up.
-fn picture(menu: HMENU, glyph: &str) {
+pub(super) fn picture(menu: HMENU, glyph: &str) {
     let dpi = VIEW.with_borrow(|v| v.as_ref().map_or(96, |v| v.dpi));
     if let Some(bitmap) = crate::glyphs::bitmap(glyph, 16 * dpi as i32 / 96, ui::text()) {
-        let info = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bitmap, ..Default::default() };
-        unsafe { let _ = SetMenuItemInfoW(menu, (GetMenuItemCount(Some(menu)) - 1).max(0) as u32, true, &info); }
-        MENU_PICTURES.with_borrow_mut(|m| m.push(bitmap));
+        set_picture(menu, bitmap);
     }
+}
+pub(super) fn set_picture(menu: HMENU, bitmap: HBITMAP) {
+    let info = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bitmap, ..Default::default() };
+    unsafe { let _ = SetMenuItemInfoW(menu, (GetMenuItemCount(Some(menu)) - 1).max(0) as u32, true, &info); }
+    MENU_PICTURES.with_borrow_mut(|m| m.push(bitmap));
 }
 
 /// The steps other browsers have. 0 goes back to normal.
