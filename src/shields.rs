@@ -1,4 +1,4 @@
-//! Ad and tracker blocking, using Brave's `adblock` engine.
+//! Ad and tracker blocking, using the `adblock` engine.
 
 use crate::{address, security, store::write_atomic};
 use adblock::{lists::{FilterSet, ParseOptions}, request::Request, resources::{PermissionMask, Resource}, Engine};
@@ -16,13 +16,13 @@ const LISTS: &[(&str, &str, bool)] = &[
     // Where uBlock Origin puts what can't wait, above all for YouTube, which changes its ads every few days.
     (QUICK_FIXES, "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt", true),
     ("ubo-badware.txt", "https://ublockorigin.github.io/uAssets/filters/badware.min.txt", true),
-    ("brave.txt", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-specific.txt", true),
+    ("ember.txt", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/brave-specific.txt", true),
 ];
 const QUICK_FIXES: &str = "ubo-quick-fixes.txt";
 /// Bing's ads in its present layout, for which the lists have none yet. Out of sight, because it notices hidden ones.
 const OWN: &str = "bing.com##li.b_ad:is(.b_adTop, .b_adBottom):style(position: absolute !important; top: -9999px !important;)\nbing.com##li:has(> #b_rrat_cont .va_gc_slug_badge)\n";
 const RESOURCES: (&str, &str) =
-    ("resources.json", "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json");
+    ("ember-helpers.json", "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json");
 const REFRESH: Duration = Duration::from_secs(4 * 24 * 3600);
 /// How long that list says it is good for.
 const REFRESH_QUICK: Duration = Duration::from_secs(8 * 3600);
@@ -503,7 +503,13 @@ fn load(dir: &Path, lists: &[List], again: bool, fetch: Fetch, send: &dyn Fn(Com
 
 /// Deletes the lists that were removed, and what a crash left behind.
 fn tidy(dir: &Path, lists: &[List]) {
-    let _ = fs::remove_file(dir.join("updated")); // of earlier versions, which had one date for all lists
+    // Earlier versions had one date for all lists, and other names for two files.
+    let _ = fs::remove_file(dir.join("updated"));
+    for (old, new) in [("brave.txt", "ember.txt"), ("resources.json", RESOURCES.0)] {
+        if fs::rename(dir.join(old), dir.join(new)).is_err() {
+            let _ = fs::remove_file(dir.join(old));
+        }
+    }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         let removed = name.starts_with("extra-") && name.ends_with(".txt") && lists.iter().all(|l| l.file != name);
@@ -567,8 +573,8 @@ const BUILT_IN: &[u8] = include_bytes!("../assets/scriptlets.json");
 
 fn read_resources(dir: &Path) -> Vec<Resource> {
     let mut all: Vec<Resource> = serde_json::from_slice(BUILT_IN).unwrap_or_default();
-    let brave = fs::read(dir.join(RESOURCES.0)).ok().and_then(|b| serde_json::from_slice::<Vec<Resource>>(&b).ok());
-    all.extend(brave.unwrap_or_default());
+    let more = fs::read(dir.join(RESOURCES.0)).ok().and_then(|b| serde_json::from_slice::<Vec<Resource>>(&b).ok());
+    all.extend(more.unwrap_or_default());
     all
 }
 

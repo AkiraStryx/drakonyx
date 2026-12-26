@@ -1,4 +1,4 @@
-// Converts uBlock Origin's scriptlets and stand-in files into the format Brave's engine reads.
+// Converts uBlock Origin's scriptlets and stand-in files into the format the adblock engine reads.
 //   node tools/update-scriptlets.mjs <path to a uBlock checkout>
 import fs from 'node:fs';
 import path from 'node:path';

@@ -5,7 +5,7 @@ A small web browser for Windows, written in Rust, with built-in ad and tracker b
 ![A new tab in Ember](new-tab-preview.png)
 
 - **Interface, tabs and blocking:** Rust and native Win32. The toolbar and new-tab page use no web engine.
-- **Ad blocking:** Brave's open-source [`adblock`](https://github.com/brave/adblock-rust) engine, with EasyList, EasyPrivacy, uBlock and Brave lists. Ember looks hourly whether one is due: most after 4 days, uBlock's quick fixes after 8 hours. They come from easylist.to and GitHub.
+- **Ad blocking:** the open-source `adblock` engine ([credits](THIRD-PARTY.txt)), with EasyList, EasyPrivacy, uBlock and further lists. Ember looks hourly whether one is due: most after 4 days, uBlock's quick fixes after 8 hours. They come from easylist.to and GitHub.
 - **Web pages:** Microsoft WebView2 (Chromium), which is part of Windows 11 and updated automatically by Microsoft.
 
 ## Install
@@ -28,7 +28,7 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 
 ## Settings
 
-"Settings" at the bottom of the menu opens a page with every setting, grouped and searchable. `ember:settings` or `brave://settings` in the address bar opens it too.
+"Settings" at the bottom of the menu opens a page with every setting, grouped and searchable. `ember:settings` or `chrome://settings` in the address bar opens it too.
 
 ## How it saves memory and CPU
 
@@ -45,10 +45,10 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 
 - **History** (Ctrl+H) keeps the last 90 days, up to 5,000 pages, one entry per address. Older ones are removed when Ember starts. Ctrl+Shift+Del clears it along with cookies and site data. If no ordinary page is open, cookies and site data are deleted the next time one opens.
 - **Private tabs** aren't added to history, reopened tabs or the saved session, and their cookies go when the last private tab closes. Downloads and bookmarks you make stay. Websites, your search engine, your network and Microsoft SmartScreen can still see what you open.
-- **Address suggestions** come only from your history and bookmarks. Nothing you type is sent anywhere until you press Enter. Then, anything that isn't an address goes to your search engine: Brave Search unless you change it under "Search with".
+- **Address suggestions** come only from your history and bookmarks. Nothing you type is sent anywhere until you press Enter. Then, anything that isn't an address goes to your search engine: DuckDuckGo unless you change it under "Search with".
 - **Bookmarks** (Ctrl+Shift+O) are grouped by folder.
-- **The bookmarks bar** shows bookmarks and folders under the address bar, and what doesn't fit is behind ». Ctrl+Shift+B hides or shows it. It takes no space while you have no bookmarks. Middle-click opens in a new tab. Drag entries to reorder them, or drop a bookmark on a folder to put it inside. Right-click, on the bar or on the bookmarks page, to rename, move or remove. A folder exists as long as something is in it. Site icons come from Brave when you import bookmarks, or from a site when you visit it in a normal tab; Ember never contacts a site just to get its icon. They are kept in `icons.json`, for bookmarks only.
-- **Import from Brave** in the menu brings over bookmarks, with their folders, and history (the last 90 days, up to 5,000 pages). Brave can usually stay open, its data is only read, and importing again adds only what is new.
+- **The bookmarks bar** shows bookmarks and folders under the address bar, and what doesn't fit is behind ». Ctrl+Shift+B hides or shows it. It takes no space while you have no bookmarks. Middle-click opens in a new tab. Drag entries to reorder them, or drop a bookmark on a folder to put it inside. Right-click, on the bar or on the bookmarks page, to rename, move or remove. A folder exists as long as something is in it. Site icons come from the other browser when you import bookmarks, or from a site when you visit it in a normal tab; Ember never contacts a site just to get its icon. They are kept in `icons.json`, for bookmarks only.
+- **Import** in the menu brings over bookmarks from Chrome, Edge, Opera and most other browsers built on Chromium, with their folders, and history (the last 90 days, up to 5,000 pages). The other browser can usually stay open, its data is only read, and importing again adds only what is new.
 
 ## Tabs, workspaces and split view
 
@@ -71,7 +71,7 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 ## Passwords
 
 - Ember offers to save a password when you sign in, never in private tabs or for sites without a secure connection. The key button in the address bar fills it in. It is only offered on exactly the site it belongs to, and never filled in without your click.
-- **Import** takes the CSV file that Brave and other browsers can export. That file can be read by anyone who opens it, so Ember offers to delete it afterwards.
+- **Import** takes the CSV file that other browsers can export. That file can be read by anyone who opens it, so Ember offers to delete it afterwards.
 - Passwords are in `logins.dat`, encrypted by Windows for your account. Another program running as you could still decrypt them, as with other browsers. There is no sync and no master password, and the file can't be read on another PC, so don't let it be your only copy.
 - A copied password leaves the clipboard after a minute and is kept out of Windows' clipboard history.
 
@@ -142,6 +142,6 @@ Settings, open tabs, bookmarks, history, site permissions, cookies, cached files
 
 `assets/scriptlets.json` is generated from [uBlock Origin](https://github.com/gorhill/uBlock) 1.78.2 (GPL-3.0) and is built into the browser. So Ember is under the [GNU GPL, version 3](LICENSE). The libraries in it keep their own licences, listed in [THIRD-PARTY.txt](THIRD-PARTY.txt); `python tools/make-notices.py` writes that file again. Ember uses Microsoft's WebView2, whose SmartScreen check sends data to Microsoft.
 
-Ember is not connected with Brave, Opera, NordVPN or uBlock Origin.
+Ember is not connected with Opera, NordVPN or uBlock Origin.
 
 To update it, check out a newer uBlock release, add a `package.json` containing `{"type":"module"}` to it, run `node tools/update-scriptlets.mjs <checkout>`, and rebuild.

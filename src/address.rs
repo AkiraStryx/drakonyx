@@ -1,7 +1,6 @@
 //! Turns what was typed in the address bar into a URL.
 
 pub const ENGINES: &[(&str, &str)] = &[
-    ("Brave Search", "https://search.brave.com/search?q="),
     ("DuckDuckGo", "https://duckduckgo.com/?q="),
     ("Google", "https://www.google.com/search?q="),
     ("Bing", "https://www.bing.com/search?q="),
@@ -23,7 +22,7 @@ pub fn to_url(input: &str, search: &str) -> String {
     let text = input.trim();
     let lower = text.to_ascii_lowercase();
     // Habits from other browsers.
-    let own = ["brave://", "chrome://", "opera://", "edge://"].iter().find_map(|p| lower.strip_prefix(p)).map(|page| match page.trim_end_matches('/') {
+    let own = ["chrome://", "opera://", "edge://"].iter().find_map(|p| lower.strip_prefix(p)).map(|page| match page.trim_end_matches('/') {
         "extensions" | "flags" | "version" => SETTINGS.into(),
         page => format!("ember:{}", page.split('/').next().unwrap_or("")),
     });
@@ -146,9 +145,9 @@ mod tests {
 
     #[test]
     fn settings_open_by_the_names_of_other_browsers() {
-        for typed in ["ember:settings", "brave://settings", "Chrome://Settings/privacy", "opera://settings/"] {
+        for typed in ["ember:settings", "Chrome://Settings/privacy", "opera://settings/"] {
             assert_eq!(to_url(typed, "s:"), SETTINGS, "{typed}");
         }
-        assert_eq!(to_url("brave://history", "s:"), HISTORY);
+        assert_eq!(to_url("chrome://history", "s:"), HISTORY);
     }
 }

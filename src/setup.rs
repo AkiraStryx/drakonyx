@@ -57,7 +57,7 @@ pub fn run() -> Option<i32> {
 /// Goes on if something can't be deleted, and then returns the first problem.
 fn delete_browsing_data(dir: &Path) -> io::Result<()> {
     let own = |name: &str| {
-        let database = |n: &str| ["", "-journal", "-wal", "-shm"].iter().any(|end| n == format!("brave-history.tmp{end}") || n == format!("brave-icons.tmp{end}"));
+        let database = |n: &str| ["", "-journal", "-wal", "-shm"].iter().any(|end| n.ends_with(&format!("-history.tmp{end}")) || n.ends_with(&format!("-icons.tmp{end}")));
         ["state", "history", "icons"].iter().any(|n| name == format!("{n}.json") || name == format!("{n}.tmp"))
             || name == "signin.dat" || name.starts_with("state.damaged") && name.ends_with(".json") || database(name)
     };
@@ -209,7 +209,7 @@ mod tests {
     fn deletes_only_its_own_data() {
         let dir = std::env::temp_dir().join(format!("ember-data-{}", std::process::id()));
         fs::create_dir_all(dir.join("profile/x")).unwrap();
-        for f in ["state.json", "history.json", "state.damaged.json", "brave-history.tmp-wal", "my thesis.txt"] {
+        for f in ["state.json", "history.json", "state.damaged.json", "import-history.tmp-wal", "my thesis.txt"] {
             fs::write(dir.join(f), "x").unwrap();
         }
         delete_browsing_data(&dir).unwrap();

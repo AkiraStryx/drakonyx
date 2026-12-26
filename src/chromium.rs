@@ -1,18 +1,18 @@
-//! Reads Brave's history and site icons, which are SQLite databases, with the SQLite library that is
-//! part of Windows. It is loaded only for an import, and Brave's own files are never opened for writing.
+//! Reads the history and site icons of browsers built on Chromium. These are SQLite databases, read with the SQLite library
+//! that is part of Windows. It is loaded only for an import, and the other browser's files are never opened for writing.
 
 use crate::history::Visit;
 use std::{ffi::{c_char, c_int, c_void, CStr, CString}, fs, io, path::{Path, PathBuf}, ptr, thread::sleep, time::Duration};
 use windows::core::{s, w, PCSTR};
 use windows::Win32::{Foundation::{FreeLibrary, HMODULE}, System::LibraryLoader::*};
 
-/// Seconds from 1601, where Brave's clock starts, to 1970.
+/// Seconds from 1601, where Chromium's clock starts, to 1970.
 const EPOCH: i64 = 11_644_473_600;
 const LONGEST: usize = 2048;
-const BUSY: &str = "Brave is using this data right now. Close Brave and try again.";
+const BUSY: &str = "The other browser is using this data right now. Close it and try again.";
 
 /// The newest pages, at most `limit`, last visited after `oldest` (seconds since 1970).
-/// `scratch` is a folder for a short-lived copy, because Brave keeps the original locked while open.
+/// `scratch` is a folder for a short-lived copy, because the browser keeps the original locked while open.
 pub fn history(file: &Path, scratch: &Path, oldest: u64, limit: usize) -> Result<Vec<Visit>, String> {
     let sql = format!("SELECT url, title, visit_count, last_visit_time FROM urls WHERE hidden = 0 AND last_visit_time > {} \
         AND (url LIKE 'http://%' OR url LIKE 'https://%') AND length(url) <= {LONGEST} ORDER BY last_visit_time DESC LIMIT {limit}",
@@ -54,13 +54,13 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 impl Copy {
     fn make(from: &Path, scratch: &Path, name: &str) -> io::Result<Copy> {
         fs::create_dir_all(scratch)?;
-        let copy = Copy(scratch.join(format!("brave-{name}.tmp")));
+        let copy = Copy(scratch.join(format!("import-{name}.tmp")));
         let stamp = || fs::metadata(from).and_then(|m| Ok((m.len(), m.modified()?)));
         for _ in 0..5 {
             copy.delete();
             let before = stamp()?;
             fs::copy(from, &copy.0)?;
-            // With these, SQLite can undo a change that Brave was halfway through.
+            // With these, SQLite can undo a change that the browser was halfway through.
             for suffix in ["-journal", "-wal"] {
                 match fs::copy(with_suffix(from, suffix), with_suffix(&copy.0, suffix)) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -164,7 +164,7 @@ unsafe fn query(file: &Path, sql: &str, mut each: impl FnMut(&Row)) -> Result<()
     }
     finalize(rows);
     close(db);
-    if code == DONE { Ok(()) } else { Err(format!("Brave's data could not be read (SQLite error {code}).")) }
+    if code == DONE { Ok(()) } else { Err(format!("The data could not be read (SQLite error {code}).")) }
 }
 
 #[cfg(test)]
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn unreadable_files_are_reported_and_cleaned_up() {
-        let dir = std::env::temp_dir().join(format!("ember-brave-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ember-chromium-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("History");
         assert!(history(&file, &dir, 0, 10).is_err());

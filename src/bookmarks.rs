@@ -1,4 +1,4 @@
-//! Bookmarks, and importing them from Brave.
+//! Bookmarks, and importing them from another browser.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +13,7 @@ pub struct Bookmark {
     pub folder: Vec<String>,
 }
 
-/// A Brave profile that has something to import.
+/// A profile of another browser that has something to import.
 pub struct Source {
     pub name: String,
     dir: PathBuf,
@@ -38,17 +38,19 @@ pub struct Outcome {
     pub unsupported: usize,
 }
 
-/// Looks for Brave profiles. Only checks which exist: no bookmarks or history are read.
-pub fn brave_profiles(local_app_data: &Path) -> Vec<Source> {
+/// Looks for profiles of other browsers. Only checks which exist: no bookmarks or history are read.
+pub fn profiles(local: &Path, roaming: &Path) -> Vec<Source> {
     let mut found = vec![];
-    for (name, dir) in [("Brave", "Brave-Browser"), ("Brave Beta", "Brave-Browser-Beta"), ("Brave Nightly", "Brave-Browser-Nightly")] {
-        let root = local_app_data.join("BraveSoftware").join(dir).join("User Data");
+    for (name, root) in [("Chrome", local.join("Google/Chrome/User Data")), ("Edge", local.join("Microsoft/Edge/User Data")), ("Opera", roaming.join("Opera Software/Opera Stable")),
+        ("Opera GX", roaming.join("Opera Software/Opera GX Stable")), ("Vivaldi", local.join("Vivaldi/User Data")), ("Brave", local.join("BraveSoftware/Brave-Browser/User Data")),
+        ("Chromium", local.join("Chromium/User Data"))] {
         let names: Value = fs::read(root.join("Local State")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let mut profiles: Vec<Source> = fs::read_dir(&root).into_iter().flatten().flatten()
-            .filter_map(|d| {
-                let id = d.file_name().to_string_lossy().into_owned();
+        let mut profiles: Vec<Source> = fs::read_dir(&root).into_iter().flatten().flatten().map(|d| d.path())
+            .chain([root.clone()]) // where older versions of Opera keep it
+            .filter_map(|dir| {
+                let id = dir.file_name()?.to_string_lossy().into_owned();
                 let label = names["profile"]["info_cache"][&id]["name"].as_str().unwrap_or(&id).to_string();
-                let source = Source { name: label, dir: d.path() };
+                let source = Source { name: label, dir };
                 (source.bookmarks().is_file() || source.history().is_file()).then_some(source)
             })
             .collect();
@@ -84,11 +86,11 @@ pub fn import(source: &Source, into: &mut Vec<Bookmark>) -> Result<Outcome, Stri
     let json: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let roots = &json["roots"];
     if !roots.is_object() {
-        return Err("The file isn't in the format Brave uses.".into());
+        return Err("The file isn't in the format Chrome uses.".into());
     }
     let mut have: HashSet<(String, Vec<String>)> = into.iter().map(|b| (b.url.clone(), b.folder.clone())).collect();
     let mut out = Outcome::default();
-    // The bar's contents go to the top level, the way they are used in Brave.
+    // The bar's contents go to the top level, as they are in the other browser.
     for (root, folder) in [("bookmark_bar", vec![]), ("other", vec!["Other bookmarks".into()]), ("synced", vec!["Mobile bookmarks".into()])] {
         walk(&roots[root]["children"], &folder, &mut have, into, &mut out);
     }
@@ -104,7 +106,7 @@ fn walk(children: &Value, folder: &[String], have: &mut HashSet<(String, Vec<Str
             walk(&node["children"], &path, have, into, out);
         } else if let Some(url) = node["url"].as_str() {
             if !["https://", "http://", "file:///"].iter().any(|p| url.starts_with(p)) {
-                out.unsupported += 1; // brave:// pages and scripts
+                out.unsupported += 1; // the browser's own pages, and scripts
             } else if have.insert((url.into(), folder.to_vec())) {
                 into.push(Bookmark { title: if name.is_empty() { url.into() } else { name }, url: url.into(), folder: folder.to_vec() });
                 out.added += 1;
@@ -167,18 +169,18 @@ mod tests {
     #[test]
     fn imports_folders_once() {
         let root = std::env::temp_dir().join(format!("ember-import-{}", std::process::id()));
-        let profile = root.join("BraveSoftware/Brave-Browser/User Data/Default");
+        let profile = root.join("Google/Chrome/User Data/Default");
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join("Bookmarks"), r#"{"roots":{
             "bookmark_bar":{"type":"folder","name":"Bookmarks","children":[
                 {"type":"url","name":"A","url":"https://a.test/"},
                 {"type":"folder","name":"Work","children":[{"type":"url","name":"","url":"https://b.test/"},
                     {"type":"folder","name":"Deep","children":[{"type":"url","name":"C","url":"https://c.test/"}]}]},
-                {"type":"url","name":"Settings","url":"brave://settings/"},{"type":"url","name":"js","url":"javascript:alert(1)"}]},
+                {"type":"url","name":"Settings","url":"chrome://settings/"},{"type":"url","name":"js","url":"javascript:alert(1)"}]},
             "other":{"type":"folder","children":[{"type":"url","name":"A","url":"https://a.test/"}]}}}"#).unwrap();
-        let sources = brave_profiles(&root);
+        let sources = profiles(&root, &root);
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].name, "Brave");
+        assert_eq!(sources[0].name, "Chrome");
         let mut marks = vec![];
         assert_eq!(import(&sources[0], &mut marks), Ok(Outcome { added: 4, repeated: 0, unsupported: 2 }));
         assert_eq!(marks[2].folder, ["Work", "Deep"]);

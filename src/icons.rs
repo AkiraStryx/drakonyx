@@ -1,7 +1,7 @@
-//! The icons of bookmarked sites. They come from pages as they are visited and from Brave when
+//! The icons of bookmarked sites. They come from pages as they are visited and from another browser when
 //! importing. Nothing is downloaded for them, and no other site's icon is kept.
 
-use crate::{address, bookmarks::Bookmark, brave, history::bare, store::write_atomic, ui::{self, Icon}};
+use crate::{address, bookmarks::Bookmark, chromium, history::bare, store::write_atomic, ui::{self, Icon}};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::{BTreeMap, HashMap, HashSet}, path::Path, rc::Rc};
@@ -85,7 +85,7 @@ impl Icons {
         targets.into_iter().fold(false, |any, (url, exact)| self.put(url, exact, png.clone()) || any)
     }
 
-    /// Fills in icons from Brave. Those that Ember got from the page itself are kept.
+    /// Fills in icons from another browser. Those that Ember got from the page itself are kept.
     pub fn import(&mut self, favicons: &Path, scratch: &Path, bookmarks: &[Bookmark]) -> Result<(), String> {
         let (mut pages, mut sites): (HashMap<&str, Vec<&str>>, HashMap<String, Vec<&str>>) = Default::default();
         for b in bookmarks.iter().filter(|b| !self.saved.get(&b.url).is_some_and(|s| s.exact)) {
@@ -95,7 +95,7 @@ impl Icons {
             }
         }
         let mut best: HashMap<&str, (i64, Vec<u8>)> = HashMap::new();
-        brave::icons(favicons, scratch, |url, width, png| {
+        chromium::icons(favicons, scratch, |url, width, png| {
             // 32 pixels is ideal, then larger, then smaller.
             let size = if width >= 32 { 1000 - width.min(900) } else { width };
             let exact = pages.get(page(url)).into_iter().flatten().map(|b| (*b, size + 10_000));

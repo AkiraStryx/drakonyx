@@ -685,7 +685,7 @@ impl App {
     }
 
     fn import_passwords(&mut self) {
-        if !dialog::confirm(self.hwnd, "Import passwords", "First export your passwords from the other browser. In Brave: Settings > Autofill and passwords > Password Manager > Settings > Export passwords.\n\n\
+        if !dialog::confirm(self.hwnd, "Import passwords", "First export your passwords from the other browser. In Chrome: Passwords and autofill > Google Password Manager > Settings > Export passwords.\n\n\
             That file can be read by anyone who opens it, so Ember offers to delete it afterwards.\n\nChoose the file now?") {
             return;
         }

@@ -3,7 +3,7 @@
 mod extras;
 mod settings;
 
-use crate::{signin, update::{self, Status as Update}, address, bookmarks::{self, Bookmark}, brave, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
+use crate::{signin, update::{self, Status as Update}, address, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -1467,7 +1467,7 @@ impl App {
             Cmd::ClearData => self.clear_data(),
             Cmd::Default => setup::choose_default(),
             Cmd::About => alert(concat!("Ember ", env!("CARGO_PKG_VERSION"),
-                "\n\nInterface, tabs and blocking: Rust\nAd blocking: Brave's adblock engine with EasyList and uBlock filters\nWeb engine: Microsoft WebView2 (Chromium)")),
+                "\n\nInterface, tabs and blocking: Rust\nAd blocking: EasyList and uBlock filters\nWeb engine: Microsoft WebView2 (Chromium)")),
             Cmd::Source => {
                 let at = self.add_tab("https://github.com/AkiraStryx/ember".into(), "Ember".into(), false);
                 self.activate(at);
@@ -2403,7 +2403,7 @@ impl App {
     fn open_menu(&mut self) {
         let mut cmds: Vec<Cmd> = vec![];
         let has_page = self.tabs[self.active].live().is_some();
-        let sources = brave_profiles();
+        let sources = other_browsers();
         let mut pictures = Pictures::new(&self.state.bookmarks, &self.icons);
         let mut item = |menu: HMENU, text: &str, cmd: Cmd, checked: bool| unsafe {
             cmds.push(cmd);
@@ -2716,9 +2716,9 @@ impl App {
             v.panel = Some(Panel {
                 title: if page == address::SETTINGS { "Settings" } else if page == address::TABS { "Tabs" } else if page == address::PASSWORDS { "Passwords" } else if history { "History" } else if permissions { "Site permissions" } else { "Bookmarks" },
                 empty: if !query.is_empty() { "Nothing matches your search" } else if page == address::TABS { "No other tabs are open" }
-                    else if page == address::PASSWORDS { "No passwords yet. Ember offers to save them when you sign in, or import them in the menu" } else if history { "Pages you visit will be listed here. You can also import from Brave in the menu" }
+                    else if page == address::PASSWORDS { "No passwords yet. Ember offers to save them when you sign in, or import them in the menu" } else if history { "Pages you visit will be listed here. You can also import from another browser in the menu" }
                     else if permissions { "No site has been allowed or refused anything yet" }
-                    else { "Press Ctrl+D on a page to bookmark it, or import from Brave in the menu" },
+                    else { "Press Ctrl+D on a page to bookmark it, or import from another browser in the menu" },
                 rows,
                 scroll,
                 tall: page == address::SETTINGS,
@@ -2844,7 +2844,7 @@ impl App {
     }
 
     fn import_bookmarks(&mut self, i: usize) {
-        let Some(source) = brave_profiles().into_iter().nth(i) else { return };
+        let Some(source) = other_browsers().into_iter().nth(i) else { return };
         match bookmarks::import(&source, &mut self.state.bookmarks) {
             Ok(o) => {
                 // Without them the bookmarks still work, and icons arrive as pages are visited.
@@ -2858,7 +2858,7 @@ impl App {
                     text += &format!("\n{} already here.", if o.repeated == 1 { "1 was".into() } else { format!("{} were", o.repeated) });
                 }
                 if o.unsupported > 0 {
-                    text += &format!("\n{} skipped: Brave's own pages and scripts don't work in Ember.", o.unsupported);
+                    text += &format!("\n{} skipped: the other browser's own pages and scripts don't work in Ember.", o.unsupported);
                 }
                 alert(&text);
             }
@@ -2867,9 +2867,9 @@ impl App {
     }
 
     fn import_history(&mut self, i: usize) {
-        let Some(source) = brave_profiles().into_iter().nth(i) else { return };
+        let Some(source) = other_browsers().into_iter().nth(i) else { return };
         let now = history::now();
-        match brave::history(&source.history(), &self.dir, now - history::MAX_AGE, history::MAX_PAGES) {
+        match chromium::history(&source.history(), &self.dir, now - history::MAX_AGE, history::MAX_PAGES) {
             Ok(visits) => {
                 let (added, known) = self.history.import(visits, now);
                 self.history.save(&self.dir);
@@ -3032,8 +3032,9 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-fn brave_profiles() -> Vec<bookmarks::Source> {
-    std::env::var_os("LOCALAPPDATA").map(|d| bookmarks::brave_profiles(d.as_ref())).unwrap_or_default()
+fn other_browsers() -> Vec<bookmarks::Source> {
+    let folder = |name| std::env::var_os(name).unwrap_or_default();
+    bookmarks::profiles(folder("LOCALAPPDATA").as_ref(), folder("APPDATA").as_ref())
 }
 
 #[cfg(test)]

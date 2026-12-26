@@ -257,7 +257,7 @@ mod tests {
     fn importing_merges_once() {
         let mut h = history(&[("https://a.test/", "A here", 5, 1), ("https://b.test/", "", 1, 3)]);
         let theirs = || history(&[("https://a.test/#x", "A there", 2, 2), ("https://b.test/", "B", 9, 1), ("https://c.test/#1", "C", 1, 4),
-            ("https://c.test/#2", "C2", 3, 2), ("brave://settings/", "no", 1, 1)]).pages;
+            ("https://c.test/#2", "C2", 3, 2), ("chrome://settings/", "no", 1, 1)]).pages;
         assert_eq!(h.import(theirs(), NOW), (1, 2));
         let all = |h: &History| h.pages.iter().map(|p| (p.url.clone(), p.title.clone(), p.count, (NOW - p.last) / DAY)).collect::<Vec<_>>();
         let first = all(&h);
@@ -273,13 +273,13 @@ mod tests {
     #[test]
     fn best_match_comes_first() {
         let h = history(&[
-            ("https://github.com/brave/brave-browser", "Brave browser", 1, 0),
+            ("https://github.com/ember/ember-browser", "Ember browser", 1, 0),
             ("https://news.test/github-outage", "GitHub is down", 9, 0),
             ("https://github.com/", "GitHub", 3, 5),
         ]);
         assert_eq!(urls("gith", &h, &[])[0], "https://github.com/");
         assert_eq!(urls("https://www.gith", &h, &[]).len(), 3);
-        assert_eq!(urls("brave github", &h, &[]), ["https://github.com/brave/brave-browser"]);
+        assert_eq!(urls("ember github", &h, &[]), ["https://github.com/ember/ember-browser"]);
         assert!(urls("zzz", &h, &[]).is_empty() && urls("  ", &h, &[]).is_empty());
     }
 

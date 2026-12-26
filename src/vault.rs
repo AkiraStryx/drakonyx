@@ -154,7 +154,7 @@ impl Vault {
         }
     }
 
-    /// Reads the file that Chrome, Brave, Opera, Edge, Firefox or Bitwarden exports.
+    /// Reads the file that Chrome, Opera, Edge, Firefox or Bitwarden exports.
     /// On an error nothing at all was imported.
     pub fn import_csv(&mut self, bytes: &[u8]) -> Result<Imported, String> {
         const WRONG: &str = "This doesn't look like a file of exported passwords. It should be a CSV file with columns for the address, the user name and the password.";

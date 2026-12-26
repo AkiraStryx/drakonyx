@@ -18,6 +18,7 @@ for p in json.loads(run('metadata', '--format-version', '1'))['packages']:
 out = ["Ember contains the libraries below. Each is followed by its licence. Ember itself is under the GNU GPL, version 3 (see LICENSE).",
        "assets/scriptlets.json is generated from uBlock Origin 1.78.2, Copyright (C) Raymond Hill and contributors, GPL-3.0: https://github.com/gorhill/uBlock",
        "The unchanged source of adblock (MPL-2.0) is at https://github.com/brave/adblock-rust and https://crates.io/crates/adblock",
+       "Ember downloads its block lists from their makers: EasyList, uBlock Origin and Brave (adblock-lists and adblock-resources, MPL-2.0)",
        "\nLibraries whose packages hold no licence file, with the licence they state:\n" + '\n'.join(sorted(plain)),
        open(os.path.join(root, 'tools', 'notices-extra.txt'), encoding='utf8').read().strip()]
 for text, names in sorted(texts.items(), key=lambda t: sorted(t[1])[0].lower()):

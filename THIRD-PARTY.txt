@@ -4,6 +4,8 @@ assets/scriptlets.json is generated from uBlock Origin 1.78.2, Copyright (C) Ray
 
 The unchanged source of adblock (MPL-2.0) is at https://github.com/brave/adblock-rust and https://crates.io/crates/adblock
 
+Ember downloads its block lists from their makers: EasyList, uBlock Origin and Brave (adblock-lists and adblock-resources, MPL-2.0)
+
 
 Libraries whose packages hold no licence file, with the licence they state:
 boringtun 0.7.1 (BSD-3-Clause)  https://github.com/cloudflare/boringtun

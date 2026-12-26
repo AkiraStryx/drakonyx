@@ -3,7 +3,7 @@
 mod address;
 mod app;
 mod bookmarks;
-mod brave;
+mod chromium;
 mod dialog;
 mod dust;
 mod glyphs;

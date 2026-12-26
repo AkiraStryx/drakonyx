@@ -1912,7 +1912,7 @@ mod tests {
         let heading = |t: &str| Row { title: t.into(), heading: true, ..Default::default() };
         let mut rows = vec![];
         for title in ["General", "Look", "Shields", "Privacy", "Updates"] {
-            rows.extend([heading(title), row("Block ads and trackers", "Uses the same lists as Brave. Pages load faster and follow you less.", Control::Switch(true)),
+            rows.extend([heading(title), row("Block ads and trackers", "Pages load faster and follow you less.", Control::Switch(true)),
                 row("Ask before closing many tabs", "", Control::Switch(false)), row("Search engine", "For what you type in the address field", Control::Choice("DuckDuckGo".into())),
                 Row { glyph: GLOBE, note: "today".into(), ..row("example.com", "May open windows", Control::Remove) }, row("Version 1.4", "Up to date", Control::Button("Check now".into()))]);
         }

@@ -71,7 +71,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         button(if is_default { "Change" } else { "Make default" }), Item::Do(Cmd::Default));
     add(START, ui::CLOCK, "Open the tabs from last time", "When Ember starts, your tabs come back. If this is off you start with a new tab, and only pinned tabs come back.",
         on(s.restore_tabs), Item::Do(Cmd::RestoreTabs));
-    add(START, "\u{E8B5}", "Import from another browser", "Bookmarks and history straight from Brave, and passwords from a file that another browser made.",
+    add(START, "\u{E8B5}", "Import from another browser", "Bookmarks and history straight from most other browsers, and passwords from a file that another browser made.",
         button("Import"), Item::Choose(Choice::Import));
 
     add(BLOCKER, "\u{EA18}", "Block ads and trackers", "Removes most ads, and hidden code that follows you from site to site. A few can slip through.",
@@ -210,9 +210,9 @@ impl App {
                     }
                 }
                 Choice::Import => {
-                    let sources = brave_profiles();
+                    let sources = other_browsers();
                     if sources.is_empty() {
-                        note("Brave was not found on this PC");
+                        note("No other browser was found on this PC");
                     }
                     for (i, from) in sources.iter().enumerate() {
                         if from.bookmarks().is_file() {
@@ -289,8 +289,8 @@ mod tests {
         let shown = |s: &State, title: &str| rows(s, true, "Off", &Update::Idle).into_iter().find(|r| r.1.title == title).unwrap().1.control;
         let is = |text: &str| Control::Choice(text.into());
         assert!(shown(&s, "Block pop-ups") == Control::Switch(true) && shown(&s, "Sounds") == Control::Switch(false));
-        assert!(shown(&s, "Search with") == is("Brave Search") && shown(&s, "Extra block lists") == is("None") && shown(&s, "Refuse on every site") == is("None"));
-        (s.block_popups, s.search, s.discard_secs, s.cpu_limit) = (false, address::ENGINES[2].1.into(), 0, 30);
+        assert!(shown(&s, "Search with") == is("DuckDuckGo") && shown(&s, "Extra block lists") == is("None") && shown(&s, "Refuse on every site") == is("None"));
+        (s.block_popups, s.search, s.discard_secs, s.cpu_limit) = (false, address::ENGINES[1].1.into(), 0, 30);
         s.lists.push("https://a.test/list.txt".into());
         s.refused.insert(2);
         assert!(shown(&s, "Block pop-ups") == Control::Switch(false) && shown(&s, "Search with") == is("Google") && shown(&s, "Extra block lists") == is("1 list"));
