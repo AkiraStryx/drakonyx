@@ -166,7 +166,7 @@ pub enum Ev {
     Login { id: u32, login: Login },
     /// The reading view is showing.
     Reading(u32),
-    PoppedOut(u32),
+    PoppedOut(u32, bool),
     Picture { title: String, png: std::result::Result<Vec<u8>, String> },
     /// Something the user asked for could not be done.
     Tell(&'static str),
@@ -243,6 +243,10 @@ struct Tab {
     past: Vec<String>,
     future: Vec<String>,
     left_at: Instant,
+    /// When it was opened as the window of another page.
+    opened: Instant,
+    /// How often the engine refused to pause it since it was hidden, and when to ask again.
+    refusals: (u32, Instant),
     shared: Rc<Shared>,
     /// The window request this tab is still to answer.
     pop_up: Option<PopUp>,
@@ -374,6 +378,10 @@ struct App {
     update: Update,
     updates: (mpsc::Sender<Update>, mpsc::Receiver<Update>),
     update_at: Instant,
+    /// When to look next whether a block list is due.
+    lists_at: Instant,
+    /// Until then, pages wait for the first filters: the very first start has to fetch them.
+    filters_by: Instant,
     /// Ember closes once the cookies are kept.
     leaving: bool,
     guard: Rc<Guard>,
@@ -605,7 +613,7 @@ pub fn run() -> Result<()> {
         let mut app = App {
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
-            env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
+            env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
             cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![],
         };
@@ -975,6 +983,7 @@ impl App {
             Ev::Controller(id, r) => self.controller_ready(id, r),
             // Old data goes before anything opens.
             Ev::Ready(id) if (self.sweeping.is_some() || self.putting_back.is_some()) && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
+            Ev::Ready(id) if self.no_filters_yet() && self.tabs.iter().any(|t| t.id == id && !t.url.is_empty()) => self.held.push(id),
             Ev::Ready(id) => if let (Some(env), Some(i)) = (self.env.clone(), self.index(id)) {
                 let t = &mut self.tabs[i];
                 // Its page finds what it had stored, unless the tab went somewhere else meanwhile.
@@ -1170,9 +1179,11 @@ impl App {
             }
             Ev::Nord => self.nord_news(),
             Ev::Drop(from, place) => self.drop_mark(from, place),
+            // The page may have started something since it was asked.
+            Ev::Sleep { id, .. } if !self.index(id).is_some_and(|i| self.may_rest(i)) => {}
             Ev::Sleep { id, scroll, past, future, packed } => {
                 self.with(id, |t| {
-                    if let (Content::Live(l), true) = (&t.content, !t.shown) {
+                    if let Content::Live(l) = &t.content {
                         l.suspend(id);
                         t.scroll = scroll;
                         t.resting = Some((past, future));
@@ -1181,7 +1192,14 @@ impl App {
                 });
             }
             Ev::Slept(id, ok) => {
-                self.with(id, |t| t.asleep = ok && !t.shown && t.live().is_some());
+                self.with(id, |t| {
+                    // Asked of the engine, as the answer may be from before the page was last shown.
+                    t.asleep = !t.shown && t.live().is_some_and(Live::suspended);
+                    if let (false, false, false, Some(l)) = (ok, t.asleep, t.shown, t.live()) {
+                        l.show(false); // in case the engine missed that it is hidden, one reason to refuse
+                        t.refusals = (t.refusals.0 + 1, Instant::now() + Duration::from_secs((5 << t.refusals.0.min(4)).min(60)));
+                    }
+                });
             }
             Ev::Refresh => {}
             Ev::ShowAddress => if !self.editing() {
@@ -1263,7 +1281,7 @@ impl App {
                 self.sound(Sound::Error);
                 alert(text);
             }
-            Ev::PoppedOut(id) => self.with(id, |t| t.popped = true),
+            Ev::PoppedOut(id, out) => self.with(id, |t| t.popped = out),
             Ev::Reading(id) => self.with(id, |t| t.reading = true),
             Ev::Swept(n, _) if n != self.sweep => {}
             // An answer that comes late still means that it is done.
@@ -1331,6 +1349,7 @@ impl App {
                 while let Ok(c) = self.filters.try_recv() {
                     self.shields.install(c);
                 }
+                self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
             }
             Ev::Close if self.ending.is_some() || self.leaving && !self.parting.is_empty() => return,
             Ev::Close => {
@@ -1632,7 +1651,7 @@ impl App {
         self.next_id += 1;
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
-            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), shared: Rc::default(),
+            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
             pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
             group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, reading: false, popped: false,
         });
@@ -1766,6 +1785,10 @@ impl App {
             self.env_pending = true;
             self.start_engine();
         }
+    }
+
+    fn no_filters_yet(&self) -> bool {
+        self.state.block_ads && !self.shields.ready() && Instant::now() < self.filters_by
     }
 
     /// The port that the engine has to send everything through, if an account is linked.
@@ -2117,8 +2140,17 @@ impl App {
             if std::mem::replace(&mut t.shown, at.is_some()) != at.is_some() {
                 if at.is_none() {
                     t.left_at = Instant::now();
+                    t.refusals = (0, Instant::now());
                 }
                 l.show(at.is_some());
+            }
+        }
+        // A sign-in window may need the page that opened it, which can have gone to sleep behind it.
+        let openers: Vec<u32> = self.tabs.iter().filter(|t| t.shown).filter_map(|t| t.opener).collect();
+        for t in self.tabs.iter_mut().filter(|t| t.asleep && openers.contains(&t.id)) {
+            t.asleep = false;
+            if let Some(l) = t.live() {
+                l.wake();
             }
         }
     }
@@ -2184,15 +2216,31 @@ impl App {
     fn may_rest(&self, i: usize) -> bool {
         let t = &self.tabs[i];
         let Some(l) = t.live() else { return false };
-        !(t.shown || t.popped || t.loading && t.left_at.elapsed().as_secs() < 120 || t.shared.downloads.get() > 0 || l.playing_audio()
-            // It waits for the answer of a sign-in window.
-            || self.tabs.iter().any(|o| o.live().is_some() && (o.opener == Some(t.id) || t.opener == Some(o.id))))
+        !(t.shown || t.popped || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || t.shared.uploading() || l.playing_audio() && (!t.muted || self.may_call(t))
+            // It waits for the answer of a sign-in window, but not for ever.
+            || self.linked(i, Some(Duration::from_secs(600))))
+    }
+
+    /// Its site may use the camera or microphone, so it can be a call that the user only doesn't want to hear.
+    fn may_call(&self, t: &Tab) -> bool {
+        let site = address::origin(&t.url).unwrap_or_default();
+        // What a private tab was allowed isn't known here.
+        t.private || t.shared.calls.get() || self.state.permissions.iter().any(|p| p.allow && matches!(p.kind, 1 | 2)
+            && (site_name(&p.site) == site_name(&site) || address::host(&p.site).is_some_and(|h| t.shared.has_frame_of(&h))))
+    }
+
+    /// Whether the page and another open one belong together, as a site and its sign-in window do. `within`: only
+    /// if the window was opened that recently, or is on screen.
+    fn linked(&self, i: usize, within: Option<Duration>) -> bool {
+        let t = &self.tabs[i];
+        let recent = |o: &Tab| within.is_none_or(|w| o.shown || o.opened.elapsed() < w);
+        self.tabs.iter().any(|o| o.live().is_some() && (o.opener == Some(t.id) && recent(o) || t.opener == Some(o.id) && recent(t)))
     }
 
     /// The same for freeing its memory. What the user sees again when the window is restored stays.
     fn may_unload(&self, i: usize) -> bool {
         let t = &self.tabs[i];
-        self.may_rest(i) && !t.shared.typed.get() && !t.private && i != self.active && self.partner() != Some(t.id) && self.side_open != Some(t.id)
+        self.may_rest(i) && !self.linked(i, None) && !t.shared.sent_much() && !t.shared.typed.get() && !t.private && i != self.active && self.partner() != Some(t.id) && self.side_open != Some(t.id)
     }
 
     /// Frees a tab's memory, noting where the user was.
@@ -2213,8 +2261,29 @@ impl App {
 
     /// Background tabs are suspended first (no CPU, little memory), and unloaded later.
     fn rest_idle_tabs(&mut self) {
-        let (sleep, discard) = (self.state.sleep_secs, self.state.discard_secs);
+        let (mut sleep, mut discard) = (self.state.sleep_secs, self.state.discard_secs);
+        if self.minimized {
+            sleep = sleep.min(10); // the user is doing something else
+            // Background tabs give their memory back sooner as well, but not when the window is only away for a moment.
+            let sooner = (discard / 5).max(60).min(discard);
+            if self.tabs[self.active].left_at.elapsed().as_secs() >= sooner {
+                discard = sooner;
+            }
+        }
+        let openers: Vec<u32> = self.tabs.iter().filter(|t| t.shown).filter_map(|t| t.opener).collect();
         for i in 0..self.tabs.len() {
+            let t = &mut self.tabs[i];
+            t.asleep &= t.live().is_some_and(Live::suspended);
+            // Fell asleep just as its sign-in window was shown.
+            if t.asleep && openers.contains(&t.id) {
+                t.asleep = false;
+                t.live().iter().for_each(|l| l.wake());
+            }
+            // The small video window has a button of its own that closes it.
+            if let (true, false, Some(l)) = (self.tabs[i].popped, self.tabs[i].shown, self.tabs[i].live()) {
+                let id = self.tabs[i].id;
+                tools::still_out(&l.view, move |out| if !out { post(Ev::PoppedOut(id, false)) });
+            }
             // The front tab may sleep while the window is minimised, but is never unloaded.
             if !self.may_rest(i) {
                 continue;
@@ -2223,7 +2292,7 @@ impl App {
             let idle = t.left_at.elapsed().as_secs();
             if discard > 0 && idle >= discard && t.asleep && self.may_unload(i) {
                 self.put_away(i);
-            } else if let (true, false, Some(l)) = (sleep > 0 && idle >= sleep, t.asleep, t.live()) {
+            } else if let (true, false, Some(l)) = (sleep > 0 && idle >= sleep && Instant::now() >= t.refusals.1, t.asleep, t.live()) {
                 l.prepare_sleep(t.id);
             }
         }

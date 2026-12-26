@@ -1,7 +1,7 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
 use crate::{address, disguise, post, vault, security::{self, Guard, Window}, shields::{self, Shields, Verdict}, store::Permission, Cmd, Ev};
-use std::{cell::{Cell, RefCell}, path::Path, rc::Rc, time::Instant};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::Instant};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream};
@@ -14,6 +14,16 @@ pub struct Shared {
     /// Addresses of the windows this page was not allowed to open, oldest first.
     pub popups: RefCell<Vec<String>>,
     pub downloads: Cell<u32>,
+    /// What the page is sending that is more than a message: the address, and since when.
+    uploads: RefCell<Vec<(String, Instant)>>,
+    /// When one of those last ended. The next part of a large file may follow.
+    uploaded: Cell<Option<Instant>>,
+    /// When this document last began to send one, or to go to a page with a form that does.
+    sent: Cell<Option<Instant>>,
+    /// This document or a frame in it asked for the camera or microphone.
+    pub calls: Cell<bool>,
+    /// The end of uploads is being watched for, which only pages that send something need.
+    watching_uploads: Cell<bool>,
     /// The input watcher is installed, so pages may load.
     pub ready: Cell<bool>,
     /// Counts navigations, so a late reply about an old early script is recognised.
@@ -55,6 +65,8 @@ pub struct Shared {
     replaced_at: Cell<Option<Instant>>,
     /// An address the page changed to by itself, too soon after the last to go in the history at once.
     pub passed: RefCell<Option<String>>,
+    /// The hosts of the frames in this page, each with the early script that was added for it.
+    frames: RefCell<BTreeMap<String, String>>,
 }
 
 /// The page that opened a window.
@@ -252,9 +264,17 @@ pub fn attach(
                 Ok(())
             })))?;
         view.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new({
-            let shared = shared.clone();
-            move |_, args| {
+            let (shared, shields) = (shared.clone(), shields.clone());
+            move |view, args| {
                 if let Some(args) = args {
+                    if let (Some(names), Some(view)) = (names_in(&args), view) {
+                        // `shared.page` can be the next page already, while this one is still there.
+                        let page = Some(string(|p| args.Source(p))).filter(|s| address::host(s).is_some()).unwrap_or_else(|| shared.page.borrow().clone());
+                        if let Some(js) = shields.generic_script(&page, &page, &names) {
+                            run(&view, &js);
+                        }
+                        return Ok(());
+                    }
                     if let Some((user, pass)) = note_input(&shared, &args).filter(|_| !private) {
                         // The engine says which page sent it, so a page can't pass as another.
                         if let Some(origin) = address::origin(&string(|p| args.Source(p))) {
@@ -265,13 +285,24 @@ pub fn attach(
                 Ok(())
             }
         })), t)?;
+        view.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new({
+            let (shared, shields) = (shared.clone(), shields.clone());
+            move |view, args| {
+                if let (Some(view), Some(args)) = (view, args) {
+                    set_frame_script(&view, &string(|p| args.Uri(p)), &shared, &shields);
+                }
+                Ok(())
+            }
+        })), t)?;
         if let Ok(v4) = view.cast::<ICoreWebView2_4>() {
-            let shared = shared.clone();
+            let (shared, shields) = (shared.clone(), shields.clone());
             v4.add_FrameCreated(&FrameCreatedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let shared = shared.clone();
                 let mut token = 0i64;
-                args.Frame()?.cast::<ICoreWebView2Frame2>()?.add_WebMessageReceived(
+                let frame = args.Frame()?;
+                let _ = dress_frame(&frame, &shared, &shields);
+                frame.cast::<ICoreWebView2Frame2>()?.add_WebMessageReceived(
                     &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args {
                             note_input(&shared, &args); // sign-ins in frames are not saved
@@ -297,6 +328,9 @@ pub fn attach(
                 shared.touched.set(false);
                 shared.typed.set(false);
                 shared.document.set(shared.document.get().wrapping_add(1));
+                shared.uploads.borrow_mut().clear();
+                shared.sent.set(None);
+                shared.calls.set(false);
                 shared.popups.borrow_mut().clear();
                 if let Some(view) = view {
                     let page = shared.page.borrow();
@@ -307,19 +341,9 @@ pub fn attach(
                     // Scripts registered during a navigation can miss the page they were meant for,
                     // so these run again here. They do nothing if they are already in place.
                     run(&view, &watch);
-                    for js in [early_script(&page, &shields, &guard).map(|js| once(&js)), shields.page_script(&page)].into_iter().flatten() {
+                    for js in [early_script(&page, &shields, &guard).map(|js| once(&js)), shields.page_script(&page, &page, send_names())].into_iter().flatten() {
                         run(&view, &js);
                     }
-                }
-                Ok(())
-            }
-        })), t)?;
-
-        view.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&DOMContentLoadedEventHandler::create(Box::new({
-            let (shared, shields) = (shared.clone(), shields.clone());
-            move |view, _| {
-                if let Some(view) = view {
-                    hide_generic(&view, &shared, &shields);
                 }
                 Ok(())
             }
@@ -338,7 +362,11 @@ pub fn attach(
                     }
                     // A cancelled navigation (such as a download) leaves the old page in place.
                     *shared.page.borrow_mut() = string(|p| view.Source(p));
-                    hide_generic(&view, &shared, &shields);
+                    // Does nothing if it is in place already. It isn't if the filters have only just loaded.
+                    let page = shared.page.borrow();
+                    if let Some(js) = shields.page_script(&page, &page, send_names()) {
+                        run(&view, &js);
+                    }
                 }
                 post(Ev::Loading(id, false));
                 if shared.closing.take() {
@@ -407,6 +435,9 @@ pub fn attach(
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                 args.PermissionKind(&mut kind)?;
+                if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA {
+                    touched.calls.set(true);
+                }
                 if guard.refused.borrow().contains(&kind.0) {
                     args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
                     if let Ok(a) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
@@ -544,7 +575,7 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
             Err(_) => view.AddWebResourceRequestedFilter(&every, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
         let env = env.clone();
-        view.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        view.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(Box::new(move |view, args| {
             let Some(args) = args else { return Ok(()) };
             let url = string(|p| args.Request().and_then(|r| r.Uri(p)));
             // Asks sites not to sell or share data. Some places require them to respect it.
@@ -555,6 +586,9 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
                 return args.SetResponse(&env.CreateWebResourceResponse(None, 403, &HSTRING::from("Replaced"), &HSTRING::new())?);
             }
             let page = shared.page.borrow();
+            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && args.Request().is_ok_and(|r| sends_much(&r)) {
+                shared.sent.set(Some(Instant::now()));
+            }
             let kind = match context {
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => {
                     if address::without_fragment(&page) == address::without_fragment(&url) { // the page itself
@@ -581,8 +615,24 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
                 | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE => "xmlhttprequest",
                 _ => "other",
             };
-            let response = match shields.check(&url, &shared.owner(&page), kind) {
-                Verdict::Allow => return Ok(()),
+            let owner = shared.owner(&page);
+            // The lists go by the document that asks. That is a frame if the request says it comes from one.
+            let asker = string(|p| args.Request().and_then(|r| r.Headers()).and_then(|h| h.GetHeader(w!("Referer"), p)));
+            let from = if address::host(&asker).is_some_and(|h| shared.frames.borrow().contains_key(&h)) { &asker } else { &owner };
+            let method = string(|p| args.Request().and_then(|r| r.Method(p)));
+            let response = match shields.check_from(&url, &owner, from, kind, &method) {
+                Verdict::Allow => {
+                    if let (true, Some(view)) = (kind == "xmlhttprequest" && args.Request().is_ok_and(|r| sends_much(&r)), view) {
+                        note_upload(&view, &shared, url);
+                    }
+                    return Ok(());
+                }
+                Verdict::Block if kind == "subdocument" => {
+                    if let Some(view) = view {
+                        run(&view, &shields::collapse_script(&url));
+                    }
+                    env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?
+                }
                 Verdict::Block => env.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked"), &HSTRING::new())?,
                 Verdict::Replace(mime, body) => {
                     let headers = format!("Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *");
@@ -600,6 +650,60 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
         None => live.navigate(url),
     }
     Ok(())
+}
+
+/// Whether a request carries a file or something else that takes a while to send.
+fn sends_much(request: &ICoreWebView2WebResourceRequest) -> bool {
+    unsafe {
+        if !matches!(string(|p| request.Method(p)).as_str(), "POST" | "PUT" | "PATCH") {
+            return false;
+        }
+        let mut about = STATSTG::default();
+        // A body whose size the engine can't tell is taken for a file.
+        request.Content().is_ok_and(|c| c.Stat(&mut about, STATFLAG_NONAME).is_err() || about.cbSize >= 128 * 1024)
+    }
+}
+
+fn note_upload(view: &ICoreWebView2, shared: &Rc<Shared>, url: String) {
+    shared.sent.set(Some(Instant::now()));
+    if shared.watching_uploads.replace(true) {
+        return shared.uploads.borrow_mut().push((url, Instant::now()));
+    }
+    // The end of this first one isn't told, as nobody listened when it started. The engine goes on sending it even
+    // while the page sleeps, so this is for what the page does after it.
+    shared.uploaded.set(Some(Instant::now() + std::time::Duration::from_secs(45)));
+    let shared = shared.clone();
+    let mut token = 0i64;
+    let _ = view.cast::<ICoreWebView2_2>().and_then(|v| unsafe {
+        v.add_WebResourceResponseReceived(&WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+            let mut uploads = shared.uploads.borrow_mut();
+            if let (false, Some(args)) = (uploads.is_empty(), args) {
+                let url = string(|p| args.Request().and_then(|r| r.Uri(p)));
+                if let Some(i) = uploads.iter().position(|u| u.0 == url) {
+                    uploads.remove(i);
+                    shared.uploaded.set(Some(Instant::now()));
+                }
+            }
+            Ok(())
+        })), &mut token)
+    });
+}
+
+impl Shared {
+    /// It began to send a file not long ago. The end isn't always told, so this lasts longer than `uploading`.
+    pub fn sent_much(&self) -> bool {
+        self.sent.get().is_some_and(|t| t.elapsed().as_secs() < 1800)
+    }
+
+    /// Whether a site has a frame in this page.
+    pub fn has_frame_of(&self, host: &str) -> bool {
+        self.frames.borrow().contains_key(host)
+    }
+
+    /// The page is sending a file, or was a moment ago. One that never gets an answer counts for half an hour.
+    pub fn uploading(&self) -> bool {
+        self.uploads.borrow().iter().any(|u| u.1.elapsed().as_secs() < 1800) || self.uploaded.get().is_some_and(|t| t.elapsed().as_secs() < 15)
+    }
 }
 
 /// Stops a window from going on to an ad, and closes it. That is looked at until its first page arrives, redirects included.
@@ -725,7 +829,10 @@ fn check_attempt(id: u32, args: &ICoreWebView2NavigationCompletedEventArgs, ok: 
 fn once(js: &str) -> String {
     use std::hash::{BuildHasher, RandomState};
     static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
-    let name = format!("_{:x}", KEY.get_or_init(RandomState::new).hash_one(js));
+    // The engine gives the scriptlets of a site in another order each time, which doesn't make it another script.
+    let mut lines: Vec<&str> = js.lines().collect();
+    lines.sort_unstable();
+    let name = format!("_{:x}", KEY.get_or_init(RandomState::new).hash_one(lines));
     format!("if(!window.{name}){{Object.defineProperty(window,'{name}',{{value:1}});{js}}}")
 }
 
@@ -778,9 +885,9 @@ fn early_script(page: &str, shields: &Shields, guard: &Guard) -> Option<String> 
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ads = shields.early_script(page);
     if !guard.disguise.get() || !shields.wanted_on(page) {
-        return ads;
+        return ads.map(|js| js.to_string());
     }
-    Some(disguise::script(*SEED.get_or_init(|| RandomState::new().hash_one(3))) + ";" + &ads.unwrap_or_default())
+    Some(disguise::script(*SEED.get_or_init(|| RandomState::new().hash_one(3))) + ";" + ads.as_deref().unwrap_or_default())
 }
 
 /// Swaps in the ad-disarming script for the site being opened. Running it once the page has
@@ -788,17 +895,29 @@ fn early_script(page: &str, shields: &Shields, guard: &Guard) -> Option<String> 
 fn set_early_script(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shields>, guard: &Guard) {
     let number = shared.navigation.get().wrapping_add(1);
     shared.navigation.set(number);
-    let old = shared.early_script.take();
+    let old = [shared.early_script.take()].into_iter().chain(shared.frames.take().into_values());
     unsafe {
-        if !old.is_empty() {
+        for old in old.filter(|s| !s.is_empty()) {
             let _ = view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old));
         }
-        let Some(js) = early_script(&shared.page.borrow(), shields, guard) else { return };
-        let (again, shared) = (view.clone(), shared.clone());
-        let _ = view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(once(&js)),
+    }
+    let page = shared.page.borrow();
+    let js = [early_script(&page, shields, guard).map(|js| once(&js)), shields.policy(&page, &page)].into_iter().flatten().collect::<Vec<_>>().join(";");
+    if js.is_empty() {
+        return;
+    }
+    register(view, shared, &js, |shared, script| *shared.early_script.borrow_mut() = script);
+}
+
+/// Has a script run at the start of every new document, until the next navigation at most. `keep` notes its number.
+fn register(view: &ICoreWebView2, shared: &Rc<Shared>, js: &str, keep: impl FnOnce(&Shared, String) + 'static) {
+    let number = shared.navigation.get();
+    let (again, shared) = (view.clone(), shared.clone());
+    unsafe {
+        let _ = view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js),
             &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, script| {
                 if shared.navigation.get() == number {
-                    *shared.early_script.borrow_mut() = script;
+                    keep(&shared, script);
                 } else {
                     let _ = again.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(script));
                 }
@@ -813,19 +932,106 @@ pub fn run(view: &ICoreWebView2, js: &str) {
     }
 }
 
-fn hide_generic(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shields>) {
-    let page = shared.page.borrow().clone();
-    if !shields.ready() || !shields.enabled_for(&page) {
+/// How a page script sends the names it found, as JavaScript.
+fn send_names() -> &'static str {
+    static JS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    // Strict, or what this calls could read its source, and the key in it. That key is good for nothing else.
+    JS.get_or_init(|| format!("(w=>{{'use strict';const p=w&&w.postMessage.bind(w);return n=>{{if(p&&typeof n==='string')p('{}'+n)}}}})(window.chrome?.webview)", names_key()))
+}
+
+/// Marks reports of class names. Not `input_key`: a report is made while the page's own code can interfere.
+fn names_key() -> &'static str {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| format!("{:016x}{:016x}", RandomState::new().hash_one(5), RandomState::new().hash_one(6)))
+}
+
+fn names_in(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<String> {
+    let text = string(|p| unsafe { args.TryGetWebMessageAsString(p) });
+    text.strip_prefix(names_key()).filter(|n| n.len() < 1_000_000).map(str::to_string)
+}
+
+/// Has the ad-disarming script for a frame from another host ready before the frame's own scripts run.
+/// It stays until the tab goes to another page.
+fn set_frame_script(view: &ICoreWebView2, url: &str, shared: &Rc<Shared>, shields: &Shields) {
+    let Some(host) = address::host(url) else { return };
+    let page = shared.owner(&shared.page.borrow());
+    // More than any real page has, so that one can't fill the memory.
+    if address::host(&page).as_ref() == Some(&host) || shared.frames.borrow().contains_key(&host) || shared.frames.borrow().len() >= 100 {
         return;
     }
-    let (again, shields) = (view.clone(), shields.clone());
+    shared.frames.borrow_mut().insert(host.clone(), String::new());
+    if let Some(js) = frame_early_script(url, &page, shields) {
+        register(view, shared, &js, move |shared, script| { shared.frames.borrow_mut().insert(host, script); });
+    }
+}
+
+/// Runs once in the frame's own document, and leaves no trace in others.
+fn frame_early_script(url: &str, page: &str, shields: &Shields) -> Option<String> {
+    let host = serde_json::to_string(&address::host(url)?).ok()?;
+    let ads = shields.frame_early_script(url, page).map(|js| format!("if(location.hostname==={host}){{{}}}", once(&js)));
+    let all: Vec<_> = [ads, shields.policy(url, page)].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join(";"))
+}
+
+/// Hides the ads in a frame, and in the frames within it.
+fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shields>) -> Result<()> {
+    let mut token = 0i64;
+    let t = &mut token;
+    let url = Rc::new(RefCell::new(String::new()));
     unsafe {
-        let _ = view.ExecuteScript(&HSTRING::from(shields::COLLECT), &ExecuteScriptCompletedHandler::create(Box::new(move |_, names| {
-            if let Some(js) = shields.generic_script(&page, &names) {
-                run(&again, &js);
+        let two: ICoreWebView2Frame2 = frame.cast()?;
+        two.add_NavigationStarting(&FrameNavigationStartingEventHandler::create(Box::new({
+            let url = url.clone();
+            move |_, args| {
+                *url.borrow_mut() = args.map(|a| string(|p| a.Uri(p))).unwrap_or_default();
+                Ok(())
             }
-            Ok(())
-        })));
+        })), t)?;
+        two.add_ContentLoading(&FrameContentLoadingEventHandler::create(Box::new({
+            let (url, shared, shields) = (url.clone(), shared.clone(), shields.clone());
+            move |frame, _| {
+                let (Some(frame), url) = (frame, url.borrow()) else { return Ok(()) };
+                let page = shared.owner(&shared.page.borrow());
+                if matches!(shields.check_from(&url, &page, &page, "subdocument", "GET"), Verdict::Allow) {
+                    let frame: ICoreWebView2Frame2 = frame.cast()?;
+                    for js in [frame_early_script(&url, &page, &shields), shields.page_script(&url, &page, send_names())].into_iter().flatten() {
+                        run_in_frame(&frame, &js);
+                    }
+                }
+                Ok(())
+            }
+        })), t)?;
+        two.add_WebMessageReceived(&FrameWebMessageReceivedEventHandler::create(Box::new({
+            let (shared, shields) = (shared.clone(), shields.clone());
+            move |frame, args| {
+                let (Some(frame), Some(args)) = (frame, args) else { return Ok(()) };
+                if let Some(names) = names_in(&args) {
+                    if let Some(js) = shields.generic_script(
+                        &Some(string(|p| args.Source(p))).filter(|s| address::host(s).is_some()).unwrap_or_else(|| url.borrow().clone()),
+                        &shared.owner(&shared.page.borrow()), &names) {
+                        run_in_frame(&frame.cast()?, &js);
+                    }
+                }
+                Ok(())
+            }
+        })), t)?;
+        if let Ok(seven) = frame.cast::<ICoreWebView2Frame7>() {
+            let (shared, shields) = (shared.clone(), shields.clone());
+            seven.add_FrameCreated(&FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let _ = dress_frame(&args.Frame()?, &shared, &shields);
+                }
+                Ok(())
+            })), t)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_in_frame(frame: &ICoreWebView2Frame2, js: &str) {
+    unsafe {
+        let _ = frame.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
     }
 }
 
@@ -899,13 +1105,22 @@ impl Live {
         }
     }
 
-    /// Notes where the user was (scroll position and history), then posts `Ev::Sleep`.
+    /// Notes where the user was (scroll position and history), then posts `Ev::Sleep`. The engine pauses what
+    /// a page plays when it sleeps, and leaves it so: what was playing goes on after it, such as a muted video.
     pub fn prepare_sleep(&self, id: u32) {
+        // Taken back soon, in case the page doesn't sleep after all. Its timers stand still while it does.
+        const RESUME_MEDIA: &str = "try{const m=[...document.querySelectorAll('video,audio')].filter(e=>!e.paused&&!e.ended);\
+            if(m.length){const f=()=>m.forEach(e=>{if(e.paused&&e.isConnected)e.play().catch(()=>{})});\
+            document.addEventListener('resume',f,{once:true});setTimeout(()=>document.removeEventListener('resume',f),3000)}}catch{}";
         let view = self.view.clone();
         unsafe {
-            let _ = self.view.ExecuteScript(&HSTRING::from("(()=>{let o={};try{const s={...sessionStorage};if(JSON.stringify(s).length<2e6)o=s}catch{}return[Math.round(scrollY),o,location.origin]})()"),
+            let _ = self.view.ExecuteScript(&HSTRING::from(format!("(()=>{{let o={{}};try{{const s={{...sessionStorage}};if(JSON.stringify(s).length<2e6)o=s}}catch{{}}{RESUME_MEDIA}return[Math.round(scrollY),o,location.origin,{}]}})()", crate::tools::STILL_OUT)),
                 &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
                     let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+                    if answer[3] == true { // the page popped a video out by itself
+                        post(Ev::PoppedOut(id, true));
+                        return Ok(());
+                    }
                     let scroll = answer[0].as_i64().unwrap_or(0);
                     let stored = answer.get_mut(1).map(serde_json::Value::take).unwrap_or_default();
                     let packed = RefCell::new(crate::signin::pack(answer[2].as_str().unwrap_or_default(), stored));
@@ -939,6 +1154,17 @@ impl Live {
                     Ok(())
                 })));
             }
+        }
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.view.cast::<ICoreWebView2_3>().is_ok_and(|v| unsafe { flag(|b| v.IsSuspended(b)) })
+    }
+
+    /// Lets a page that sleeps go on, though nobody sees it.
+    pub fn wake(&self) {
+        if let Ok(v) = self.view.cast::<ICoreWebView2_3>() {
+            unsafe { let _ = v.Resume(); }
         }
     }
 

@@ -364,9 +364,14 @@ impl App {
     // Blocking
 
     pub(super) fn reload_filters(&mut self) {
+        self.load_filters(true);
+    }
+
+    /// `changed` if the user changed the lists just now, and not only time has passed.
+    fn load_filters(&mut self, changed: bool) {
         let target = self.hwnd.0 as isize;
         let proxy = self.proxy().filter(|p| p.1).map(|p| p.0);
-        shields::load_in_background(&self.dir, self.state.lists.clone(), proxy, true, self.filters_to.clone(), move || unsafe {
+        shields::load_in_background(&self.dir, self.state.lists.clone(), proxy, changed, self.filters_to.clone(), move || unsafe {
             let _ = PostMessageW(Some(HWND(target as _)), WM_FILTERS, WPARAM(0), LPARAM(0));
         });
     }
@@ -407,6 +412,16 @@ impl App {
 
     /// Small things that are checked now and then.
     pub(super) fn look_after(&mut self) {
+        // Ember may stay open for weeks, and YouTube's ads change within days.
+        if Instant::now() >= self.lists_at {
+            self.lists_at = Instant::now() + Duration::from_secs(3600);
+            if shields::outdated(&self.dir, &self.state.lists) {
+                self.load_filters(false);
+            }
+        }
+        if !self.held.is_empty() && self.sweeping.is_none() && self.putting_back.is_none() {
+            self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
+        }
         if Instant::now() >= self.update_at {
             self.check_update(false);
         }
@@ -1174,12 +1189,21 @@ impl App {
                 self.set_group(new, group);
                 self.command(Cmd::Activate(new));
             },
-            Cmd::Mute(id) => self.with(id, |t| {
+            Cmd::Mute(id) => {
+                self.fetch_permissions(); // for `may_call`
+                self.with(id, |t| {
                 t.muted = !t.muted;
                 if let Some(l) = t.live() {
                     tools::mute(&l.view, t.muted);
+                    // It may have been put to sleep only because nobody heard it.
+                    if t.asleep && !t.muted {
+                        l.wake();
+                        t.asleep = false;
+                        t.left_at = Instant::now();
+                    }
                 }
-            }),
+                });
+            }
             Cmd::Split(id) => {
                 let active = self.tabs[self.active].id;
                 if id == active {
@@ -1469,7 +1493,7 @@ impl App {
             }
             Cmd::PopOut => if let Some(l) = self.tabs[self.active].live() {
                 let id = self.tabs[self.active].id;
-                tools::pop_out(&l.view, move |ok| post(if ok { Ev::PoppedOut(id) } else { Ev::Tell("There is no video on this page that can be popped out.") }));
+                tools::pop_out(&l.view, move |out| post(match out { Some(out) => Ev::PoppedOut(id, out), None => Ev::Tell("There is no video on this page that can be popped out.") }));
             },
             Cmd::Screenshot(whole) => if let Some(l) = self.tabs[self.active].live() {
                 let name = title(&self.tabs[self.active]);

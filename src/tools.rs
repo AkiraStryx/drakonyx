@@ -262,12 +262,28 @@ fn dib(png: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Shows the page's main video in a small window above everything else, or puts it back.
-pub fn pop_out(view: &ICoreWebView2, done: impl Fn(bool) + 'static) {
+/// Shows the page's main video in a small window above everything else, or puts it back. Tells whether it is
+/// out there now, or None if there is no such video.
+pub fn pop_out(view: &ICoreWebView2, done: impl Fn(Option<bool>) + 'static) {
     // Pages may only do this right after a click, which the user's click in Ember stands in for.
     ask(view, "Runtime.evaluate", json!({ "expression": POP_OUT, "userGesture": true, "awaitPromise": true, "returnByValue": true }),
+        move |a| done(a.ok().and_then(|v| match &v["result"]["value"] {
+            v if v == true => Some(true),
+            v if v == "back" => Some(false),
+            _ => None,
+        })));
+}
+
+/// Whether a video of the page is still in the small window. Frames of other sites can't be asked, nor popped out.
+pub fn still_out(view: &ICoreWebView2, done: impl Fn(bool) + 'static) {
+    ask(view, "Runtime.evaluate", json!({ "expression": STILL_OUT, "returnByValue": true }),
         move |a| done(a.is_ok_and(|v| v["result"]["value"] == true)));
 }
+
+/// Looks where `POP_OUT` does, in frames inside shadow roots as well.
+pub const STILL_OUT: &str = "(()=>{const f=r=>!!r.pictureInPictureElement||[...r.querySelectorAll('*')].some(e=>{\
+if(e.shadowRoot&&f(e.shadowRoot))return true;if(e.localName!=='iframe'&&e.localName!=='frame')return false;\
+try{return!!e.contentDocument&&f(e.contentDocument)}catch{return false}});return f(document)})()";
 
 const POP_OUT: &str = r##"(async()=>{try{
 const videos=[],pages=[];
@@ -278,7 +294,7 @@ const look=(root,seen)=>{for(const e of root.querySelectorAll('*')){
   if(e.localName==='iframe'||e.localName==='frame'){let d=null;try{d=e.contentDocument}catch{}
     if(d){const r=e.getBoundingClientRect();pages.push(d);look(d,seen&&r.width>0&&r.height>0)}}}};
 pages.push(document);look(document,true);
-for(const d of pages)if(d.pictureInPictureElement){await d.exitPictureInPicture();return true}
+for(const d of pages)if(d.pictureInPictureElement){await d.exitPictureInPicture();return"back"}
 const best=videos.map(([v,seen])=>{const r=v.getBoundingClientRect();
   return{v,on:!v.paused&&!v.ended&&v.readyState>1,size:seen?r.width*r.height:0}})
   .filter(x=>x.v.readyState>0&&x.v.videoWidth>0).sort((a,b)=>b.on-a.on||b.size-a.size)[0];

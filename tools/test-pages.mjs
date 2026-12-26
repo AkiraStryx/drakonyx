@@ -165,7 +165,7 @@ try {
   for (const [play, want] of [[['small'], 'small'], [['small', 'inside'], 'inside'], [[], 'big'], [['big', 'small', 'inside'], 'big']]) {
     await go('/videos'); await run(setup(play));
     const first = await pop(), second = await pop(), log = await run('log.join()');
-    check(`pops out ${want} and puts it back`, first && second && log === want + ',left', { first, second, log });
+    check(`pops out ${want} and puts it back`, first === true && second === 'back' && log === want + ',left', { first, second, log });
   }
   await go('/form'); check('nothing to pop out', await pop() === false);
 } catch (e) { check('ran to the end', false, String(e.stack || e)); }

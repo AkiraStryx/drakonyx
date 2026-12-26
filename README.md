@@ -5,7 +5,7 @@ A small web browser for Windows, written in Rust, with built-in ad and tracker b
 ![A new tab in Ember](new-tab-preview.png)
 
 - **Interface, tabs and blocking:** Rust and native Win32. The toolbar and new-tab page use no web engine.
-- **Ad blocking:** Brave's open-source [`adblock`](https://github.com/brave/adblock-rust) engine, with EasyList, EasyPrivacy, uBlock and Brave lists, refreshed when Ember starts if they are more than 4 days old. They come from easylist.to and GitHub.
+- **Ad blocking:** Brave's open-source [`adblock`](https://github.com/brave/adblock-rust) engine, with EasyList, EasyPrivacy, uBlock and Brave lists. Ember looks hourly whether one is due: most after 4 days, uBlock's quick fixes after 8 hours. They come from easylist.to and GitHub.
 - **Web pages:** Microsoft WebView2 (Chromium), which is part of Windows 11 and updated automatically by Microsoft.
 
 ## Install
@@ -35,9 +35,9 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 - A background tab is suspended after 30 seconds, which stops its CPU use, and unloaded after 5 minutes, which frees its memory. Change the time under "Free memory from idle tabs" in the menu.
 - An unloaded tab reloads when you click it, at the same scroll position and with its Back and Forward history.
 - Emptying a tab doesn't sign you out: Ember keeps the site's session cookies and what it stored for that tab, and puts both back. If tabs are reopened at the next start, session cookies are kept until then in `signin.dat`, encrypted by Windows for your account. They are never kept for private tabs, and clearing browsing data deletes them.
-- While the window is minimised, the front tab is suspended too.
+- While the window is minimised, the front tab is suspended too, and all of it goes sooner: pages after 10 seconds, and the memory of background tabs after a minute.
 - The animated logo on new tabs is drawn without the web engine. It moves only while Ember is the program in use, and rests after 2 minutes without a key or the mouse. It stays still if Windows' "Animation effects" setting is off.
-- Tabs that are playing sound or downloading are left alone. Tabs you have typed in, and private tabs, are never unloaded.
+- Tabs that are playing sound, sending a file or downloading are left alone. A tab you muted may sleep, unless it can be a call. Tabs you have typed in, and private tabs, are never unloaded.
 - Restored tabs load only when you open them. Blank tabs use no engine at all.
 - Tabs on the same site share a process.
 
@@ -77,7 +77,7 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 
 ## Security
 
-- **Block lists** adds lists for cookie notices, annoyances, malware and other languages, any list by its address, or your own rules. They block parts of pages, and a page that is on a list itself is replaced by a warning, which you can click through. SmartScreen also checks for bad sites. Not everything is caught: connections of the WebSocket kind, ads that a page adds late, and trackers disguised as part of the site can get through.
+- **Block lists** adds lists for cookie notices, annoyances, malware and other languages, any list by its address, or your own rules. They block parts of pages, and a page that is on a list itself is replaced by a warning, which you can click through. SmartScreen also checks for bad sites. Not everything is caught: connections of the WebSocket kind, "sponsored" articles, and trackers disguised as part of the site can get through.
 - **Hide this PC from fingerprinting** gives sites slightly changed answers about graphics, sound and hardware. It makes tracking harder, not impossible, and background scripts of a page still see the real values. Turning the shield off for a site turns it off there.
 - **Clear browsing data on exit** deletes cookies, site data, cached files and history. Bookmarks, passwords and open tabs stay.
 
