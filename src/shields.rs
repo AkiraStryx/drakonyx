@@ -96,17 +96,17 @@ pub struct Shields {
 /// Compiled filters, built on a worker thread.
 pub struct Compiled {
     rules: Vec<u8>,
+    /// The rules' hash, made on the worker thread: it takes longer than all the rest of installing them.
+    print: u128,
     resources: Vec<Resource>,
 }
 
 impl Shields {
     pub fn install(&self, c: Compiled) {
         // A list that can't be reached has the others looked at again and again.
-        let print = hash(&c.rules);
-        if self.ready() && self.installed.replace(print) == print {
+        if self.installed.replace(c.print) == c.print && self.ready() {
             return;
         }
-        self.installed.set(print);
         let mut engine = Engine::default();
         if engine.deserialize(&c.rules).is_ok() {
             engine.use_resources(c.resources);
@@ -462,23 +462,25 @@ fn load(dir: &Path, lists: &[List], again: bool, fetch: Fetch, send: &dyn Fn(Com
     }
     let _ = fs::create_dir_all(dir);
     tidy(dir, lists);
-    let send = |rules| send(Compiled { rules, resources: read_resources(dir) });
+    let send = |rules, print| send(Compiled { rules, print, resources: read_resources(dir) });
     let engine = dir.join("engine.dat");
     let saved = fs::read(&engine).ok().filter(|r| Engine::default().deserialize(r).is_ok());
-    let current = saved.as_ref().is_some_and(|r| fs::read_to_string(dir.join("engine.key")).is_ok_and(|k| k == key(dir, lists, r)));
+    let print = saved.as_ref().map(|r| hash(r));
+    let current = print.is_some_and(|p| fs::read_to_string(dir.join("engine.key")).is_ok_and(|k| k == key(dir, lists, p)));
     // Even outdated filters are better than none while the browser starts.
-    if let Some(rules) = saved.filter(|_| !again) {
-        send(rules);
+    if let Some((rules, print)) = saved.zip(print).filter(|_| !again) {
+        send(rules, print);
     }
     // Compiles before anything is downloaded, so a removed list or a new rule doesn't have to wait for that.
     let build = || {
         let print = fingerprint(dir, lists);
         let Some(rules) = compile(dir, lists).filter(|_| !stop()) else { return };
         // The key names this exact engine, so after a crash between the two it doesn't fit and all is done again.
+        let made = hash(&rules);
         if write_atomic(&engine, &rules).is_ok() {
-            let _ = write_atomic(&dir.join("engine.key"), format!("{print:x} {:x}", hash(&rules)).as_bytes());
+            let _ = write_atomic(&dir.join("engine.key"), format!("{print:x} {made:x}").as_bytes());
         }
-        send(rules);
+        send(rules, made);
     };
     if again || !current {
         build();
@@ -548,8 +550,8 @@ fn fingerprint(dir: &Path, lists: &[List]) -> u128 {
     hash(&all)
 }
 
-fn key(dir: &Path, lists: &[List], engine: &[u8]) -> String {
-    format!("{:x} {:x}", fingerprint(dir, lists), hash(engine))
+fn key(dir: &Path, lists: &[List], engine: u128) -> String {
+    format!("{:x} {engine:x}", fingerprint(dir, lists))
 }
 
 /// Whether a download is what was asked for, and not the page of a hotel's Wi-Fi or an error message.
@@ -778,10 +780,14 @@ fn download(jobs: &[(String, PathBuf)], proxy: Option<u16>, stop: &dyn Fn() -> b
 mod tests {
     use super::*;
 
+    fn compiled(rules: Vec<u8>, resources: Vec<Resource>) -> Compiled {
+        Compiled { print: hash(&rules), rules, resources }
+    }
+
     fn shields(rules: &str) -> Shields {
         let s = Shields::default();
         let rules = Engine::new_with_list_text(rules).serialize();
-        s.install(Compiled { rules, resources: vec![] });
+        s.install(compiled(rules, vec![]));
         s
     }
 
@@ -905,7 +911,7 @@ mod tests {
         set.add_filter_list("news.test##+js(set, ads.on, false)\nnews.test##+js(trusted-rpfr, a, b)\n\
             ||ads.test/a.js$script,redirect=noopjs".to_string(), trusted);
         let s = Shields::default();
-        s.install(Compiled { rules: Engine::new_with_filter_set(set).serialize(), resources: read_resources(Path::new("none")) });
+        s.install(compiled(Engine::new_with_filter_set(set).serialize(), read_resources(Path::new("none"))));
         let js = s.early_script("https://news.test/").unwrap();
         assert!(js.contains(r#"setConstant("ads.on", "false")"#) && js.contains("function safeSelf"), "{js}");
         assert!(js.contains("trustedReplaceFetchResponse("));
@@ -1098,6 +1104,26 @@ mod tests {
         }
     }
 
+    /// EMBER_FILTERS=folder cargo test --release -- --ignored --nocapture time_of_loading
+    #[test]
+    #[ignore]
+    fn time_of_loading() {
+        let dir = PathBuf::from(std::env::var("EMBER_FILTERS").unwrap());
+        for _ in 0..4 {
+            let t = std::time::Instant::now();
+            let mut last = 0.0;
+            let mut lap = |what: &str| { let now = t.elapsed().as_secs_f64() * 1000.0; print!("{what} {:.1}  ", now - last); last = now; };
+            let rules = fs::read(dir.join("engine.dat")).unwrap(); lap("read");
+            let mut e = Engine::default(); e.deserialize(&rules).unwrap(); lap("deserialize");
+            std::hint::black_box(hash(&rules)); lap("hash");
+            std::hint::black_box(ring::digest::digest(&ring::digest::SHA256, &rules)); lap("sha256");
+            let r = read_resources(&dir); lap("resources");
+            e.use_resources(r); lap("use_resources");
+            std::hint::black_box(fingerprint(&dir, &all_lists(&[]))); lap("fingerprint");
+            drop(e); lap("drop"); println!();
+        }
+    }
+
     #[test]
     fn the_newest_load_wins() {
         static TURNS: Turns = Turns::new();
@@ -1219,7 +1245,7 @@ mod tests {
         set.add_filter_list(rules + "news.test##.promo", ParseOptions::default());
         let s = Shields::default();
         let rules = Engine::new_with_filter_set(set).serialize();
-        s.install(Compiled { rules: rules.clone(), resources: read_resources(Path::new("none")) });
+        s.install(compiled(rules.clone(), read_resources(Path::new("none"))));
         let first = s.early_script("https://player.test/a").unwrap();
         for n in 0..5 {
             assert_eq!(s.early_script(&format!("https://player.test/{n}")).unwrap(), first);
@@ -1233,7 +1259,7 @@ mod tests {
         assert!(s.frame_early_script("https://player.test/", PAGE).is_none());
         // Newer filters replace what was kept.
         s.off.borrow_mut().clear();
-        s.install(Compiled { rules: Engine::new_with_list_text("player.test##.x").serialize(), resources: vec![] });
+        s.install(compiled(Engine::new_with_list_text("player.test##.x").serialize(), vec![]));
         assert!(s.early_script("https://player.test/").is_none());
     }
 

@@ -28,7 +28,7 @@ const FLY: f32 = 1.5;
 const SPIN: f32 = 3.5;
 const LOOP: f32 = HOLD + FLY + SPIN + FLY;
 /// Nobody is looking after this many milliseconds without a key or the mouse.
-const AWAY: u32 = 120_000;
+const AWAY: u32 = 30_000;
 
 /// The flame of Ember's icon: the outside, then the bright inside. A start, then curves.
 const OUTSIDE: &[[f32; 2]] = &[[136., 8.], [150., 80.], [224., 105.], [224., 165.], [224., 220.], [178., 248.], [128., 248.], [75., 248.], [33., 215.], [33., 160.],
