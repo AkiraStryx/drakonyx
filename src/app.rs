@@ -1,8 +1,10 @@
 //! The window, the tabs and the rules for putting idle tabs to sleep.
 
+mod addons;
 mod extras;
 mod forgetting;
 mod page;
+mod plugins;
 mod settings;
 
 use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};

@@ -8,6 +8,7 @@ mod chromium;
 mod detour;
 mod dialog;
 mod dust;
+mod extensions;
 mod forget;
 mod glyphs;
 mod history;

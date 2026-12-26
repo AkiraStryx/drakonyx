@@ -106,6 +106,7 @@ pub struct State {
     pub ram_limit: u64,
     pub cpu_limit: u32,
     pub net_limit: u64,
+    pub extensions: Vec<crate::extensions::Extension>,
     /// Addresses of block lists the user added.
     pub lists: Vec<String>,
     /// Make this PC harder to recognise from its graphics, sound and hardware.
@@ -162,7 +163,7 @@ impl Default for State {
             ram_limit: 0,
             cpu_limit: 0,
             net_limit: 0,
-            lists: vec![],
+            extensions: vec![], lists: vec![],
             disguise: false,
             clear_on_exit: false,
             offer_passwords: true,
