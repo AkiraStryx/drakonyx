@@ -517,7 +517,7 @@ struct Carry {
 /// In a mouse message: the left button is down.
 const MK_LBUTTON: usize = 1;
 /// Runs while something is dragged, for a mouse that rests and a column that scrolls.
-const CARRY_TIMER: usize = 77;
+const CARRY_TIMER: usize = 80;
 
 /// The mouse is at (x, y), with a tab or group under the pressed button.
 fn carry(hwnd: HWND, (x, y): (i32, i32)) {
@@ -3387,6 +3387,13 @@ mod tests {
         assert_eq!(after(2, 1), "abwxc");
         assert_eq!(site_name("https://a.com:443"), "a.com");
         assert_eq!(site_name("http://a.com:80"), "http://a.com:80");
+    }
+
+    #[test]
+    fn timers_have_their_own_numbers() {
+        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER];
+        all.sort();
+        assert!(all.windows(2).all(|t| t[0] != t[1]), "{all:?}");
     }
 
     #[test]
