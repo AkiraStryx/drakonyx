@@ -71,6 +71,7 @@ fn warning(may: &[&String]) -> &'static str {
 }
 
 const HELD: &str = "Off while the VPN is on";
+const BROKEN: &str = "It doesn't work in Ember: the web engine refused it";
 
 /// Whether this is a PNG of a sensible size. Its maker could have put anything there, so little of it reaches Windows' decoders.
 fn is_picture(data: &[u8]) -> bool {
@@ -158,11 +159,20 @@ impl App {
         let t = &self.tabs[self.active];
         self.addons.offered = if t.live().is_some() { extensions::offered(&t.url) } else { None };
         let all = &self.state.extensions;
+        let shown = |i: usize| self.extension_button(&all[i].id).filter(|_| !self.held_for_vpn(&all[i]));
+        let named = |i: usize| match shown(i) {
+            _ if self.held_for_vpn(&all[i]) => format!("{} (off while the VPN is on)", all[i].name),
+            // With its own name, so that none can pass for another.
+            Some(b) if !b.title.is_empty() && b.title != all[i].name => format!("{}: {}", all[i].name, b.title),
+            _ => all[i].name.clone(),
+        };
+        let badge = |i: usize| shown(i).map(|b| (b.text.clone(), 0xff00_0000 | (b.color[0] as u32) << 16 | (b.color[1] as u32) << 8 | b.color[2] as u32)).unwrap_or_default();
         AddonsView {
+            badges: if t.private { vec![] } else { self.pinned().into_iter().map(badge).collect() },
             any: !all.is_empty(),
             news: all.iter().any(asks),
             private: t.private,
-            pinned: if t.private { vec![] } else { self.pinned().into_iter().map(|i| (if self.held_for_vpn(&all[i]) { format!("{} (off while the VPN is on)", all[i].name) } else { all[i].name.clone() }, self.addon_picture(&all[i]))).collect() },
+            pinned: if t.private { vec![] } else { self.pinned().into_iter().map(|i| (named(i), self.addon_picture(&all[i]))).collect() },
             offer: self.addons.offered.as_ref().map(|o| if self.addons.adding.iter().any(|a| a.offer == *o) { Offering::Adding }
                 else if self.added(o).is_some() { Offering::Added } else { Offering::Add }),
         }
@@ -365,6 +375,8 @@ impl App {
         let held = e.on && self.held_for_vpn(e);
         if held {
             note(menu, HELD);
+        } else if e.on && self.extension_broken(&e.id) {
+            note(menu, BROKEN);
         }
         if e.on && !held && (e.popup.is_some() || e.clickable) && !self.tabs[self.active].private {
             item(menu, "Open", Cmd::UseAddon(i), false);
@@ -394,7 +406,7 @@ impl App {
         match c {
             Cmd::UseAddon(_) => {
                 let own = pinned.iter().position(|&p| p == i).map(Hit::Addon);
-                let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| v.anchor(own.filter(|h| { let r = v.hit_rect(*h); r.right > r.left }).unwrap_or(Hit::Addons)))).unwrap_or_default();
+                let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| v.corner(own.filter(|h| { let r = v.hit_rect(*h); r.right > r.left }).unwrap_or(Hit::Addons)))).unwrap_or_default();
                 self.use_extension(&id, x, y);
             }
             Cmd::SwitchAddon(_) => {
@@ -441,6 +453,8 @@ impl App {
                 row.icon = self.addon_picture(e);
                 if e.on && self.held_for_vpn(e) {
                     row.detail = format!("{HELD}. {}", row.detail);
+                } else if e.on && self.extension_broken(&e.id) {
+                    row.detail = format!("{BROKEN}. {}", row.detail);
                 }
             }
         }

@@ -279,6 +279,8 @@ pub struct AddonsView {
     /// They aren't used in this tab.
     pub private: bool,
     pub pinned: Vec<(String, Option<Rc<Icon>>)>,
+    /// What the pinned ones write on their buttons, and its colour.
+    pub badges: Vec<(String, u32)>,
     pub offer: Option<Offering>,
 }
 
@@ -420,7 +422,7 @@ const NAV_ROW: i32 = 40;
 pub const WELCOME: &str = "Welcome to Ember";
 const WELCOME_HINT: &str = "Pick what you like. You can change it later in Settings.";
 
-pub struct Fonts { pub text: HFONT, pub field: HFONT, pub icon: HFONT, pub small: HFONT, pub big: HFONT, pub title: HFONT, pub bold: HFONT }
+pub struct Fonts { pub text: HFONT, pub field: HFONT, pub icon: HFONT, pub small: HFONT, pub big: HFONT, pub title: HFONT, pub bold: HFONT, pub tiny: HFONT }
 impl Fonts {
     pub fn new(dpi: u32) -> Self {
         let f = |px: i32, weight: i32, face: PCWSTR| unsafe {
@@ -430,12 +432,12 @@ impl Fonts {
         let ui = w!("Segoe UI");
         // Same glyph codes in both; Windows 10 only has the older font.
         let glyphs = if font_exists(w!("Segoe Fluent Icons")) { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
-        Fonts { text: f(12, 400, ui), field: f(14, 400, ui), icon: f(14, 400, glyphs), small: f(10, 400, glyphs), big: f(34, 600, ui), title: f(22, 600, ui), bold: f(12, 600, ui) }
+        Fonts { text: f(12, 400, ui), field: f(14, 400, ui), icon: f(14, 400, glyphs), small: f(10, 400, glyphs), big: f(34, 600, ui), title: f(22, 600, ui), bold: f(12, 600, ui), tiny: f(10, 600, ui) }
     }
 }
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.text, self.field, self.icon, self.small, self.big, self.title, self.bold] {
+        for f in [self.text, self.field, self.icon, self.small, self.big, self.title, self.bold, self.tiny] {
             unsafe { let _ = DeleteObject(f.into()); }
         }
     }
@@ -873,6 +875,12 @@ impl View {
     }
 
     /// The bottom left corner of anything that can be hit, for a menu.
+    /// The lower right corner, for the pop-ups of extensions.
+    pub fn corner(&self, h: Hit) -> (i32, i32) {
+        let r = self.hit_rect(h);
+        (r.right, r.bottom)
+    }
+
     pub fn anchor(&self, h: Hit) -> (i32, i32) {
         let r = self.hit_rect(h);
         (r.left, r.bottom)
@@ -1895,6 +1903,13 @@ impl View {
                     c.text(&initials(name).chars().take(1).collect::<String>(), r, self.fonts.bold, ink(color), DT_CENTER);
                 }
             }
+            if let Some((label, color)) = self.addons.badges.get(i).filter(|b| !b.0.is_empty()) {
+                let label: String = label.chars().take(4).collect();
+                let w = self.s(8 + 6 * label.chars().count() as i32).min(r.right - r.left);
+                let b = rect(r.right - w, r.bottom - self.s(14), w, self.s(14));
+                c.round(b, self.s(4), *color);
+                c.text(&label, b, self.fonts.tiny, ink(*color), DT_CENTER);
+            }
         }
         if self.addons_show() {
             let (r, lit) = (self.button(Hit::Addons), self.hover == Hit::Addons);
@@ -2117,7 +2132,7 @@ mod tests {
             .map(|(t, c)| DialView { title: t.into(), icon: if c == 0 { None } else { icon(c) } }).into();
         v.dial_add = true;
         (v.engine, v.pop_ups) = ("DuckDuckGo".into(), 3);
-        v.addons = AddonsView { any: true, news: true, private: false, pinned: vec![("Page Tidier".into(), icon(0xff4080f0)), ("Notes".into(), None), ("Colours".into(), icon(0xffffc23d))], offer: Some(Offering::Add) };
+        v.addons = AddonsView { any: true, news: true, private: false, badges: vec![("12".into(), 0xffd93025)], pinned: vec![("Page Tidier".into(), icon(0xff4080f0)), ("Notes".into(), None), ("Colours".into(), icon(0xffffc23d))], offer: Some(Offering::Add) };
         v.logo = Some((1, false));
         v.blank = Some(("Ember".into(), "Type a search or an address above".into()));
         v

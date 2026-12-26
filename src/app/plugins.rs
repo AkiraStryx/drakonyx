@@ -31,7 +31,6 @@ pub enum News {
 
 /// What the button of an extension shows, as far as it changed that itself.
 #[derive(Clone, PartialEq, Default, Debug)]
-#[allow(dead_code)] // for the toolbar
 pub(super) struct Button {
     pub text: String,
     /// Red, green, blue, and how solid it is.
@@ -156,13 +155,11 @@ impl App {
     }
 
     /// What it shows on its button. `None` if it never changed anything.
-    #[allow(dead_code)] // for the toolbar
     pub(super) fn extension_button(&self, id: &str) -> Option<&Button> {
         self.plugins.buttons.get(id)
     }
 
     /// Whether the engine refused it.
-    #[allow(dead_code)] // for the list of extensions
     pub(super) fn extension_broken(&self, id: &str) -> bool {
         self.plugins.broken.contains_key(id)
     }
