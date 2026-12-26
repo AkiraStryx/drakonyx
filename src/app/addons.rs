@@ -328,7 +328,7 @@ impl App {
         let size = 16 * VIEW.with_borrow(|v| v.as_ref().map_or(96, |v| v.dpi)) as i32 / 96;
         for (i, e) in all.iter().enumerate() {
             // Its picture is where the tick would be, so that is also said in words.
-            sub(menu, &format!("{}{}{}", e.name, if e.on { "" } else { " (off)" }, if e.pinned { "\tPinned" } else { "" }), |m| self.fill_addon(i, m, item));
+            sub(menu, &format!("{}{}", e.name, match (e.on, e.pinned) { (false, _) => " (off)", (_, true) => " (pinned)", _ => "" }), |m| self.fill_addon(i, m, item));
             match self.addon_picture(e).and_then(|p| p.menu_bitmap(size)) {
                 Some(p) => set_picture(menu, p),
                 None => picture(menu, PUZZLE),
