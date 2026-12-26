@@ -5,9 +5,10 @@ mod extras;
 mod forgetting;
 mod page;
 mod plugins;
+pub use plugins::News;
 mod settings;
 
-use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, web::{self, PopUp, Question, Live, Shared}};
+use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -236,6 +237,8 @@ pub enum Ev {
     Tick,
     FocusPage,
     Filters,
+    /// About extensions.
+    Plugins(News),
     Close,
 }
 
@@ -469,6 +472,7 @@ struct App {
     picks: Vec<(String, String)>,
     restore_to: Option<WINDOWPLACEMENT>,
     minimized: bool,
+    plugins: plugins::Plugins,
 }
 
 thread_local! {
@@ -656,7 +660,7 @@ pub fn run() -> Result<()> {
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
-            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(),
+            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
         };
         app.apply_font();
         app.apply_vpn();
@@ -772,7 +776,11 @@ fn own_key(msg: &MSG, edit: HWND) -> bool {
     }
     match Cmd::from_key(key.0 as u32) {
         Some(cmd) => if !(cmd.once() && msg.lParam.0 >> 30 & 1 == 1) { post(Ev::Cmd(cmd)) },
-        None => return false,
+        None => {
+            let own = msg.lParam.0 >> 30 & 1 == 0;
+            let Some(s) = APP.with(|a| a.try_borrow().ok().and_then(|a| webext::shortcut(&a.as_ref()?.guard, key.0 as u32))).filter(|_| own) else { return false };
+            post(Ev::Plugins(News::Shortcut(s)));
+        }
     }
     true
 }
@@ -799,8 +807,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             post(Ev::Overdue);
         }
         WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
+        WM_TIMER if wp.0 == plugins::TIMER => post(Ev::Plugins(News::Time)),
         WM_TIMER => post(Ev::Tick),
-        WM_SIZE => post(Ev::Layout),
+        WM_SIZE => {
+            post(Ev::Plugins(News::Close(0)));
+            post(Ev::Layout);
+        }
         WM_SETFOCUS => post(Ev::FocusPage),
         WM_CLOSE => post(Ev::Close),
         WM_DESTROY => PostQuitMessage(0),
@@ -881,7 +893,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         },
         WM_MBUTTONUP => post(Ev::MiddleClick(hit(point()))),
         WM_RBUTTONUP => post(Ev::RightClick(hit(point()), POINT { x: point().0, y: point().1 })),
-        WM_MOVE => post(Ev::HideSuggestions),
+        WM_MOVE => {
+            post(Ev::Plugins(News::Close(0)));
+            post(Ev::HideSuggestions);
+        }
         WM_ACTIVATE => {
             if wp.0 & 0xffff == 0 {
                 post(Ev::HideSuggestions);
@@ -1031,9 +1046,11 @@ impl App {
                                 self.create(i);
                             }
                         }
+                        self.start_bubble();
                     }
                     Err(e) => {
                         self.closing = None;
+                        self.close_popup();
                         self.tabs.iter_mut().filter(|t| matches!(t.content, Content::Creating)).for_each(Tab::unload);
                         alert(&format!("The web engine could not start.\n\n{e}"));
                     }
@@ -1042,6 +1059,7 @@ impl App {
             Ev::Controller(id, r) => self.controller_ready(id, r),
             // Old data goes before anything opens.
             Ev::Ready(id) if (self.sweeping.is_some() || self.putting_back.is_some() || !self.going.is_empty()) && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
+            Ev::Ready(id) if self.plugins.holding() && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
             Ev::Ready(id) if self.no_filters_yet() && self.tabs.iter().any(|t| t.id == id && !t.url.is_empty()) => self.held.push(id),
             Ev::Ready(id) => if let (Some(env), Some(i)) = (self.env.clone(), self.index(id)) {
                 let t = &mut self.tabs[i];
@@ -1061,7 +1079,7 @@ impl App {
                         t.url = "about:blank".into();
                         t.by_page = true;
                     }
-                    if !t.shared.ready.replace(true) && web::open_first(&env, l, t.shared.clone(), self.shields.clone(), pop_up, &page).is_err() {
+                    if !t.shared.ready.replace(true) && web::open_first(&env, l, t.shared.clone(), self.shields.clone(), &self.guard, pop_up, &page).is_err() {
                         // Without blocking and its other protections, a page must not open.
                         self.empty(i);
                         self.tabs[i].crashed = true;
@@ -1218,6 +1236,7 @@ impl App {
             },
             Ev::EngineDied if self.closing.is_some() => {}
             Ev::EngineDied => {
+                self.close_popup();
                 self.env = None;
                 self.fetching.clear();
                 self.going.clear(); // `forget_late` goes on, and what is left is deleted when it runs again
@@ -1265,6 +1284,13 @@ impl App {
                 }
             }
             Ev::Nord => self.nord_news(),
+            Ev::Plugins(news) => {
+                let quiet = matches!(news, News::Time | News::Told(..));
+                self.plugin_news(news);
+                if quiet {
+                    return;
+                }
+            }
             Ev::Drop(from, place) => self.drop_mark(from, place),
             // The page may have started something since it was asked.
             Ev::Sleep { id, .. } if !self.index(id).is_some_and(|i| self.may_rest(i)) => {}
@@ -1339,8 +1365,10 @@ impl App {
             Ev::Address(text) => {
                 self.hide_suggestions();
                 self.sound(Sound::Enter);
-                if !text.trim().is_empty() {
-                    let url = address::to_url(&text, &self.state.search);
+                if address::is_extension(&self.tabs[self.active].url) && text == self.shown_address() {
+                    self.command(Cmd::Reload); // the name of the extension, not something to search for
+                } else if !text.trim().is_empty() {
+                    let url = self.extension_address(&text).unwrap_or_else(|| address::to_url(&text, &self.state.search));
                     self.go(url);
                 }
             }
@@ -1368,7 +1396,7 @@ impl App {
             Ev::RightClick(h @ (Hit::Mark(_) | Hit::More | Hit::Marks), at) => self.mark_options(h, at),
             Ev::RightClick(Hit::Row(i) | Hit::Remove(i), at) => self.row_options(i, at),
             Ev::RightClick(h, at) => self.options(h, at),
-            Ev::Focused(id) => self.focused(id),
+            Ev::Focused(id) => if !self.focused_for_extension(id) { self.focused(id) },
             Ev::Login { id, login } => self.signed_in(id, login),
             Ev::Picture { title, png } => self.keep_picture(&title, png),
             Ev::Tell(text) => {
@@ -1437,6 +1465,7 @@ impl App {
                 }
                 return;
             }
+            Ev::FocusPage if self.focus_bubble() => {}
             Ev::FocusPage => {
                 self.focus_page();
                 if !self.editing() {
@@ -1452,6 +1481,7 @@ impl App {
             Ev::Close if self.ending.is_some() || self.quitting || self.leaving && !self.parting.is_empty() => return,
             Ev::Close => {
                 update::stop();
+                self.close_popup();
                 if self.clear_before_exit() {
                     return; // `Ev::Cleared` continues
                 }
@@ -1674,17 +1704,11 @@ impl App {
                 self.save();
                 self.restart_engine();
             },
-            Cmd::Vpn(on) => if let Some(n) = &mut self.state.nord {
-                n.on = on;
-                self.save();
-                self.apply_vpn();
-            },
-            Cmd::Country(c) => if let Some(n) = &mut self.state.nord {
+            Cmd::Vpn(on) => self.switch_vpn(on, |n| n.on = on),
+            Cmd::Country(c) => self.switch_vpn(true, |n| {
                 n.choose(c);
                 n.on = true;
-                self.save();
-                self.apply_vpn();
-            },
+            }),
             Cmd::History => self.open_own_page(address::HISTORY),
             Cmd::Bookmarks => self.open_own_page(address::BOOKMARKS),
             Cmd::ImportBookmarks(i) => self.import_bookmarks(i),
@@ -1816,6 +1840,7 @@ impl App {
         if self.tabs[i].side.is_some() {
             return self.open_panel(self.tabs[i].id);
         }
+        self.close_popup();
         if i != self.active && self.restore_to.is_some() {
             self.set_fullscreen(false);
         }
@@ -1859,6 +1884,7 @@ impl App {
 
     fn start_engine(&mut self) {
         self.env_proxy = self.proxy();
+        self.ready_extensions();
         if let Err(e) = web::create_environment(&self.dir, self.env_proxy) {
             post(Ev::Environment(Err(e)));
         }
@@ -1866,6 +1892,7 @@ impl App {
 
     /// Closes the engine and starts it again with the proxy that is needed now.
     fn restart_engine(&mut self) {
+        self.close_popup();
         let any = !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
         let last = self.tabs.iter().position(|t| !t.private && t.live().is_some());
         let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty)).or_else(|| self.page_without_tab());
@@ -1986,7 +2013,7 @@ impl App {
                             self.reload_filters();
                             update::stop();
                             self.update_at = Instant::now() + Duration::from_secs(10);
-                            self.restart_engine();
+                            self.restart_without_held();
                             self.tell_linked = true;
                         }
                         Err(e) => alert(&format!("NordVPN could not be linked.\n\n{e}")),
@@ -2176,6 +2203,9 @@ impl App {
                 }
                 self.send_permissions();
                 self.place_all();
+                if !self.tabs[i].private && !others {
+                    self.sync_extensions(); // the engine may have only just started
+                }
                 if let Some(l) = self.tabs[i].live() {
                     tools::prefers_dark(&l.view, self.state.dark_pages);
                 }
@@ -2453,7 +2483,7 @@ impl App {
     }
 
     fn show_address(&self) {
-        unsafe { let _ = SetWindowTextW(self.edit, &HSTRING::from(self.tabs[self.active].url.as_str())); }
+        unsafe { let _ = SetWindowTextW(self.edit, &HSTRING::from(self.shown_address())); }
     }
 
     fn apply_font(&self) {
@@ -2920,7 +2950,7 @@ impl App {
             self.hide_suggestions();
             return;
         }
-        let url = address::to_url(text, &self.state.search);
+        let url = self.extension_address(text).unwrap_or_else(|| address::to_url(text, &self.state.search));
         let search = url.starts_with(&self.state.search);
         let engine = address::ENGINES.iter().find(|e| e.1 == self.state.search).map_or("the web", |e| e.0);
         let mut rows = vec![Row {

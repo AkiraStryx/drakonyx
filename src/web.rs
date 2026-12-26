@@ -1,6 +1,6 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
-use crate::{address, autoplay, detour, disguise, post, vault, security::{self, Guard, Window}, shields::{self, Shields, Verdict}, store::Permission, Cmd, Ev};
+use crate::{address, autoplay, detour, disguise, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, app::News, Cmd, Ev};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::Instant};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -75,6 +75,9 @@ pub struct Shared {
     replaced_at: Cell<Option<Instant>>,
     /// An address the page changed to by itself, too soon after the last to go in the history at once.
     pub passed: RefCell<Option<String>>,
+    /// The name of an item in the page's menu that Ember picks itself, and until when clicks aren't the user's.
+    pub offered: RefCell<Option<String>>,
+    pub quiet: Cell<Option<Instant>>,
     /// The hosts of the frames in this page, each with the early script that was added for it.
     frames: RefCell<BTreeMap<String, String>>,
 }
@@ -163,7 +166,7 @@ impl Shared {
     }
     /// The hosts of the frames in this page that have another host than the page.
     pub fn frame_hosts(&self) -> Vec<String> {
-        self.frames.borrow().keys().cloned().collect()
+        self.frames.borrow().keys().filter(|h| !h.contains(' ')).cloned().collect()
     }
     /// A navigation was cancelled, and the one to the better address hasn't started yet.
     pub fn being_replaced(&self) -> bool {
@@ -203,6 +206,8 @@ pub fn create_environment(dir: &Path, proxy: Option<(u16, bool)>) -> Result<()> 
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
         options.set_additional_browser_arguments(arguments);
+        // Costs no memory by itself. Without it, the first extension would need the engine to start again.
+        options.set_are_browser_extensions_enabled(true);
         // Crash reports stay on this PC. The engine would send them to Microsoft by itself, perhaps outside the VPN.
         options.set_is_custom_crash_reporting_enabled(true);
         CreateCoreWebView2EnvironmentWithOptions(
@@ -229,8 +234,12 @@ pub fn watch_exit(env: &ICoreWebView2Environment) -> Result<()> {
 }
 
 pub fn create_controller(env: &ICoreWebView2Environment, hwnd: HWND, id: u32, private: bool) -> Result<()> {
+    controller(env, hwnd, private, move |r| post(Ev::Controller(id, r)))
+}
+
+pub fn controller(env: &ICoreWebView2Environment, hwnd: HWND, private: bool, done: impl FnOnce(Result<ICoreWebView2Controller>) + 'static) -> Result<()> {
     let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, c| {
-        post(Ev::Controller(id, code.and_then(|_| c.ok_or(E_POINTER.into()))));
+        done(code.and_then(|_| c.ok_or(E_POINTER.into())));
         Ok(())
     }));
     unsafe {
@@ -250,7 +259,7 @@ pub fn attach(
     unsafe {
         let view = controller.CoreWebView2()?;
         // Private tabs never offer to save passwords, so their pages don't report them either.
-        let watch = Rc::new(watch_input(&shared, !private && guard.logins.get()));
+        let watch = Rc::new(webext::not_in_extensions(&watch_input(&shared, !private && guard.logins.get())));
         let c2: ICoreWebView2Controller2 = controller.cast()?;
         c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
 
@@ -291,9 +300,12 @@ pub fn attach(
                 Ok(())
             })))?;
         view.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new({
-            let (shared, shields) = (shared.clone(), shields.clone());
+            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let Some(args) = args {
+                    if webext::heard(&args, &guard, Some(id)) {
+                        return Ok(());
+                    }
                     if let (Some(names), Some(view)) = (names_in(&args), view) {
                         // `shared.page` can be the next page already, while this one is still there.
                         let page = Some(string(|p| args.Source(p))).filter(|s| address::host(s).is_some()).unwrap_or_else(|| shared.page.borrow().clone());
@@ -313,10 +325,10 @@ pub fn attach(
             }
         })), t)?;
         view.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new({
-            let (shared, shields) = (shared.clone(), shields.clone());
+            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let (Some(view), Some(args)) = (view, args) {
-                    set_frame_script(&view, &string(|p| args.Uri(p)), &shared, &shields);
+                    set_frame_script(&view, &string(|p| args.Uri(p)), &shared, &shields, &guard);
                 }
                 Ok(())
             }
@@ -325,13 +337,13 @@ pub fn attach(
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             v4.add_FrameCreated(&FrameCreatedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let shared = shared.clone();
+                let (shared, from) = (shared.clone(), guard.clone());
                 let mut token = 0i64;
                 let frame = args.Frame()?;
                 let _ = dress_frame(&frame, &shared, &shields, &guard);
                 frame.cast::<ICoreWebView2Frame2>()?.add_WebMessageReceived(
                     &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                        if let Some(args) = args {
+                        if let Some(args) = args.filter(|a| !webext::heard(a, &from, Some(id))) {
                             note_input(&shared, &args); // sign-ins in frames are not saved
                         }
                         Ok(())
@@ -369,6 +381,10 @@ pub fn attach(
                     }
                     // Scripts registered during a navigation can miss the page they were meant for,
                     // so these run again here. They do nothing if they are already in place.
+                    if address::is_extension(&page) {
+                        extension_script(&page, &guard).iter().for_each(|js| run(&view, js));
+                        return Ok(());
+                    }
                     run(&view, &watch);
                     for js in [early_script(&page, &shields, &guard).map(|js| once(&shared, &js)), autoplay_script(&shared, &guard), shields.page_script(&page, &page, send_names())].into_iter().flatten() {
                         run(&view, &js);
@@ -493,7 +509,8 @@ pub fn attach(
             }
         })), t)?;
 
-        let opener = shared.clone();
+        let keys = guard.clone();
+        let (opener, guard) = (shared.clone(), guard);
         view.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(move |view, args| {
             let (Some(view), Some(args)) = (view, args) else { return Ok(()) };
             let sized = args.WindowFeatures().is_ok_and(|f| flag(|b| f.HasSize(b)));
@@ -501,6 +518,9 @@ pub fn attach(
             let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || !from_main_frame(&args));
             args.SetHandled(true)?;
             let url = string(|p| args.Uri(p));
+            if webext::heard_worker(&url, &guard) {
+                return Ok(());
+            }
             // What is on screen counts, not what is about to load, and not the frame that asked.
             let from = Opener { page: opener.owner(&string(|p| view.Source(p))), shared: opener.clone(), document: opener.document.get() };
             // Clicks in frames within frames aren't counted, so there only the time tells.
@@ -509,7 +529,7 @@ pub fn attach(
             // it was on, so its window can start at the destination. Others, such as for a form, are left to `redirected_to_safety`.
             let direct = Some(&url).filter(|u| guard.detours.get() && !sized && **u == *opener.link.borrow() && shields.wanted_on(u) && shields.wanted_on(&from.page)).and_then(|u| detour::end(u));
             match security::opens(Window {
-                own: security::own(&url), ad: shields.ad_window(&url, &from.page) || direct.as_ref().is_some_and(|d| shields.ad_window(d, &from.page)), free: guard.free(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
+                own: security::own(&url), ad: shields.ad_window(&url, &from.page) || direct.as_ref().is_some_and(|d| shields.ad_window(d, &from.page)), free: guard.free(&from.page) || address::is_extension(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
             }) {
                 Some(background) => {
                     opener.spent.set(Some((opener.clicks.get(), Instant::now())));
@@ -523,6 +543,17 @@ pub fn attach(
             }
             Ok(())
         })), t)?;
+
+        if let (Ok(v11), false) = (view.cast::<ICoreWebView2_11>(), private) {
+            let shared = shared.clone();
+            v11.add_ContextMenuRequested(&ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                if let (Some(args), Some(name)) = (args, shared.offered.take()) {
+                    let _ = webext::pick(&args, &name);
+                    post(Ev::Plugins(News::Picked));
+                }
+                Ok(())
+            })), t)?;
+        }
 
         if let Ok(v4) = view.cast::<ICoreWebView2_4>() {
             let shared = shared.clone();
@@ -587,6 +618,13 @@ pub fn attach(
                     if !(held.WasKeyDown.as_bool() && cmd.once()) {
                         post(Ev::PageKey(id, cmd));
                     }
+                } else if let Some(s) = webext::shortcut(&keys, key).filter(|_| !private && Cmd::from_key(key).is_none()) {
+                    args.SetHandled(true)?;
+                    let mut held = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    let _ = args.PhysicalKeyStatus(&mut held);
+                    if !held.WasKeyDown.as_bool() {
+                        post(Ev::Plugins(News::Shortcut(s)));
+                    }
                 }
             }
             Ok(())
@@ -598,7 +636,7 @@ pub fn attach(
 
 /// Installs blocking, then opens the tab's page. A page that asked for this window gets it first,
 /// because the engine forgets request handlers that were added before that.
-pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared>, shields: Rc<Shields>, pop_up: Option<PopUp>, url: &str) -> Result<()> {
+pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared>, shields: Rc<Shields>, guard: &Guard, pop_up: Option<PopUp>, url: &str) -> Result<()> {
     let view = &live.view;
     let mut token = 0i64;
     let t = &mut token;
@@ -687,6 +725,12 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
     }
     match waiting {
         Some(p) => drop(p), // its page starts loading now
+        // Its first scripts already use what Ember adds, so that has to be there before.
+        None if address::is_extension(url) => unsafe {
+            let (view, url) = (view.clone(), HSTRING::from(url));
+            let js = extension_script(&url.to_string_lossy(), guard).unwrap_or_default();
+            view.clone().AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| view.Navigate(&url))))?;
+        },
         None => live.navigate(url),
     }
     Ok(())
@@ -917,7 +961,10 @@ fn input_key() -> &'static str {
 /// Returns the user name and password if the message is about a sign-in.
 fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<(String, String)> {
     let text = string(|p| unsafe { args.TryGetWebMessageAsString(p) });
+    let own = shared.quiet.get().is_some_and(|t| Instant::now() < t); // Ember's click, not the user's
     match text.strip_prefix(input_key()) {
+        Some("click" | "touched") if own => {}
+        Some(m) if own && m.starts_with(LINK) => {}
         Some("typed") => shared.typed.set(true),
         Some(what @ ("click" | "key")) => {
             shared.clicks.set(shared.clicks.get().wrapping_add(1));
@@ -937,6 +984,11 @@ fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) 
         None => {}
     }
     None
+}
+
+/// What the pages of extensions get, in place of everything that is for websites.
+fn extension_script(page: &str, guard: &Guard) -> Option<String> {
+    address::extension(page).filter(|id| guard.extensions.borrow().contains(*id)).map(|id| webext::page_script(id, None))
 }
 
 fn from_main_frame(args: &ICoreWebView2NewWindowRequestedEventArgs) -> bool {
@@ -977,11 +1029,14 @@ fn set_early_script(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shie
         }
     }
     let page = shared.page.borrow();
+    if address::is_extension(&page) {
+        return extension_script(&page, guard).iter().for_each(|js| register(view, shared, js, |shared, script| *shared.early_script.borrow_mut() = script));
+    }
     let js = [early_script(&page, shields, guard).map(|js| once(shared, &js)), autoplay_script(shared, guard), shields.policy(&page, &page)].into_iter().flatten().collect::<Vec<_>>().join(";");
     if js.is_empty() {
         return;
     }
-    register(view, shared, &js, |shared, script| *shared.early_script.borrow_mut() = script);
+    register(view, shared, &webext::not_in_extensions(&js), |shared, script| *shared.early_script.borrow_mut() = script);
 }
 
 /// Loads the page again after a rule for its site changed. A reload is too quick for scripts that are swapped once it
@@ -1038,7 +1093,15 @@ fn names_in(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<String> {
 
 /// Has the ad-disarming script for a frame from another host ready before the frame's own scripts run.
 /// It stays until the tab goes to another page.
-fn set_frame_script(view: &ICoreWebView2, url: &str, shared: &Rc<Shared>, shields: &Shields) {
+fn set_frame_script(view: &ICoreWebView2, url: &str, shared: &Rc<Shared>, shields: &Shields, guard: &Guard) {
+    if let Some((id, js)) = address::extension(url).zip(extension_script(url, guard)) {
+        // Part of an extension's page within a website.
+        let name = format!("extension {id}");
+        if shared.frames.borrow_mut().insert(name.clone(), String::new()).is_none() {
+            register(view, shared, &js, move |shared, script| { shared.frames.borrow_mut().insert(name, script); });
+        }
+        return;
+    }
     let Some(host) = address::host(url) else { return };
     let page = shared.owner(&shared.page.borrow());
     // More than any real page has, so that one can't fill the memory.
@@ -1079,6 +1142,12 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
             let (url, shared, shields, guard) = (url.clone(), shared.clone(), shields.clone(), guard.clone());
             move |frame, _| {
                 let (Some(frame), url) = (frame, url.borrow()) else { return Ok(()) };
+                if address::is_extension(&url) {
+                    if let Some(js) = extension_script(&url, &guard) {
+                        run_in_frame(&frame.cast()?, &js); // in case it was too late before
+                    }
+                    return Ok(());
+                }
                 let page = shared.owner(&shared.page.borrow());
                 if let Some(js) = autoplay_script(&shared, &guard) {
                     run_in_frame(&frame.cast()?, &js);

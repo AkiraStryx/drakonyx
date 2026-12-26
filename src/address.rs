@@ -72,6 +72,16 @@ pub fn encode(s: &str) -> String {
     out
 }
 
+/// The extension whose page this is.
+pub fn extension(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("chrome-extension://")?.split(['/', '?', '#']).next()?;
+    (id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))).then_some(id)
+}
+
+pub fn is_extension(url: &str) -> bool {
+    url.starts_with("chrome-extension:")
+}
+
 /// The host part of an http(s) URL, lower-cased, without credentials or port.
 pub fn host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
@@ -108,6 +118,16 @@ mod tests {
         assert_eq!(origin("file:///C:/x"), None);
     }
     const S: &str = "https://s.test/?q=";
+
+    #[test]
+    fn extensions() {
+        let id = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+        assert_eq!(extension(&format!("chrome-extension://{id}/ui/popup/index.html?a#b")), Some(id));
+        assert_eq!(extension(&format!("chrome-extension://{id}")), Some(id));
+        for no in ["chrome-extension://invalid/", "chrome-extension://eimadpbcbfnmbkopoojfekhnkhdbieez/", "https://eimadpbcbfnmbkopoojfekhnkhdbieeh/", "chrome-extension:"] {
+            assert_eq!(extension(no), None);
+        }
+    }
 
     #[test]
     fn addresses() {

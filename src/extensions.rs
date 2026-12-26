@@ -452,7 +452,7 @@ fn permissions(m: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
 }
 
 /// A permission as in `Extension::asks`. None for places that only the engine's own pages have.
-fn ask(permission: &str) -> Option<String> {
+pub fn ask(permission: &str) -> Option<String> {
     if permission == ALL {
         return Some("site *".into());
     }
@@ -463,7 +463,7 @@ fn ask(permission: &str) -> Option<String> {
     }
 }
 
-fn meanings(asks: &[String]) -> Vec<String> {
+pub fn meanings(asks: &[String]) -> Vec<String> {
     let mut found: Vec<String> = vec![];
     for (name, text) in MEANINGS {
         let text = if *name == "site" {

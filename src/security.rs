@@ -1,7 +1,7 @@
 //! Rules for safer addresses: HTTPS wherever possible, and no tracking codes in links.
 
 use crate::{address, autoplay};
-use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashSet}, net::IpAddr};
+use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet}, net::IpAddr};
 
 /// The switches that web pages are checked against.
 #[derive(Default)]
@@ -23,6 +23,10 @@ pub struct Guard {
     pub disguise: Cell<bool>,
     /// Links go straight to where they lead.
     pub detours: Cell<bool>,
+    /// The extensions that are on, what only their service workers know, and their shortcuts.
+    pub extensions: RefCell<BTreeSet<String>>,
+    pub workers: RefCell<HashMap<String, String>>,
+    pub shortcuts: RefCell<Vec<crate::webext::Shortcut>>,
 }
 
 impl Guard {

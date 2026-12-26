@@ -32,6 +32,22 @@ pub fn ask(view: &ICoreWebView2, method: &str, params: Value, done: impl Fn(Resu
     }
 }
 
+/// The same in a session with something else than the page, such as a service worker.
+pub fn ask_in(view: &ICoreWebView2, session: &str, method: &str, params: Value, done: impl Fn(Result<Value, String>) + 'static) {
+    let done = Rc::new(done);
+    let answer = done.clone();
+    let asked = view.cast::<ICoreWebView2_11>().and_then(|v| unsafe {
+        v.CallDevToolsProtocolMethodForSession(&HSTRING::from(session), &HSTRING::from(method), &HSTRING::from(params.to_string()),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |code, json| {
+                answer(code.map_err(|e| e.message()).and_then(|_| serde_json::from_str(&json).map_err(|e| e.to_string())));
+                Ok(())
+            })))
+    });
+    if let Err(e) = asked {
+        done(Err(e.message()));
+    }
+}
+
 /// Loads the page again without anything the engine has saved of it. Unlike its own Ctrl+F5, this also works from the menu.
 pub fn reload_fresh(view: &ICoreWebView2) {
     ask(view, "Page.reload", json!({ "ignoreCache": true }), |_| {});

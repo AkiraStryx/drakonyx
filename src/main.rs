@@ -29,6 +29,7 @@ mod ui;
 mod update;
 mod vpn;
 mod web;
+mod webext;
 
 pub use app::{ctrl_down, post, Cmd, Ev};
 

@@ -422,7 +422,7 @@ impl App {
                 self.load_filters(false);
             }
         }
-        if !self.held.is_empty() && self.sweeping.is_none() && self.putting_back.is_none() && self.going.is_empty() {
+        if !self.held.is_empty() && !self.plugins.holding() && self.sweeping.is_none() && self.putting_back.is_none() && self.going.is_empty() {
             self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
         }
         if Instant::now() >= self.update_at {

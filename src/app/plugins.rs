@@ -1,21 +1,759 @@
 //! Extensions in the engine: loading them, their pop-ups, and what they expect a browser to do for them.
 
 use super::*;
+use crate::{extensions::{self, Extension}, webext::{self, Found, Granted, Ready, Shortcut, Step}};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// The timer for what must not wait for ever.
+pub(super) const TIMER: usize = 78;
+/// How long pages wait at most until the extensions are in place.
+const HOLD: Duration = Duration::from_millis(2000);
+
+pub enum News {
+    /// What the engine has; it loaded one, under the id it gave it; it did something else.
+    Has(Vec<Found>), Loaded(String, Option<String>), Did,
+    /// A message from an extension, and the tab if it came from a page in one.
+    Says { id: String, tab: Option<u32>, text: String },
+    /// The service worker answered. `Err(true)`: ask again.
+    Told(u32, std::result::Result<Value, bool>),
+    /// The item for giving an extension the page was in the menu, and was picked.
+    Picked,
+    Shortcut(Shortcut),
+    /// The pop-up with this number: its controller, that its page can open, a window it opens, and its end (0: whichever is open).
+    Controller(u32, Result<ICoreWebView2Controller>), Dressed(u32), Opens { id: String, url: String, background: bool }, Close(u32),
+    /// It lost the focus.
+    Left(u32),
+    /// Tabs of extensions that are gone are to be closed.
+    Tidy,
+    Time,
+}
+
+/// What the button of an extension shows, as far as it changed that itself.
+#[derive(Clone, PartialEq, Default, Debug)]
+#[allow(dead_code)] // for the toolbar
+pub(super) struct Button {
+    pub text: String,
+    /// Red, green, blue, and how solid it is.
+    pub color: [u8; 4],
+    pub title: String,
+    /// Its picture, in the folder of the extension.
+    pub icon: Option<PathBuf>,
+    /// The whole address, or empty if a click is only told to the extension.
+    popup: String,
+}
+
+/// The window below the button. Without a `path` it stays unseen, and only gives the engine a page to work with.
+struct Bubble {
+    n: u32,
+    id: String,
+    path: Option<String>,
+    /// The address of the tab in front.
+    over: String,
+    hwnd: HWND,
+    at: (i32, i32),
+    live: Option<Live>,
+    /// Ember's script is in place; the extension has been given the page; its own page is opening.
+    dressed: bool,
+    granted: bool,
+    went: bool,
+    size: Option<(i32, i32)>,
+    since: Instant,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Stage { Offer, Pick, Take, Last }
+
+/// A click on a button or a shortcut, on its way to the extension.
+struct Press { n: u32, id: String, command: Option<String>, stage: Stage, js: String, tries: u32, waits: bool, since: Instant, item: String, over: String }
+
+#[derive(Default)]
+pub(super) struct Plugins {
+    /// Those that may run now.
+    ready: BTreeMap<String, Ready>,
+    granted: BTreeMap<String, Granted>,
+    /// Those that the engine refused, with the stamp of what it was given.
+    broken: BTreeMap<String, String>,
+    /// Pages wait until then, and nothing else is started while the engine is `busy`.
+    until: Option<Instant>,
+    busy: Option<Instant>,
+    again: bool,
+    /// The engine starts again after that.
+    restart: bool,
+    found: Vec<Found>,
+    steps: VecDeque<Step>,
+    buttons: BTreeMap<String, Button>,
+    bubble: Option<Bubble>,
+    press: Option<Press>,
+    counter: u32,
+    /// The pop-up that closed last, as a click on its button takes the focus from it first.
+    left: Option<(String, Instant)>,
+    /// Where the button of each was last.
+    places: BTreeMap<String, (i32, i32)>,
+    /// An extension wants the page that gets the focus next in front.
+    show: Option<Instant>,
+}
+
+impl Plugins {
+    pub(super) fn holding(&self) -> bool { self.until.is_some() }
+}
 
 impl App {
     /// Makes the engine's extensions match `state.extensions`: after a start and after every change.
-    pub(super) fn sync_extensions(&mut self) {}
+    pub(super) fn sync_extensions(&mut self) {
+        self.ready_extensions();
+        if self.state.extensions.is_empty() && webext::loaded(&self.dir).is_empty() {
+            return;
+        }
+        if self.plugins.busy.is_some() {
+            self.plugins.again = true;
+            return;
+        }
+        // Without a page, this is done when the next one opens.
+        if self.closing.is_none() && self.extension_view().is_some_and(|v| webext::find(&v).is_ok()) {
+            self.plugins.until = Some(Instant::now() + HOLD);
+            self.plugins.busy = Some(Instant::now() + Duration::from_secs(20));
+            self.tick_soon();
+        }
+    }
 
     /// The button of an extension was clicked: opens its pop-up below (x, y) of the window, in pixels, or tells it.
-    pub(super) fn use_extension(&mut self, _id: &str, _x: i32, _y: i32) {}
-
-    /// Whether it stays off while the VPN is on, because it could go around it.
-    pub(super) fn held_for_vpn(&self, e: &crate::extensions::Extension) -> bool {
-        self.state.nord.as_ref().is_some_and(|n| n.on) && e.asks.iter().any(|a| a == "proxy" || a == "privacy")
+    /// The right edge of the pop-up is at x, as with menus.
+    pub(super) fn use_extension(&mut self, id: &str, x: i32, y: i32) {
+        self.plugins.places.insert(id.into(), (x, y));
+        self.press(id, None);
     }
 
     /// Closes the pop-up, if there is one.
-    pub(super) fn close_popup(&mut self) {}
+    pub(super) fn close_popup(&mut self) {
+        if let Some(b) = self.plugins.bubble.take() {
+            if self.plugins.press.as_ref().is_some_and(|p| p.id == b.id) {
+                self.drop_press();
+            }
+            self.plugins.left = Some((b.id.clone(), Instant::now()));
+            drop(b.live);
+            unsafe { let _ = DestroyWindow(b.hwnd); }
+        }
+    }
 
-    pub(super) fn extension_options(&mut self, _id: &str) {}
+    pub(super) fn extension_options(&mut self, id: &str) {
+        let Some(path) = self.extension(id).and_then(|e| e.options.clone()) else { return };
+        let url = page_of(id, &path);
+        match self.tabs.iter().position(|t| address::without_fragment(&t.url) == url && t.side.is_none()) {
+            Some(i) => self.activate(i),
+            None => {
+                let at = self.add_tab(url, String::new(), false);
+                self.activate(at);
+            }
+        }
+    }
+
+    /// What it shows on its button. `None` if it never changed anything.
+    #[allow(dead_code)] // for the toolbar
+    pub(super) fn extension_button(&self, id: &str) -> Option<&Button> {
+        self.plugins.buttons.get(id)
+    }
+
+    /// Whether the engine refused it.
+    #[allow(dead_code)] // for the list of extensions
+    pub(super) fn extension_broken(&self, id: &str) -> bool {
+        self.plugins.broken.contains_key(id)
+    }
+
+    /// It could send pages around the VPN, so it is off while that is wanted, connected or not.
+    pub(super) fn held_for_vpn(&self, e: &Extension) -> bool {
+        self.state.nord.as_ref().is_some_and(|n| n.on) && self.finds_ways(e)
+    }
+
+    fn finds_ways(&self, e: &Extension) -> bool {
+        webext::ROUTES.iter().any(|r| e.asks.iter().any(|a| a == r) || self.plugins.granted.get(&e.id).is_some_and(|g| g.permissions.contains(*r)))
+    }
+
+    fn extension(&self, id: &str) -> Option<&Extension> {
+        self.state.extensions.iter().find(|e| e.id == id && e.on && !self.held_for_vpn(e))
+    }
+
+    /// Any page that the engine's extensions belong to. Private ones don't have them.
+    fn extension_view(&self) -> Option<ICoreWebView2> {
+        self.tabs.iter().filter(|t| !t.private).find_map(Tab::live).or(self.plugins.bubble.as_ref().and_then(|b| b.live.as_ref())).map(|l| l.view.clone())
+    }
+
+    fn tick_soon(&self) {
+        unsafe { SetTimer(Some(self.hwnd), TIMER, 60, None); }
+    }
+
+    // The VPN
+
+    /// Changes something about the VPN. Extensions that could go around it are off before that counts.
+    pub(super) fn switch_vpn(&mut self, on: bool, change: impl FnOnce(&mut Account)) {
+        let stops = on && self.state.nord.as_ref().is_some_and(|n| !n.on) && self.state.extensions.iter().any(|e| e.on && self.finds_ways(e));
+        // They may have connections open that don't use the VPN. Only the engine's end is sure to be theirs as well.
+        if stops && self.env.is_some() && self.loses_something() && !dialog::confirm(self.hwnd, "NordVPN",
+            "An extension that could go around the VPN is switched off for this, and open pages will reload once. Private tabs lose their data, and so does text you have typed but not sent.\n\nGo ahead?") {
+            return;
+        }
+        let Some(n) = &mut self.state.nord else { return };
+        change(n);
+        self.save();
+        self.apply_vpn();
+        if stops { self.restart_without_held() } else { self.sync_extensions() }
+    }
+
+    fn loses_something(&self) -> bool {
+        self.tabs.iter().any(|t| t.live().is_some() && (t.private || t.shared.typed.get()))
+    }
+
+    /// Starts the engine again. Extensions that must not run with the VPN are switched off before, so that they don't start with it.
+    pub(super) fn restart_without_held(&mut self) {
+        if self.state.extensions.iter().any(|e| e.on && self.held_for_vpn(e)) {
+            self.sync_extensions();
+            if self.plugins.busy.is_some() {
+                self.plugins.busy = Some(Instant::now() + Duration::from_secs(3));
+                self.plugins.restart = true; // `synced` continues
+                return;
+            }
+        }
+        self.restart_engine();
+    }
+
+    // Loading
+
+    /// Gets their files ready, before the engine starts or is told of them.
+    pub(super) fn ready_extensions(&mut self) {
+        self.plugins.granted = if self.state.extensions.is_empty() { Default::default() } else { webext::granted(&self.dir) };
+        let mut ready = BTreeMap::new();
+        for e in self.state.extensions.iter().filter(|e| e.on) {
+            let held = self.held_for_vpn(e);
+            let done = webext::prepare(&extensions::folder(&self.dir, e), &e.id, self.plugins.granted.get(&e.id).unwrap_or(&Granted::default()), held);
+            if held {
+                // The engine may read that before Ember can switch it off, and has to load it anew afterwards.
+                let mut loaded = webext::loaded(&self.dir);
+                if loaded.get(&e.id).is_some_and(|s| !s.is_empty()) {
+                    loaded.insert(e.id.clone(), String::new());
+                    webext::keep_loaded(&self.dir, &loaded);
+                }
+            } else if let Ok(r) = done {
+                ready.insert(e.id.clone(), r);
+            }
+        }
+        let p = &mut self.plugins;
+        p.ready = ready;
+        p.broken.retain(|id, stamp| p.ready.get(id).is_some_and(|r| r.stamp == *stamp));
+        p.buttons.retain(|id, _| p.ready.contains_key(id));
+        *self.guard.extensions.borrow_mut() = p.ready.keys().cloned().collect();
+        *self.guard.workers.borrow_mut() = p.ready.iter().filter(|r| r.1.worker).map(|(id, r)| (r.key.clone(), id.clone())).collect();
+        *self.guard.shortcuts.borrow_mut() = p.ready.values().flat_map(|r| r.shortcuts.clone()).collect();
+        if self.tabs.iter().any(|t| self.is_orphan(t)) {
+            post(Ev::Plugins(News::Tidy));
+        }
+        if self.plugins.bubble.as_ref().is_some_and(|b| !self.plugins.ready.contains_key(&b.id)) {
+            self.close_popup();
+        }
+    }
+
+    fn is_orphan(&self, t: &Tab) -> bool {
+        address::is_extension(&t.url) && !address::extension(&t.url).is_some_and(|id| self.plugins.ready.contains_key(id))
+    }
+
+    fn next_step(&mut self) {
+        let Some(view) = self.extension_view() else { return self.synced() };
+        while let Some(step) = self.plugins.steps.pop_front() {
+            let did = |_: bool| post(Ev::Plugins(News::Did));
+            let item = |id: &str| self.plugins.found.iter().find(|f| f.id == id);
+            let started = match &step {
+                Step::Load(id) => self.extension(id).is_some_and(|e| {
+                    let id = id.clone();
+                    webext::load(&view, &extensions::folder(&self.dir, e), move |got| post(Ev::Plugins(News::Loaded(id.clone(), got)))).is_ok()
+                }),
+                Step::Turn(id, on) => item(id).is_some_and(|f| f.turn(*on, did).is_ok()),
+                Step::Remove(id) => {
+                    let started = item(id).is_some_and(|f| f.remove(did).is_ok());
+                    let (mut loaded, mut granted) = (webext::loaded(&self.dir), webext::granted(&self.dir));
+                    loaded.remove(id);
+                    webext::keep_loaded(&self.dir, &loaded);
+                    if granted.remove(id).is_some() {
+                        webext::keep_granted(&self.dir, &granted);
+                    }
+                    started
+                }
+            };
+            if started {
+                return;
+            }
+        }
+        self.synced();
+    }
+
+    /// The engine has them all, or can't be asked any more.
+    fn synced(&mut self) {
+        let p = &mut self.plugins;
+        (p.busy, p.until) = (None, None);
+        p.steps.clear();
+        p.found.clear();
+        let (again, restart) = (std::mem::take(&mut p.again), std::mem::take(&mut p.restart));
+        self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
+        if restart {
+            return self.restart_engine();
+        }
+        if again {
+            return self.sync_extensions();
+        }
+        self.open_bubble();
+    }
+
+    fn loaded(&mut self, id: String, got: Option<String>) {
+        let Some(stamp) = self.plugins.ready.get(&id).map(|r| r.stamp.clone()) else { return };
+        let mut loaded = webext::loaded(&self.dir);
+        if got.as_ref() == Some(&id) {
+            let new = loaded.insert(id.clone(), stamp).is_none();
+            webext::keep_loaded(&self.dir, &loaded);
+            // Its pages went with the old version.
+            for t in self.tabs.iter().filter(|t| !new && address::extension(&t.url) == Some(&id) && t.shared.ready.get()) {
+                if let Some(l) = t.live() { l.navigate(&t.url) }
+            }
+            return;
+        }
+        self.plugins.broken.insert(id.clone(), stamp);
+        // Another than what was asked for: away with it.
+        if let Some(other) = got {
+            loaded.insert(other, String::new());
+            webext::keep_loaded(&self.dir, &loaded);
+            self.plugins.again = true;
+        }
+    }
+
+    // News
+
+    pub(super) fn plugin_news(&mut self, news: News) {
+        match news {
+            News::Has(found) => if self.plugins.busy.is_some() {
+                let has: Vec<_> = found.iter().map(|f| (f.id.clone(), f.on)).collect();
+                let ready = self.plugins.ready.iter().filter(|r| !self.plugins.broken.contains_key(r.0)).map(|(id, r)| (id.clone(), r.stamp.clone())).collect();
+                let wanted: Vec<_> = self.state.extensions.iter().map(|e| (e.id.clone(), e.on && !self.held_for_vpn(e))).collect();
+                self.plugins.steps = webext::plan(&wanted, &has, &webext::loaded(&self.dir), &ready).into();
+                self.plugins.found = found;
+                self.next_step();
+            },
+            News::Loaded(id, got) => {
+                self.loaded(id, got);
+                self.next_step();
+            }
+            News::Did => self.next_step(),
+            News::Says { id, tab, text } => if let (Ok(m), true) = (serde_json::from_str::<Value>(&text), self.extension(&id).is_some()) {
+                self.asked_by(&id, tab, &m);
+            },
+            News::Told(n, r) => if let Some(p) = self.plugins.press.as_mut().filter(|p| p.n == n) {
+                match r {
+                    Err(true) if p.tries < 30 => p.waits = true, // `News::Time` asks again
+                    r => self.press_on(r.ok()),
+                }
+            },
+            News::Picked => if self.plugins.press.as_ref().is_some_and(|p| p.stage == Stage::Pick) {
+                self.press_on(None);
+            },
+            News::Shortcut(s) => self.press(&s.id, Some(s.command).filter(|c| !c.starts_with("_execute_"))),
+            News::Controller(n, r) => self.bubble_ready(n, r),
+            News::Dressed(n) => if let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.n == n) {
+                b.dressed = true;
+                self.open_bubble();
+            },
+            News::Opens { id, url, background } => self.open_for(&id, &url, background),
+            News::Close(n) => if self.plugins.bubble.as_ref().is_some_and(|b| b.n == n || n == 0) {
+                self.close_popup();
+            },
+            News::Left(n) => if let Some(b) = self.plugins.bubble.as_ref().filter(|b| b.n == n && b.size.is_some()) {
+                // A window of its own, such as for choosing a file, may be in front.
+                let mut front = unsafe { GetForegroundWindow() };
+                while !front.is_invalid() && front != b.hwnd {
+                    front = unsafe { GetWindow(front, GW_OWNER) }.unwrap_or_default();
+                }
+                if front.is_invalid() {
+                    self.close_popup();
+                }
+            },
+            News::Tidy => while let Some(i) = self.tabs.iter().position(|t| self.is_orphan(t)) {
+                self.close_tab(i);
+            },
+            News::Time => self.plugin_time(),
+        }
+    }
+
+    fn plugin_time(&mut self) {
+        let now = Instant::now();
+        if self.plugins.busy.is_some_and(|t| now >= t) {
+            self.synced();
+        }
+        if self.plugins.until.take_if(|t| now >= *t).is_some() {
+            self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
+        }
+        if let Some(p) = &mut self.plugins.press {
+            if std::mem::take(&mut p.waits) {
+                p.tries += 1;
+                self.tell_worker();
+            } else if p.since.elapsed().as_millis() > if p.stage == Stage::Pick { 600 } else { 5000 } {
+                self.press_on(None);
+            }
+        }
+        if let Some(b) = &self.plugins.bubble {
+            let idle = self.plugins.press.is_none();
+            if b.path.is_none() && idle && b.since.elapsed().as_secs() >= 5 {
+                self.close_popup();
+            } else if b.path.is_some() && b.went && b.size.is_none() && b.since.elapsed().as_secs() >= 3 {
+                self.place_bubble(400, 300); // it never said how large it is
+            }
+        }
+        let p = &self.plugins;
+        if p.busy.is_none() && p.until.is_none() && p.press.is_none() && p.bubble.as_ref().is_none_or(|b| b.size.is_some()) {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER); }
+        }
+    }
+
+    // What they ask for
+
+    /// The engine says which extension it is from. `tab` if it came from a page in a tab.
+    fn asked_by(&mut self, id: &str, tab: Option<u32>, m: &Value) {
+        let text = |name: &str| m[name].as_str().unwrap_or_default().to_string();
+        let in_popup = tab.is_none() && self.plugins.bubble.as_ref().is_some_and(|b| b.id == id && b.path.is_some());
+        match m["do"].as_str().unwrap_or_default() {
+            "open" => self.open_for(id, &text("url"), m["back"] == true),
+            "options" => self.extension_options(id),
+            "search" => {
+                let url = format!("{}{}", self.state.search, address::encode(&text("text")));
+                if m["here"] == true && !self.tabs[self.active].private { self.go(url) } else { self.open_for(id, &url, false) }
+            }
+            "show" => self.plugins.show = Some(Instant::now() + Duration::from_millis(1000)),
+            // Not over what the user does in another program.
+            "popup" => if unsafe { GetForegroundWindow() } == self.hwnd && self.plugins.bubble.is_none() && !self.tabs[self.active].private {
+                self.press(id, None);
+            },
+            "typed" => if let Some(tab) = tab { self.with(tab, |t| t.shared.typed.set(true)) },
+            "size" if in_popup => {
+                let n = |name: &str, max| m[name].as_i64().unwrap_or(0).clamp(25, max) as i32;
+                self.place_bubble(n("width", 800), n("height", 600));
+            }
+            // Only from a page, where the user has clicked something.
+            "permit" if in_popup || tab.is_some() => {
+                let list = |name: &str| m[name].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).take(50).collect::<Vec<_>>();
+                self.permit(id, list("permissions"), list("origins"));
+            }
+            "button" => {
+                let short = |s: String, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+                let color: Vec<u8> = m["color"].as_array().into_iter().flatten().filter_map(|c| c.as_u64().map(|c| c.min(255) as u8)).collect();
+                let own = format!("chrome-extension://{id}/");
+                let icon = text("icon").strip_prefix(&own).map(|p| p.split(['?', '#']).next().unwrap_or_default().to_string())
+                    .filter(|p| !p.is_empty() && !p.contains(['\\', ':', '%']) && !p.split('/').any(|x| x == ".."))
+                    .and_then(|p| Some(extensions::folder(&self.dir, self.extension(id)?).join(p)));
+                let popup = Some(text("popup")).filter(|p| p.starts_with(&own)).unwrap_or_default();
+                self.plugins.buttons.insert(id.into(), Button { text: short(text("text"), 8), color: color.try_into().unwrap_or([0; 4]), title: short(text("title"), 200), icon, popup });
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens a tab for an extension: websites, and its own pages. Never files.
+    fn open_for(&mut self, id: &str, url: &str, background: bool) {
+        let url = match url {
+            "" | "about:blank" | "chrome://newtab" | "chrome://newtab/" => String::new(),
+            u if address::host(u).is_some() || address::extension(u) == Some(id) => u.into(),
+            _ => return,
+        };
+        let at = self.add_tab(url, String::new(), false);
+        if background { self.load(at) } else { self.activate(at) }
+    }
+
+    /// Something in the engine got the focus. Returns whether that was for an extension.
+    pub(super) fn focused_for_extension(&mut self, id: u32) -> bool {
+        let wanted = self.plugins.show.is_some_and(|t| Instant::now() < t);
+        let Some(i) = self.index(id).filter(|&i| wanted && i != self.active && !self.tabs[i].private && self.tabs[i].side.is_none()) else { return false };
+        self.plugins.show = None;
+        self.activate(i);
+        true
+    }
+
+    /// Asks the user for what an extension wants on top of what it has. It starts anew with that.
+    fn permit(&mut self, id: &str, permissions: Vec<String>, origins: Vec<String>) {
+        let Some(e) = self.extension(id) else { return };
+        let Some(more) = webext::may_ask(&extensions::folder(&self.dir, e), &permissions, &origins) else { return };
+        let asks: Vec<String> = more.permissions.iter().chain(&more.origins).filter_map(|p| extensions::ask(p)).collect();
+        let wants = extensions::meanings(&asks);
+        let list = if wants.is_empty() { "Use more of what the browser offers it".into() } else { wants.join("\n– ") };
+        if !dialog::confirm(self.hwnd, "Extension", &format!("{} wants to do more:\n\n– {list}\n\nAllow it? The extension starts again for that.", e.name)) {
+            return;
+        }
+        let mut all = webext::granted(&self.dir);
+        let g = all.entry(id.into()).or_default();
+        g.permissions.extend(more.permissions);
+        g.origins.extend(more.origins);
+        webext::keep_granted(&self.dir, &all);
+        self.sync_extensions();
+    }
+
+    // Clicks and shortcuts
+
+    fn press(&mut self, id: &str, command: Option<String>) {
+        let open = self.plugins.bubble.as_ref().is_some_and(|b| b.id == id);
+        let left = self.plugins.left.take().is_some_and(|(l, t)| l == id && t.elapsed().as_millis() < 300);
+        self.close_popup();
+        self.plugins.left = None;
+        let (Some(e), Some(ready)) = (self.extension(id), self.plugins.ready.get(id)) else { return };
+        if command.is_none() && (open || left) {
+            return; // the second click closes it
+        }
+        let t = &self.tabs[self.active];
+        if t.private {
+            return alert("Extensions don't work in private tabs, so that they can't keep anything of them.");
+        }
+        let popup = self.plugins.buttons.get(id).map(|b| b.popup.clone()).unwrap_or_else(|| e.popup.clone().unwrap_or_default());
+        let web = address::host(&t.url).is_some() && t.live().is_some() && t.shared.ready.get();
+        let (asks, worker, over) = (ready.asks_page && web, ready.worker, t.url.clone());
+        self.drop_press();
+        self.plugins.counter += 1;
+        let n = self.plugins.counter;
+        let shows = command.is_none() && !popup.is_empty();
+        if shows || self.extension_view().is_none() {
+            self.open_popup(id, Some(popup).filter(|_| shows), !(shows && asks));
+        }
+        if !worker || shows && !asks {
+            return;
+        }
+        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, since: Instant::now(), item: format!("Ember {n} {:x}", history::now()), over });
+        self.tick_soon();
+        if self.plugins.bubble.as_ref().is_some_and(|b| b.path.is_none()) {
+            return; // `open_bubble` continues
+        }
+        if asks { self.offer_page() } else { self.act() }
+    }
+
+    fn drop_press(&mut self) {
+        self.plugins.press = None;
+        self.tabs.iter().for_each(|t| drop(t.shared.offered.take()));
+    }
+
+    fn ask_worker(&mut self, stage: Stage, js: String) {
+        if let Some(p) = &mut self.plugins.press {
+            (p.stage, p.js, p.tries, p.waits, p.since) = (stage, js, 0, false, Instant::now());
+            self.tell_worker();
+        }
+    }
+
+    fn tell_worker(&self) {
+        if let (Some(p), Some(view)) = (&self.plugins.press, self.extension_view()) {
+            let n = p.n;
+            webext::tell(&view, &p.id, &p.js, p.tries % 10 == 0, move |r| post(Ev::Plugins(News::Told(n, r))));
+        }
+    }
+
+    fn offer_page(&mut self) {
+        let Some(js) = self.plugins.press.as_ref().map(|p| format!("ember.offer({})", Value::from(p.item.as_str()))) else { return };
+        self.ask_worker(Stage::Offer, js);
+    }
+
+    /// The next part of a click, after an answer or too long without one.
+    fn press_on(&mut self, answer: Option<Value>) {
+        let Some(p) = &mut self.plugins.press else { return };
+        match p.stage {
+            Stage::Offer => {
+                let t = &self.tabs[self.active];
+                match t.live().filter(|_| answer == Some(true.into()) && t.url == p.over) {
+                    Some(l) => {
+                        (p.stage, p.since) = (Stage::Pick, Instant::now());
+                        *t.shared.offered.borrow_mut() = Some(p.item.clone());
+                        t.shared.quiet.set(Some(Instant::now() + Duration::from_millis(500)));
+                        webext::right_click(&l.view);
+                    }
+                    None => self.act(),
+                }
+            }
+            Stage::Pick => {
+                self.tabs.iter().for_each(|t| drop(t.shared.offered.take()));
+                self.ask_worker(Stage::Take, "ember.taken()".into());
+            }
+            Stage::Take => self.act(),
+            Stage::Last => {
+                let id = p.id.clone();
+                self.drop_press();
+                if let Some(url) = answer.as_ref().and_then(Value::as_str).filter(|u| !u.is_empty() && address::extension(u) == Some(&id)) {
+                    self.close_popup();
+                    self.open_popup(&id, Some(url.into()), true);
+                }
+            }
+        }
+    }
+
+    /// The extension has the page now, if it may, and is told.
+    fn act(&mut self) {
+        let Some(p) = &self.plugins.press else { return };
+        if let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.path.is_some()) {
+            b.granted = true;
+            self.drop_press();
+            return self.open_bubble();
+        }
+        let over = Value::from(p.over.as_str());
+        let js = match &p.command {
+            Some(c) => format!("ember.key({},{over})", Value::from(c.as_str())),
+            None => format!("ember.click({over})"),
+        };
+        self.ask_worker(Stage::Last, js);
+    }
+
+    // The pop-up
+
+    fn open_popup(&mut self, id: &str, path: Option<String>, granted: bool) {
+        if self.closing.is_some() || self.ending.is_some() || self.quitting || self.leaving {
+            return;
+        }
+        let at = self.plugins.places.get(id).copied().unwrap_or_else(|| VIEW.with_borrow(|v| v.as_ref().map(View::menu_anchor)).unwrap_or_default());
+        self.plugins.counter += 1;
+        let n = self.plugins.counter;
+        let Ok(hwnd) = bubble_window(self.hwnd, n) else { return };
+        self.plugins.bubble = Some(Bubble { n, id: id.into(), path, over: self.tabs[self.active].url.clone(), hwnd, at, live: None, dressed: false, granted, went: false, size: None, since: Instant::now() });
+        self.tick_soon();
+        if self.env.is_some() {
+            self.start_bubble();
+        } else if !std::mem::replace(&mut self.env_pending, true) {
+            self.start_engine();
+        }
+    }
+
+    /// The engine runs.
+    pub(super) fn start_bubble(&mut self) {
+        if let (Some(env), Some(b)) = (&self.env, self.plugins.bubble.as_ref().filter(|b| b.live.is_none())) {
+            let n = b.n;
+            if let Err(e) = web::controller(env, b.hwnd, false, move |r| post(Ev::Plugins(News::Controller(n, r)))) {
+                post(Ev::Plugins(News::Controller(n, Err(e))));
+            }
+        }
+    }
+
+    fn bubble_ready(&mut self, n: u32, r: Result<ICoreWebView2Controller>) {
+        let alone = self.extension_view().is_none();
+        let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.n == n) else {
+            if let Ok(c) = r { // closed meanwhile
+                unsafe { let _ = c.Close(); }
+            }
+            return;
+        };
+        match r.and_then(|c| webext::dress(c, n, &b.id, &b.over, self.guard.clone())) {
+            Ok(live) => {
+                unsafe { let _ = live.controller.SetBounds(RECT { left: 0, top: 0, right: 25, bottom: 25 }); }
+                tools::prefers_dark(&live.view, self.state.dark_pages);
+                b.live = Some(live);
+                if alone {
+                    self.sync_extensions(); // the engine has only just started
+                }
+            }
+            Err(_) => self.close_popup(),
+        }
+    }
+
+    /// Opens its page once everything is there for it.
+    fn open_bubble(&mut self) {
+        let busy = self.plugins.busy.is_some();
+        let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.dressed && b.granted && !b.went && !busy) else { return };
+        (b.went, b.since) = (true, Instant::now());
+        match (&b.path, &b.live) {
+            (Some(p), Some(l)) => l.navigate(&page_of(&b.id, p)),
+            _ => self.act(),
+        }
+    }
+
+    /// Gives it the size of what is in it, in units of 1/96 inch, and shows it.
+    fn place_bubble(&mut self, width: i32, height: i32) {
+        let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.went) else { return };
+        let first = b.size.replace((width, height)).is_none();
+        unsafe {
+            let mut p = POINT { x: b.at.0, y: b.at.1 };
+            let _ = ClientToScreen(self.hwnd, &mut p);
+            let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
+            let r = within((p.x, p.y), ((width * dpi + 95) / 96, (height * dpi + 95) / 96), m.rcWork);
+            let _ = SetWindowPos(b.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, if first { SWP_SHOWWINDOW } else { SWP_NOACTIVATE });
+            if let Some(l) = &b.live {
+                let _ = l.controller.SetBounds(RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top });
+                if first {
+                    let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+        }
+    }
+
+    /// False if the focus isn't for the pop-up.
+    pub(super) fn focus_bubble(&self) -> bool {
+        let b = self.plugins.bubble.as_ref().filter(|b| unsafe { GetActiveWindow() } == b.hwnd);
+        if let Some(l) = b.and_then(|b| b.live.as_ref()) {
+            unsafe { let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
+        }
+        b.is_some()
+    }
+
+    // The address field
+
+    /// An address of an extension that is there, as it may be typed.
+    pub(super) fn extension_address(&self, text: &str) -> Option<String> {
+        let text = text.trim();
+        address::extension(text).filter(|id| self.plugins.ready.contains_key(*id)).map(|_| text.into())
+    }
+
+    /// What the address field shows for the tab in front: for pages of extensions, whose they are.
+    pub(super) fn shown_address(&self) -> String {
+        let url = &self.tabs[self.active].url;
+        address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| url.clone(), |e| format!("{} (extension)", e.name))
+    }
+}
+
+fn page_of(id: &str, path: &str) -> String {
+    if address::extension(path) == Some(id) { path.into() } else { format!("chrome-extension://{id}/{}", path.trim_start_matches('/')) }
+}
+
+/// A window of this size with its upper right corner here, moved as far as needed to be on the screen.
+fn within((x, y): (i32, i32), (w, h): (i32, i32), screen: RECT) -> RECT {
+    let (w, h) = (w.min(screen.right - screen.left), h.min(screen.bottom - screen.top));
+    let left = (x - w).clamp(screen.left, screen.right - w);
+    let top = y.clamp(screen.top, screen.bottom - h);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+fn bubble_window(owner: HWND, n: u32) -> Result<HWND> {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(bubble_proc), hInstance: instance, lpszClassName: w!("EmberExtension"), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+        RegisterClassW(&class); // fails if it is there already
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EmberExtension"), PCWSTR::null(), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 25, 25, Some(owner), None, Some(instance), None)?;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, n as isize);
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn bubble_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let n = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
+    match msg {
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => post(Ev::Plugins(News::Left(n))),
+        WM_SETFOCUS => post(Ev::FocusPage),
+        WM_CLOSE => post(Ev::Plugins(News::Close(n))),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_ups_stay_on_the_screen() {
+        let screen = RECT { left: 0, top: 0, right: 1000, bottom: 700 };
+        assert_eq!(within((900, 80), (300, 200), screen), RECT { left: 600, top: 80, right: 900, bottom: 280 });
+        assert_eq!(within((100, 80), (300, 200), screen), RECT { left: 0, top: 80, right: 300, bottom: 280 });
+        assert_eq!(within((900, 600), (300, 200), screen), RECT { left: 600, top: 500, right: 900, bottom: 700 });
+        assert_eq!(within((900, 80), (300, 2000), screen), RECT { left: 600, top: 0, right: 900, bottom: 700 });
+    }
+
+    #[test]
+    fn addresses_of_pages() {
+        let id = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+        assert_eq!(page_of(id, "/a/b.html"), format!("chrome-extension://{id}/a/b.html"));
+        assert_eq!(page_of(id, &format!("chrome-extension://{id}/c.html")), format!("chrome-extension://{id}/c.html"));
+        assert_eq!(page_of(id, "https://a.test/"), format!("chrome-extension://{id}/https://a.test/"));
+    }
 }
