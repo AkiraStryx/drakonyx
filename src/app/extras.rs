@@ -314,30 +314,29 @@ impl App {
         }
     }
 
-    /// Limits the engine's new processes, and frees memory if it uses more than the user wants.
+    /// Limits the engine's new processes, and frees memory if it uses more than the user wants, or if Windows runs low.
     pub(super) fn keep_limits(&mut self) {
-        let Some(env) = self.env.as_ref().filter(|_| self.state.ram_limit > 0 || self.state.cpu_limit > 0) else { return };
-        let pids = tools::process_ids(env);
-        if let Some(c) = self.cpu.as_ref().filter(|_| self.state.cpu_limit > 0) {
-            c.hold(&pids);
+        let Some(env) = &self.env else { return };
+        let mut over = false;
+        if self.state.ram_limit > 0 || self.state.cpu_limit > 0 {
+            let pids = tools::process_ids(env);
+            if let Some(c) = self.cpu.as_ref().filter(|_| self.state.cpu_limit > 0) {
+                c.hold(&pids);
+            }
+            over = self.state.ram_limit > 0 && limits::memory(&pids) >> 20 > self.state.ram_limit;
         }
-        if self.state.ram_limit == 0 || limits::memory(&pids) >> 20 <= self.state.ram_limit {
+        let low = limits::windows_is_low();
+        if !over && !low {
             return;
         }
-        // The tab that was left the longest ago goes first. A few at a time: it takes a moment to show.
-        let mut idle: Vec<(Duration, u32)> = (0..self.tabs.len()).filter(|&i| self.may_unload(i))
-            .map(|i| (self.tabs[i].left_at.elapsed(), self.tabs[i].id)).filter(|t| t.0.as_secs() >= 10).collect();
-        idle.sort_by(|a, b| b.cmp(a));
-        let mut left = 3;
-        for (_, id) in idle {
+        let idle = (0..self.tabs.len()).filter(|&i| self.may_unload(i)).map(|i| &self.tabs[i])
+            .map(|t| limits::Idle { id: t.id, left: t.left_at.elapsed(), asleep: t.asleep, refused: Instant::now() < t.refusals.1 }).collect();
+        for (id, unload) in limits::to_free(over, low, idle) {
             let Some(i) = self.index(id) else { continue };
-            match self.tabs[i].live() {
-                Some(l) if !self.tabs[i].asleep => l.prepare_sleep(id), // notes where the user was, and is unloaded next time
-                _ if left > 0 => {
-                    left -= 1;
-                    self.put_away(i);
-                }
-                _ => {}
+            if unload {
+                self.put_away(i);
+            } else if let Some(l) = self.tabs[i].live() {
+                l.prepare_sleep(id); // notes where the user was, and is unloaded next time
             }
         }
     }
@@ -389,7 +388,7 @@ impl App {
     fn install_update(&mut self) {
         let mut lost = vec![];
         for (what, any) in [("Your private tabs will be closed.", self.tabs.iter().any(|t| t.private && !t.url.is_empty())),
-            ("Downloads that haven't finished will stop.", self.tabs.iter().any(|t| t.shared.downloads.get() > 0)),
+            ("Downloads that haven't finished will stop.", !self.fetching.is_empty() || self.tabs.iter().any(|t| t.shared.downloads.get() > 0)),
             ("Text you typed into pages may be lost.", self.tabs.iter().any(|t| t.live().is_some() && t.shared.typed.get()))] {
             if any {
                 lost.push(what);
@@ -479,6 +478,41 @@ impl App {
         }
         if self.leaving && self.parting.is_empty() {
             self.finish(false);
+        }
+    }
+
+    // Downloads that opened in a tab of their own
+
+    /// Whether closing this tab, in which a download started, takes nothing from the user.
+    pub(super) fn only_a_download(&self, i: usize) -> bool {
+        let t = &self.tabs[i];
+        t.from.is_some() && t.shared.untouched_window() && t.can_go() == (false, false) && !t.pinned && t.side.is_none()
+            && !(i == self.active && self.composing()) && self.split.is_none_or(|(a, b)| a != t.id && b != t.id)
+            && self.tabs.iter().any(|o| o.id != t.id && o.side.is_none() && o.workspace == t.workspace)
+    }
+
+    /// Closes a tab, but not the page behind it until its download has ended. `end_fetched` continues.
+    pub(super) fn close_but_fetch(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        let from = t.from;
+        t.opener = from; // the user goes back to where they were
+        (t.wanted, t.url) = (None, "about:blank".into()); // not for "Reopen closed tab", which would fetch the file again
+        if let Content::Live(l) = std::mem::replace(&mut t.content, Content::Empty) {
+            l.show(false);
+            self.fetching.push((l, t.shared.clone(), t.private));
+        }
+        self.close_tab(i);
+        // The list that the engine opened went with the tab.
+        let t = &self.tabs[self.active];
+        if let Some(l) = t.live().filter(|_| Some(t.id) == from && !self.composing()) {
+            l.show_downloads();
+        }
+    }
+
+    pub(super) fn end_fetched(&mut self) {
+        while let Some(n) = self.fetching.iter().position(|f| f.1.downloads.get() == 0) {
+            let (l, _, private) = self.fetching.remove(n);
+            self.let_go(Content::Live(l), private);
         }
     }
 

@@ -1,6 +1,6 @@
 //! What the web engine may use of this PC, and what it does use.
 
-use std::{cell::{Cell, RefCell}, collections::HashMap};
+use std::{cell::{Cell, RefCell}, collections::HashMap, time::Duration};
 #[cfg(test)]
 use std::time::Instant;
 use windows::Win32::{
@@ -105,11 +105,47 @@ pub fn memory(pids: &[u32]) -> u64 {
     }).sum()
 }
 
-/// The memory this PC has, in bytes.
-pub fn total_memory() -> u64 {
+/// Zeros if Windows doesn't say.
+fn status() -> MEMORYSTATUSEX {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
-    m.ullTotalPhys
+    m
+}
+
+/// The memory this PC has, in bytes.
+pub fn total_memory() -> u64 {
+    status().ullTotalPhys
+}
+
+/// Whether Windows itself runs low on memory, whichever program uses it.
+pub fn windows_is_low() -> bool {
+    let m = status();
+    is_low(m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile)
+}
+
+/// Windows has a notice of its own for this, but it only comes with some 64 MB left, when the PC has long been slow.
+/// `promise`: what programs can still ask for. It runs out before the memory does if the page file is small.
+fn is_low(total: u64, free: u64, promise: u64) -> bool {
+    total > 0 && free.min(promise) < (total / 20).min(1 << 30)
+}
+
+/// A background tab that may be unloaded.
+pub struct Idle { pub id: u32, pub left: Duration, pub asleep: bool, pub refused: bool }
+
+/// Which tabs to put to sleep (false) or unload (true) now, the one that was left the longest ago first.
+/// A few at a time: it takes a moment to show. `over`: pages use more than the user wants. `low`: Windows runs low.
+pub fn to_free(over: bool, low: bool, mut idle: Vec<Idle>) -> Vec<(u32, bool)> {
+    let (mut sleep, mut unload) = if over { (usize::MAX, 3) } else if low { (2, 2) } else { return vec![] };
+    idle.retain(|t| t.left.as_secs() >= 10);
+    idle.sort_by_key(|t| std::cmp::Reverse((t.left, t.id)));
+    idle.retain(|t| {
+        // One that won't sleep must not keep the others waiting.
+        let left = if t.asleep { &mut unload } else if over || !t.refused { &mut sleep } else { return false };
+        let go = *left > 0;
+        *left -= go as usize;
+        go
+    });
+    idle.into_iter().map(|t| (t.id, t.asleep)).collect()
 }
 
 #[cfg(test)]
@@ -155,7 +191,7 @@ fn used(pid: u32) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::windows::process::CommandExt, process::{Child, Command}, time::Duration};
+    use std::{os::windows::process::CommandExt, process::{Child, Command}};
 
     /// A process of our own that keeps eight processors busy. It ends by itself if the test can't end it.
     struct Busy(Child);
@@ -247,6 +283,51 @@ mod tests {
         drop((second, open));
         ours.hold(&pids);
         assert!(ours.late.borrow().is_empty());
+    }
+
+    #[test]
+    fn knows_when_windows_is_low() {
+        const GB: u64 = 1 << 30;
+        assert!(!is_low(16 * GB, 4 * GB, 10 * GB) && !is_low(16 * GB, GB, 2 * GB));
+        assert!(is_low(16 * GB, GB / 2, 10 * GB) && is_low(16 * GB, 8 * GB, GB / 2)); // memory, and what may be asked for
+        assert!(!is_low(4 * GB, GB / 4, GB) && is_low(4 * GB, GB / 6, GB)); // a small PC always has less left
+        assert!(!is_low(128 * GB, 2 * GB, 2 * GB) && is_low(128 * GB, GB - 1, 2 * GB)); // and a large one more
+        assert!(!is_low(0, 0, 0)); // Windows didn't say
+        assert!(status().ullTotalPhys > GB && status().ullAvailPageFile > 0);
+    }
+
+    fn idle(id: u32, left: u64, asleep: bool) -> Idle {
+        Idle { id, left: Duration::from_secs(left), asleep, refused: false }
+    }
+
+    #[test]
+    fn frees_the_longest_unused_first() {
+        let tabs = || vec![idle(1, 60, true), idle(2, 500, true), idle(3, 9, true), idle(4, 90, true), idle(5, 300, false), idle(6, 200, false), idle(7, 100, false)];
+        assert_eq!(to_free(false, false, tabs()), []);
+        assert_eq!(to_free(false, true, tabs()), [(2, true), (5, false), (6, false), (4, true)]);
+        assert_eq!(to_free(true, false, tabs()), [(2, true), (5, false), (6, false), (7, false), (4, true), (1, true)]);
+        assert_eq!(to_free(true, true, tabs()), to_free(true, false, tabs()));
+        assert_eq!(to_free(false, true, vec![]), []);
+        // Those that won't sleep let others go first.
+        let mut stuck = tabs();
+        stuck.iter_mut().filter(|t| t.id == 5 || t.id == 6).for_each(|t| t.refused = true);
+        assert_eq!(to_free(false, true, stuck), [(2, true), (7, false), (4, true)]);
+    }
+
+    /// Windows is low for four rounds and then has enough again.
+    #[test]
+    fn stops_when_there_is_enough_again() {
+        let mut open: Vec<Idle> = (1..=9).map(|n| idle(n, 1000 - n as u64, false)).collect();
+        let mut gone = vec![];
+        for low in [true, true, true, true, false, false] {
+            let before = gone.len();
+            for (id, unload) in to_free(false, low, open.iter().map(|t| idle(t.id, t.left.as_secs(), t.asleep)).collect()) {
+                if unload { gone.push(id) } else { open.iter_mut().find(|t| t.id == id).unwrap().asleep = true }
+            }
+            assert!(gone.len() - before <= 2);
+            open.retain(|t| !gone.contains(&t.id));
+        }
+        assert_eq!(gone, [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

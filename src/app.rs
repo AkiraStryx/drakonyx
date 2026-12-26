@@ -157,6 +157,8 @@ pub enum Ev {
     OpenTab { url: String, private: bool, background: bool },
     PopUp { opener: u32, url: String, private: bool, background: bool, sized: bool, pop_up: PopUp },
     CloseTab(u32),
+    /// A download started in a window that a page opened. `empty`: there is nothing else in it.
+    Fetching { id: u32, empty: bool },
     Crashed(u32),
     EngineDied,
     /// The engine ended because it was asked to.
@@ -374,6 +376,8 @@ struct App {
     /// Pages that are closed as soon as `Ev::Kept` arrives, and their numbers in it.
     parting: Vec<(Live, u32)>,
     partings: u32,
+    /// Closed tabs that were only there for a download. Their pages stay until it ends, unseen, so that it isn't cut off.
+    fetching: Vec<(Live, Rc<Shared>, bool)>,
     /// Ember closes for an update, and will be back at once.
     updating: bool,
     /// Where `layout` last put things.
@@ -620,7 +624,7 @@ pub fn run() -> Result<()> {
         let mut app = App {
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
-            env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
+            env: None, env_pending: false, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
             cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![],
         };
@@ -1138,11 +1142,21 @@ impl App {
             }
             Ev::CloseTab(id) => {
                 if let Some(i) = self.index(id) {
+                    // The engine asks for this too, if all that a new window got is a download.
+                    if self.tabs[i].shared.fetched.get() && self.tabs[i].shared.untouched_window() {
+                        if self.only_a_download(i) {
+                            self.close_but_fetch(i);
+                        }
+                        return self.refresh();
+                    }
                     // It wasn't the user who closed it, so they go back to where they were.
                     self.tabs[i].opener = self.tabs[i].from;
                     self.close_tab(i);
                 }
             }
+            Ev::Fetching { id, empty } => if let Some(i) = self.index(id).filter(|&i| self.only_a_download(i)) {
+                if empty { self.close_but_fetch(i) } else if let Some(l) = self.tabs[i].live() { l.if_empty(id) }
+            },
             Ev::Crashed(id) => if let Some(i) = self.index(id) {
                 self.tabs[i].url = self.tabs[i].lasting_url().into();
                 self.empty(i);
@@ -1152,6 +1166,7 @@ impl App {
             Ev::EngineDied if self.closing.is_some() => {}
             Ev::EngineDied => {
                 self.env = None;
+                self.fetching.clear();
                 for p in &self.parting {
                     post(Ev::Kept(p.1, vec![]));
                 }
@@ -1321,6 +1336,7 @@ impl App {
             Ev::Tick => {
                 self.rest_idle_tabs();
                 self.keep_limits();
+                self.end_fetched();
                 self.look_after();
                 dust::wake(self.hwnd);
                 self.watch_attempts();
@@ -1405,6 +1421,7 @@ impl App {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 self.tabs.iter_mut().for_each(Tab::unload);
+                self.fetching.clear();
                 unsafe { let _ = DestroyWindow(self.hwnd); }
     }
 
@@ -1777,7 +1794,8 @@ impl App {
 
     /// Closes the engine and starts it again with the proxy that is needed now.
     fn restart_engine(&mut self) {
-        let any = self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
+        let any = !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
+        self.fetching.clear();
         let last = self.tabs.iter().position(|t| !t.private && t.live().is_some());
         let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty));
         self.tabs.iter_mut().for_each(Tab::unload);

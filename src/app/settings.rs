@@ -128,7 +128,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     }
     add(SIDE, "\u{E767}", "Sounds", "Small sounds when you type, and when you open, close or switch tabs.", on(s.sounds), Item::Do(Cmd::Sounds));
 
-    add(SPEED, "\u{E823}", "Free memory from idle tabs", "A tab you haven't used for this long is emptied, and loads again when you open it. Tabs with sound or typed text are left alone.",
+    add(SPEED, "\u{E823}", "Free memory from idle tabs", "A tab you haven't used for this long is emptied, and loads again when you open it. Tabs with sound or typed text are left alone. If Windows runs low on memory, this happens sooner, even with Never.",
         now(Choice::Unload), Item::Choose(Choice::Unload));
     add(SPEED, "\u{E964}", "Memory limit", "Over the limit, the tabs you left longest ago are emptied. Tabs in use are not, so Ember can still go over it.",
         now(Choice::Memory), Item::Choose(Choice::Memory));

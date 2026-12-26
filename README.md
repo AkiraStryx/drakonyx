@@ -67,6 +67,7 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 
 - **Look and sound:** nine themes or a colour of your own, a sidebar for chat, video and music sites (Ctrl+Shift+E), speed dial on new tabs, and key and tab sounds. Everything but speed dial is off until you turn it on. Sidebar sites are ordinary websites: they use memory while open, and sign-ins are shared with your tabs.
 - **Memory limit:** when web pages use more, Ember unloads the idle tab you left longest ago. It never unloads what you see, private tabs, or tabs that play, download or hold text you typed, so use can go over the limit.
+- **When Windows runs low on memory,** Ember unloads idle tabs in the same way, two at a time, until there is enough again. This is always on.
 - **CPU and network limits** hold for all web pages together. Turning the network limit on for the first time reloads the open pages.
 
 ## Passwords

@@ -14,6 +14,8 @@ pub struct Shared {
     /// Addresses of the windows this page was not allowed to open, oldest first.
     pub popups: RefCell<Vec<String>>,
     pub downloads: Cell<u32>,
+    /// One of them started in a window that a page opened, before anything else did.
+    pub fetched: Cell<bool>,
     /// What the page is sending that is more than a message: the address, and since when.
     uploads: RefCell<Vec<(String, Instant)>>,
     /// When one of those last ended. The next part of a large file may follow.
@@ -137,6 +139,10 @@ impl Shared {
             Some(from) if address::host(page).is_none() => from.page.clone(),
             _ => page.to_string(),
         }
+    }
+    /// A page opened this window, no page has arrived in it, and the user hasn't done anything in it.
+    pub fn untouched_window(&self) -> bool {
+        self.from.borrow().is_some() && !self.touched.get() && !self.typed.get()
     }
     /// A navigation was cancelled, and the one to the better address hasn't started yet.
     pub fn being_replaced(&self) -> bool {
@@ -493,6 +499,10 @@ pub fn attach(
             v4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 shared.downloads.set(shared.downloads.get() + 1);
+                if shared.untouched_window() {
+                    shared.fetched.set(true);
+                    post(Ev::Fetching { id, empty: false });
+                }
                 let (shared, finished) = (shared.clone(), Cell::new(false));
                 let mut token = 0i64;
                 args.DownloadOperation()?.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| {
@@ -1090,6 +1100,24 @@ impl Live {
             let find = self.view.cast::<ICoreWebView2_28>()?.Find()?;
             find.Start(&options, &FindStartCompletedHandler::create(Box::new(|_| Ok(()))))
         })();
+    }
+
+    /// Posts `Ev::Fetching` again if there is nothing in the window: the page that opened it can write in it.
+    pub fn if_empty(&self, id: u32) {
+        unsafe {
+            let _ = self.view.ExecuteScript(w!("!document.body||!document.body.hasChildNodes()"), &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
+                if answer == "true" {
+                    post(Ev::Fetching { id, empty: true });
+                }
+                Ok(())
+            })));
+        }
+    }
+    /// Opens the engine's list of downloads over the page.
+    pub fn show_downloads(&self) {
+        if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
+            unsafe { let _ = v.OpenDefaultDownloadDialog(); }
+        }
     }
 
     pub fn playing_audio(&self) -> bool {
