@@ -169,6 +169,10 @@ impl Shields {
         if !req.is_third_party && address::host(page).is_some_and(|h| self.passed.borrow().contains(&h)) {
             return Verdict::Allow;
         }
+        // Google's question about cookies only goes on once its log has been taken.
+        if address::host(page).is_some_and(|h| h.starts_with("consent.google.") || h == "consent.youtube.com") && url.starts_with("https://play.google.com/log?") {
+            return Verdict::Allow;
+        }
         let r = engine.check_network_request(&req);
         if !r.should_block() {
             return Verdict::Allow;
