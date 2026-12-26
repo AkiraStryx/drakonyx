@@ -78,6 +78,8 @@ pub struct Shared {
     /// The name of an item in the page's menu that Ember picks itself, and until when clicks aren't the user's.
     pub offered: RefCell<Option<String>>,
     pub quiet: Cell<Option<Instant>>,
+    /// The engine's pages in the order they were made.
+    pub born: Cell<u32>,
     /// The hosts of the frames in this page, each with the early script that was added for it.
     frames: RefCell<BTreeMap<String, String>>,
 }
@@ -518,7 +520,7 @@ pub fn attach(
             let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || !from_main_frame(&args));
             args.SetHandled(true)?;
             let url = string(|p| args.Uri(p));
-            if webext::heard_worker(&url, &guard) {
+            if webext::heard_worker(&url, &guard, &view) {
                 return Ok(());
             }
             // What is on screen counts, not what is about to load, and not the frame that asked.

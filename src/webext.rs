@@ -17,7 +17,8 @@ const PAGE: &str = "ember-background.html";
 const LOADED: &str = "loaded.json";
 /// What the user let extensions do beyond what they need to work.
 const GRANTED: &str = "granted.json";
-/// A message from a service worker comes as a window it asks for. This address, the extension's key and what it wants.
+/// A service worker that has something to say asks for a window with this address and the extension's key.
+/// Websites can read the key if the extension lets them read all its files, so this only makes Ember ask the worker.
 const SAYS: &str = "about:blank#ember-";
 
 /// A shortcut of an extension.
@@ -93,7 +94,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
         let place = folder.join(place);
         let old = fs::read_to_string(place.join(SHIM)).ok().and_then(|s| s.strip_prefix("//").map(|s| s.chars().take(32).collect::<String>()));
         ready.key = old.filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_else(new_key);
-        let shim = format!("//{0}\ntry{{{1}\n((c=>m=>{{c({{url:'{SAYS}{0}'+encodeURIComponent(JSON.stringify(m))}},()=>void chrome.runtime.lastError)}})(chrome.tabs.create.bind(chrome.tabs)),'worker','')}}catch(e){{console.error(e)}}\n", ready.key, shim());
+        let shim = format!("//{0}\ntry{{{1}\n(((c,q)=>Object.assign(m=>{{q.push([Date.now(),m]);c({{url:'{SAYS}{0}'}},()=>void chrome.runtime.lastError)}},{{q}}))(chrome.tabs.create.bind(chrome.tabs),[]),'worker','')}}catch(e){{console.error(e)}}\n", ready.key, shim());
         write(&place.join(SHIM), &shim)?;
         if is_old(&manifest) {
             if let Some(name) = theirs {
@@ -360,24 +361,17 @@ pub fn heard(args: &ICoreWebView2WebMessageReceivedEventArgs, guard: &Guard, tab
     true
 }
 
-/// The same for a window that isn't one, but a message from a service worker.
-pub fn heard_worker(url: &str, guard: &Guard) -> bool {
-    let Some(rest) = url.strip_prefix(SAYS) else { return false };
-    let (key, text) = rest.split_at_checked(32).unwrap_or_default();
+/// The same for a window that isn't one: the service worker has messages, which `view` is to get from it.
+pub fn heard_worker(url: &str, guard: &Guard, view: &ICoreWebView2) -> bool {
+    let Some(key) = url.strip_prefix(SAYS) else { return false };
     if let Some(id) = guard.workers.borrow().get(key) {
-        post(Ev::Plugins(News::Says { id: id.clone(), tab: None, text: unescape(text) }));
+        let from = id.clone();
+        tell(view, id, "ember.said()", false, move |r| {
+            let all = r.ok().and_then(|v| serde_json::from_str::<Vec<Value>>(v.as_str()?).ok()).unwrap_or_default();
+            all.iter().for_each(|m| post(Ev::Plugins(News::Says { id: from.clone(), tab: None, text: m.to_string() })));
+        });
     }
     true
-}
-
-fn unescape(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
-    while i < b.len() {
-        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
-        out.push(hex.unwrap_or(b[i]));
-        i += if hex.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Runs something in the service worker of an extension, starting it if it sleeps. `Err(true)`: it isn't there yet, so ask again soon.
@@ -389,8 +383,8 @@ pub fn tell(view: &ICoreWebView2, id: &str, js: &str, first: bool, done: impl Fn
         let Some(target) = target else {
             if first {
                 tools::ask(&view, "ServiceWorker.enable", json!({}), |_| {});
-                tools::ask(&view, "ServiceWorker.startWorker", json!({ "scopeURL": scope }), |_| {});
-                tools::ask(&view, "ServiceWorker.disable", json!({}), |_| {});
+                let after = view.clone();
+                tools::ask(&view, "ServiceWorker.startWorker", json!({ "scopeURL": scope }), move |_| tools::ask(&after, "ServiceWorker.disable", json!({}), |_| {}));
             }
             return done(Err(true));
         };
@@ -491,11 +485,11 @@ pub fn dress(controller: ICoreWebView2Controller, n: u32, id: &str, over: &str, 
         let opener = id.to_string();
         view.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new({
             let guard = guard.clone();
-            move |_, args| {
-                let Some(args) = args else { return Ok(()) };
+            move |view, args| {
+                let (Some(view), Some(args)) = (view, args) else { return Ok(()) };
                 args.SetHandled(true)?;
                 let url = string(|p| args.Uri(p));
-                if !heard_worker(&url, &guard) {
+                if !heard_worker(&url, &guard, &view) {
                     post(Ev::Plugins(News::Opens { id: opener.clone(), url, background: crate::ctrl_down() }));
                 }
                 Ok(())
@@ -520,16 +514,6 @@ pub fn dress(controller: ICoreWebView2Controller, n: u32, id: &str, over: &str, 
             args.PermissionKind(&mut kind)?;
             if guard.refused.borrow().contains(&kind.0) {
                 args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
-            }
-            Ok(())
-        })), t)?;
-        controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else { return Ok(()) };
-            let mut key = 0;
-            args.VirtualKey(&mut key)?;
-            if key == VK_ESCAPE.0 as u32 {
-                args.SetHandled(true)?;
-                post(Ev::Plugins(News::Close(n)));
             }
             Ok(())
         })), t)?;
@@ -607,6 +591,5 @@ mod tests {
     fn asking_for_more() {
         assert!(covers(&["*://*/*"], "https://a.test/*") && covers(&["https://a.test/*"], "https://a.test/*") && covers(&["https://*/*"], "https://b.test/*"));
         assert!(!covers(&["https://a.test/*"], "https://b.test/*") && !covers(&["*://*/*"], "file:///*") && !covers(&[], "<all_urls>") && !covers(&["https://*/*"], "http://a.test/*"));
-        assert_eq!(unescape("%7B%22a%22%3A%22%E2%82%AC%22%7D%"), "{\"a\":\"€\"}%");
     }
 }

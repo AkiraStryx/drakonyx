@@ -67,9 +67,12 @@
     return { id: -1, index: 0, windowId: -1, active: !back, highlighted: !back, pinned: false, incognito: false, url: '', pendingUrl: url };
   });
   const show = async id => {
-    const x = await t.get(id);
-    ask({ do: 'show' }); // the next page that gets the focus comes to the front
-    await w.update(x.windowId, { focused: true });
+    // Ember doesn't know the engine's numbers, but they go up with every page.
+    const list = (await t.query({})).sort((x, y) => x.id - y.id), at = list.findIndex(x => x.id === id);
+    if (at < 0) throw Error(`No tab with id: ${id}.`);
+    if (id === (await current())?.id) return;
+    ask({ do: 'show', at, of: list.length, url: list[at].url || '' });
+    for (let n = 0; n < 20 && (await current(''))?.id !== id; n++) await sleep(50);
   };
   put(T, 'create', async (o = {}) => open(o.url, (o.active ?? o.selected) === false));
   put(T, 'duplicate', async id => open((await t.get(id)).url));
@@ -108,7 +111,8 @@
   // Its size and place are Ember's business.
   put(W, 'update', async (id, o) => {
     const x = id > 0 ? { windowId: id } : await current();
-    if (o?.focused) { ask({ do: 'show' }); await w.update(x.windowId, { focused: true }) }
+    const its = o?.focused && (await all({ windowId: x.windowId }))[0];
+    if (its) await show(its.id);
     return shape(x);
   });
   // The engine only says that another "window" is in front.
@@ -183,6 +187,8 @@
     }
     let waiting = null;
     const press = {
+      /** What this worker has to say since the last time. */
+      said: () => JSON.stringify(ask.q.splice(0).filter(x => Date.now() - x[0] < 5000).map(x => x[1])),
       /** Puts the item there under this name. */
       async offer(title) {
         if (!M) return false;
@@ -211,13 +217,14 @@
 
   // A pop-up is as large as what is in it, within limits. Measured as the engine does in a browser: as narrow as it can be, then as high as it is.
   if (top !== self) return;
+  addEventListener('keydown', e => { if (e.isTrusted && e.key === 'Escape' && !e.defaultPrevented) ask({ do: 'close' }) });
   const sheet = new CSSStyleSheet();
   let last = '', due = 0;
   const measure = () => {
     due = 0;
     const h = document.documentElement, b = document.body;
     if (!h || !b) return;
-    const before = document.adoptedStyleSheets;
+    const before = [...document.adoptedStyleSheets];
     sheet.replaceSync('html{width:min-content!important;min-height:0!important;height:auto!important}');
     document.adoptedStyleSheets = [...before, sheet];
     const width = Math.min(800, Math.max(25, Math.ceil(h.getBoundingClientRect().width)));

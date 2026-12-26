@@ -1062,6 +1062,7 @@ impl App {
             Ev::Ready(id) if self.plugins.holding() && self.tabs.iter().any(|t| t.id == id && !t.private) => self.held.push(id),
             Ev::Ready(id) if self.no_filters_yet() && self.tabs.iter().any(|t| t.id == id && !t.url.is_empty()) => self.held.push(id),
             Ev::Ready(id) => if let (Some(env), Some(i)) = (self.env.clone(), self.index(id)) {
+                let born = self.birth();
                 let t = &mut self.tabs[i];
                 // Its page finds what it had stored, unless the tab went somewhere else meanwhile.
                 let packed = t.packed.take().filter(|p| t.pop_up.is_none() && !t.shared.ready.get() && address::origin(&t.url).as_ref() == Some(&p.origin));
@@ -1071,6 +1072,9 @@ impl App {
                     }
                 }
                 let pop_up = t.pop_up.take();
+                if pop_up.is_some() {
+                    t.shared.born.set(born); // the engine puts another page in its place
+                }
                 if let Content::Live(l) = &t.content {
                     let page = t.url.clone();
                     if pop_up.is_some() {
@@ -1237,6 +1241,7 @@ impl App {
             Ev::EngineDied if self.closing.is_some() => {}
             Ev::EngineDied => {
                 self.close_popup();
+                self.plugins.engine_gone();
                 self.env = None;
                 self.fetching.clear();
                 self.going.clear(); // `forget_late` goes on, and what is left is deleted when it runs again
@@ -1396,7 +1401,7 @@ impl App {
             Ev::RightClick(h @ (Hit::Mark(_) | Hit::More | Hit::Marks), at) => self.mark_options(h, at),
             Ev::RightClick(Hit::Row(i) | Hit::Remove(i), at) => self.row_options(i, at),
             Ev::RightClick(h, at) => self.options(h, at),
-            Ev::Focused(id) => if !self.focused_for_extension(id) { self.focused(id) },
+            Ev::Focused(id) => self.focused(id),
             Ev::Login { id, login } => self.signed_in(id, login),
             Ev::Picture { title, png } => self.keep_picture(&title, png),
             Ev::Tell(text) => {
@@ -1893,6 +1898,7 @@ impl App {
     /// Closes the engine and starts it again with the proxy that is needed now.
     fn restart_engine(&mut self) {
         self.close_popup();
+        self.plugins.engine_gone();
         let any = !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
         let last = self.tabs.iter().position(|t| !t.private && t.live().is_some());
         let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty)).or_else(|| self.page_without_tab());
@@ -2166,8 +2172,9 @@ impl App {
             }
             return;
         };
-        let others = self.tabs.iter().any(|t| !t.private && t.live().is_some());
+        let (others, born) = (self.tabs.iter().any(|t| !t.private && t.live().is_some()), self.birth());
         let t = &mut self.tabs[i];
+        t.shared.born.set(born);
         match r.and_then(|c| web::attach(c, id, t.private, t.shared.clone(), self.shields.clone(), self.guard.clone())) {
             Ok(live) => {
                 // Only as the first page. Later, the user may have signed in somewhere again.

@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The timer for what must not wait for ever.
-pub(super) const TIMER: usize = 78;
+pub(super) const TIMER: usize = 79;
 /// How long pages wait at most until the extensions are in place.
 const HOLD: Duration = Duration::from_millis(2000);
 
@@ -59,13 +59,14 @@ struct Bubble {
     went: bool,
     size: Option<(i32, i32)>,
     since: Instant,
+    born: u32,
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Stage { Offer, Pick, Take, Last }
 
 /// A click on a button or a shortcut, on its way to the extension.
-struct Press { n: u32, id: String, command: Option<String>, stage: Stage, js: String, tries: u32, waits: bool, since: Instant, item: String, over: String }
+struct Press { n: u32, id: String, command: Option<String>, stage: Stage, js: String, tries: u32, waits: bool, asked: Instant, since: Instant, item: String, over: String }
 
 #[derive(Default)]
 pub(super) struct Plugins {
@@ -86,16 +87,22 @@ pub(super) struct Plugins {
     bubble: Option<Bubble>,
     press: Option<Press>,
     counter: u32,
+    births: u32,
     /// The pop-up that closed last, as a click on its button takes the focus from it first.
     left: Option<(String, Instant)>,
     /// Where the button of each was last.
     places: BTreeMap<String, (i32, i32)>,
-    /// An extension wants the page that gets the focus next in front.
-    show: Option<Instant>,
 }
 
 impl Plugins {
     pub(super) fn holding(&self) -> bool { self.until.is_some() }
+
+    /// Nothing that the old engine was asked will be answered.
+    pub(super) fn engine_gone(&mut self) {
+        (self.busy, self.until, self.again) = (None, None, false);
+        self.steps.clear();
+        self.found.clear();
+    }
 }
 
 impl App {
@@ -344,7 +351,7 @@ impl App {
             },
             News::Told(n, r) => if let Some(p) = self.plugins.press.as_mut().filter(|p| p.n == n) {
                 match r {
-                    Err(true) if p.tries < 30 => p.waits = true, // `News::Time` asks again
+                    Err(true) if p.tries < 40 => p.waits = true, // `News::Time` asks again
                     r => self.press_on(r.ok()),
                 }
             },
@@ -387,8 +394,10 @@ impl App {
             self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
         }
         if let Some(p) = &mut self.plugins.press {
-            if std::mem::take(&mut p.waits) {
+            // It can fall asleep again while it is being asked, and then never answers.
+            if std::mem::take(&mut p.waits) || p.stage != Stage::Pick && p.asked.elapsed().as_millis() > 900 {
                 p.tries += 1;
+                p.asked = now;
                 self.tell_worker();
             } else if p.since.elapsed().as_millis() > if p.stage == Stage::Pick { 600 } else { 5000 } {
                 self.press_on(None);
@@ -421,12 +430,18 @@ impl App {
                 let url = format!("{}{}", self.state.search, address::encode(&text("text")));
                 if m["here"] == true && !self.tabs[self.active].private { self.go(url) } else { self.open_for(id, &url, false) }
             }
-            "show" => self.plugins.show = Some(Instant::now() + Duration::from_millis(1000)),
+            "show" => {
+                let n = |name: &str| m[name].as_u64().unwrap_or(u64::MAX) as usize;
+                if let Some(i) = self.tab_at(n("at"), n("of"), &text("url")) {
+                    self.activate(i);
+                }
+            }
             // Not over what the user does in another program.
             "popup" => if unsafe { GetForegroundWindow() } == self.hwnd && self.plugins.bubble.is_none() && !self.tabs[self.active].private {
                 self.press(id, None);
             },
             "typed" => if let Some(tab) = tab { self.with(tab, |t| t.shared.typed.set(true)) },
+            "close" if in_popup => self.close_popup(),
             "size" if in_popup => {
                 let n = |name: &str, max| m[name].as_i64().unwrap_or(0).clamp(25, max) as i32;
                 self.place_bubble(n("width", 800), n("height", 600));
@@ -461,13 +476,28 @@ impl App {
         if background { self.load(at) } else { self.activate(at) }
     }
 
-    /// Something in the engine got the focus. Returns whether that was for an extension.
-    pub(super) fn focused_for_extension(&mut self, id: u32) -> bool {
-        let wanted = self.plugins.show.is_some_and(|t| Instant::now() < t);
-        let Some(i) = self.index(id).filter(|&i| wanted && i != self.active && !self.tabs[i].private && self.tabs[i].side.is_none()) else { return false };
-        self.plugins.show = None;
-        self.activate(i);
-        true
+    /// The tab of the engine's page number `at` of `of`, whose address is `url` if the extension may know it.
+    fn tab_at(&self, at: usize, of: usize, url: &str) -> Option<usize> {
+        let usable = |i: &usize| !self.tabs[*i].private && self.tabs[*i].side.is_none() && self.tabs[*i].live().is_some();
+        let fits = |i: &usize| url.is_empty() || self.tabs[*i].live().is_some_and(|l| l.source() == url);
+        let mut all: Vec<(u32, Option<usize>)> = self.tabs.iter().enumerate().filter(|t| !t.1.private && t.1.live().is_some()).map(|(i, t)| (t.shared.born.get(), Some(i))).collect();
+        all.extend(self.plugins.bubble.iter().filter(|b| b.live.is_some()).map(|b| (b.born, None)));
+        all.extend(self.fetching.iter().filter(|f| !f.2).map(|f| (f.1.born.get(), None)));
+        all.sort_unstable();
+        if all.len() == of {
+            if let Some(i) = all.get(at).and_then(|a| a.1).filter(fits).filter(usable) {
+                return Some(i);
+            }
+        }
+        // There are more than Ember knows of, so only the address can tell, if no other has the same.
+        let mut same = (0..self.tabs.len()).filter(|i| !url.is_empty() && usable(i) && fits(i));
+        same.next().filter(|_| same.next().is_none())
+    }
+
+    /// The engine has made a page.
+    pub(super) fn birth(&mut self) -> u32 {
+        self.plugins.births += 1;
+        self.plugins.births
     }
 
     /// Asks the user for what an extension wants on top of what it has. It starts anew with that.
@@ -516,7 +546,7 @@ impl App {
         if !worker || shows && !asks {
             return;
         }
-        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, since: Instant::now(), item: format!("Ember {n} {:x}", history::now()), over });
+        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, asked: Instant::now(), since: Instant::now(), item: format!("Ember {n} {:x}", history::now()), over });
         self.tick_soon();
         if self.plugins.bubble.as_ref().is_some_and(|b| b.path.is_none()) {
             return; // `open_bubble` continues
@@ -531,7 +561,7 @@ impl App {
 
     fn ask_worker(&mut self, stage: Stage, js: String) {
         if let Some(p) = &mut self.plugins.press {
-            (p.stage, p.js, p.tries, p.waits, p.since) = (stage, js, 0, false, Instant::now());
+            (p.stage, p.js, p.tries, p.waits, p.since, p.asked) = (stage, js, 0, false, Instant::now(), Instant::now());
             self.tell_worker();
         }
     }
@@ -606,7 +636,7 @@ impl App {
         self.plugins.counter += 1;
         let n = self.plugins.counter;
         let Ok(hwnd) = bubble_window(self.hwnd, n) else { return };
-        self.plugins.bubble = Some(Bubble { n, id: id.into(), path, over: self.tabs[self.active].url.clone(), hwnd, at, live: None, dressed: false, granted, went: false, size: None, since: Instant::now() });
+        self.plugins.bubble = Some(Bubble { n, id: id.into(), path, over: self.tabs[self.active].url.clone(), hwnd, at, live: None, dressed: false, granted, went: false, size: None, since: Instant::now(), born: 0 });
         self.tick_soon();
         if self.env.is_some() {
             self.start_bubble();
@@ -626,7 +656,7 @@ impl App {
     }
 
     fn bubble_ready(&mut self, n: u32, r: Result<ICoreWebView2Controller>) {
-        let alone = self.extension_view().is_none();
+        let (alone, born) = (self.extension_view().is_none(), self.birth());
         let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.n == n) else {
             if let Ok(c) = r { // closed meanwhile
                 unsafe { let _ = c.Close(); }
@@ -637,7 +667,7 @@ impl App {
             Ok(live) => {
                 unsafe { let _ = live.controller.SetBounds(RECT { left: 0, top: 0, right: 25, bottom: 25 }); }
                 tools::prefers_dark(&live.view, self.state.dark_pages);
-                b.live = Some(live);
+                (b.live, b.born) = (Some(live), born);
                 if alone {
                     self.sync_extensions(); // the engine has only just started
                 }
@@ -672,6 +702,9 @@ impl App {
             if let Some(l) = &b.live {
                 let _ = l.controller.SetBounds(RECT { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top });
                 if first {
+                    // Made while its window was hidden, so the engine takes it for hidden.
+                    let _ = l.controller.SetIsVisible(false);
+                    let _ = l.controller.SetIsVisible(true);
                     let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                 }
             }
