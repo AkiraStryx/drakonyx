@@ -70,12 +70,21 @@ fn warning(may: &[&String]) -> &'static str {
     if all { "\n\nThat means it can see everything you do on websites, including passwords and everything else you type. Only go ahead if you trust whoever made it." } else { "" }
 }
 
+const HELD: &str = "Off while the VPN is on";
+
+/// Whether this is a PNG of a sensible size. Its maker could have put anything there, so little of it reaches Windows' decoders.
+fn is_picture(data: &[u8]) -> bool {
+    let size = |at: usize| data.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR") && [size(16), size(20)].iter().all(|s| (1..=2048).contains(s))
+}
+
 /// The question before one is added.
 fn question(e: &Extension) -> String {
     let all: Vec<_> = e.may.iter().collect();
     let what = Some(plain(&e.description, 200)).filter(|d| !d.is_empty()).map(|d| d + "\n\n").unwrap_or_default();
     let may = if all.iter().all(|m| is_remark(m)) { "It asks for nothing special.\n\n" } else { "What it may do:\n" };
-    format!("{what}Version {} from {}.\n\n{}{}", e.version, shop(e.store), format!("{may}{}", list(&all)).trim_end(), warning(&all))
+    let signed = if e.store == Store::Opera { " Ember checked that its maker signed it. Opera, unlike Chrome's store, doesn't sign its files as well." } else { "" };
+    format!("{what}Version {} from {}.{signed}\n\n{}{}", e.version, shop(e.store), format!("{may}{}", list(&all)).trim_end(), warning(&all))
 }
 
 /// The settings of all extensions, for the rows of the page: (name, what is known about it, whether it is on).
@@ -137,7 +146,8 @@ impl App {
             }
             let file = extensions::folder(&self.dir, e).join(path);
             let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 2_000_000);
-            Icon::from_png(&ui::small_png(&std::fs::read(file).ok().filter(|_| small)?)?)
+            let data = if small { std::fs::read(file).ok()? } else { return None };
+            Icon::from_png(&ui::small_png(Some(&data).filter(|d| is_picture(d))?)?)
         }).clone()
     }
 
@@ -152,7 +162,7 @@ impl App {
             any: !all.is_empty(),
             news: all.iter().any(asks),
             private: t.private,
-            pinned: if t.private { vec![] } else { self.pinned().into_iter().map(|i| (all[i].name.clone(), self.addon_picture(&all[i]))).collect() },
+            pinned: if t.private { vec![] } else { self.pinned().into_iter().map(|i| (if self.held_for_vpn(&all[i]) { format!("{} (off while the VPN is on)", all[i].name) } else { all[i].name.clone() }, self.addon_picture(&all[i]))).collect() },
             offer: self.addons.offered.as_ref().map(|o| if self.addons.adding.iter().any(|a| a.offer == *o) { Offering::Adding }
                 else if self.added(o).is_some() { Offering::Added } else { Offering::Add }),
         }
@@ -286,7 +296,7 @@ impl App {
             Hit::Addon(n) => if let Some(&i) = self.pinned().get(n) {
                 let e = &self.state.extensions[i];
                 // One without a pop-up does its work by itself.
-                if e.popup.is_some() || e.clickable { self.command(Cmd::UseAddon(i)) } else { self.menu_below(h) }
+                if (e.popup.is_some() || e.clickable) && !self.held_for_vpn(e) { self.command(Cmd::UseAddon(i)) } else { self.menu_below(h) }
             },
             _ => self.menu_below(h),
         }
@@ -328,7 +338,7 @@ impl App {
         let size = 16 * VIEW.with_borrow(|v| v.as_ref().map_or(96, |v| v.dpi)) as i32 / 96;
         for (i, e) in all.iter().enumerate() {
             // Its picture is where the tick would be, so that is also said in words.
-            sub(menu, &format!("{}{}", e.name, match (e.on, e.pinned) { (false, _) => " (off)", (_, true) => " (pinned)", _ => "" }), |m| self.fill_addon(i, m, item));
+            sub(menu, &format!("{}{}", e.name, match (e.on, e.pinned) { (false, _) => " (off)", _ if self.held_for_vpn(e) => " (off while the VPN is on)", (_, true) => " (pinned)", _ => "" }), |m| self.fill_addon(i, m, item));
             match self.addon_picture(e).and_then(|p| p.menu_bitmap(size)) {
                 Some(p) => set_picture(menu, p),
                 None => picture(menu, PUZZLE),
@@ -352,12 +362,16 @@ impl App {
         if asks(e) {
             item(menu, "Update: it wants to do more…", Cmd::UpdateAddon(i), false);
         }
-        if e.on && (e.popup.is_some() || e.clickable) && !self.tabs[self.active].private {
+        let held = e.on && self.held_for_vpn(e);
+        if held {
+            note(menu, HELD);
+        }
+        if e.on && !held && (e.popup.is_some() || e.clickable) && !self.tabs[self.active].private {
             item(menu, "Open", Cmd::UseAddon(i), false);
         }
         item(menu, "On", Cmd::SwitchAddon(i), e.on);
         item(menu, "Pin to toolbar", Cmd::PinAddon(i), e.pinned);
-        if e.on && e.options.is_some() {
+        if e.on && !held && e.options.is_some() {
             item(menu, "Its settings", Cmd::AddonSettings(i), false);
         }
         item(menu, "What it may do…", Cmd::AddonRights(i), false);
@@ -419,11 +433,15 @@ impl App {
         self.activate(at);
     }
 
-    /// Gives the rows of the settings their pictures.
+    /// Gives the rows of the settings their pictures, and says which are off because of the VPN.
     pub(super) fn picture_rows(&self, rows: &mut [(String, Row, Item)]) {
         for (_, row, item) in rows {
             if let Item::Do(Cmd::SwitchAddon(i)) = item {
-                row.icon = self.state.extensions.get(*i).and_then(|e| self.addon_picture(e));
+                let Some(e) = self.state.extensions.get(*i) else { continue };
+                row.icon = self.addon_picture(e);
+                if e.on && self.held_for_vpn(e) {
+                    row.detail = format!("{HELD}. {}", row.detail);
+                }
             }
         }
     }
@@ -486,6 +504,13 @@ mod tests {
     }
 
     #[test]
+    fn only_sensible_pictures() {
+        let png = |w: u32, h: u32| [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(), &w.to_be_bytes(), &h.to_be_bytes()].concat();
+        assert!(is_picture(&png(128, 128)) && !is_picture(&png(0, 5)) && !is_picture(&png(60000, 60000)));
+        assert!(!is_picture(&png(16, 16)[..20]) && !is_picture(b"") && !is_picture(b"BM") && !is_picture(b"<svg/>"));
+    }
+
+    #[test]
     fn says_what_it_may_do() {
         assert!(question(&one("1", &["See and change all websites"])).contains("passwords"));
         assert!(question(&one("1", &["Read and change your data on every site"])).contains("passwords"));
@@ -496,6 +521,7 @@ mod tests {
         // The words that the store's side uses.
         assert!(question(&one("1", &["Read and change everything on all websites"])).contains("passwords"));
         assert!(question(&one("1", &["Take full control of every page, and of files"])).contains("passwords"));
+        assert!(question(&Extension { store: Store::Opera, ..one("1", &[]) }).contains("Opera, unlike") && !question(&one("1", &[])).contains("signed"));
         assert_eq!(plain("A\n\n\u{202e}B\t C", 60), "A B C");
         assert_eq!(plain(&"x".repeat(99), 60).len(), 60);
     }
