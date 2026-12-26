@@ -127,6 +127,31 @@ pub enum Hit { SearchBox, Engine, PopUps, Section(usize), None, Tab(usize), Clos
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Place { Before(usize), Into(usize) }
 
+/// What is dragged where the tabs are: a tab or a whole group, by its id, as the strip can change meanwhile.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Held { Tab(u32), Group(u32) }
+
+/// Where it would go when let go, also by ids.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Landing {
+    /// Before this tab, or after all others; in this group, or in none; and among the pinned tabs or not.
+    /// A held group ignores `group` and is never pinned: `before` is then never inside another group.
+    Slot { before: Option<u32>, group: Option<u32>, pinned: bool },
+    /// Together with this tab: into its group, or into a new one of the two.
+    Onto(u32),
+}
+
+/// A drag in progress.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Lift {
+    pub held: Held,
+    /// Where in the tab or name it was taken, from its left and top edge.
+    pub grip: (i32, i32),
+    pub at: (i32, i32),
+    /// `None` when letting go here changes nothing.
+    pub to: Option<Landing>,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum VpnLight { On, Off, Connecting, Failing }
 
@@ -232,6 +257,7 @@ pub fn png_size(data: &[u8]) -> Option<(u32, u32)> {
 
 #[derive(Default)]
 pub struct TabView {
+    pub id: u32,
     pub title: String,
     pub icon: Option<Rc<Icon>>,
     pub private: bool,
@@ -246,6 +272,7 @@ pub struct TabView {
 }
 
 pub struct GroupView {
+    pub id: u32,
     pub name: String,
     pub color: u32,
     /// Only its name shows, and the active tab if that is one of them.
@@ -325,6 +352,8 @@ pub struct View {
     pub marks: Vec<Mark>,
     /// Set while an entry of the bar is being dragged.
     pub drop: Option<Place>,
+    /// Set while a tab or a group is being dragged.
+    pub lift: Option<Lift>,
     pub groups: Vec<GroupView>,
     /// The tabs are a column at the left instead of a strip at the top.
     pub vertical: bool,
@@ -699,8 +728,133 @@ impl View {
 
     /// Whether the mouse is where the tabs are.
     pub fn over_tabs(&self, x: i32, y: i32) -> bool {
-        let c = if self.vertical { self.column() } else { RECT { left: self.side_width(), top: 0, right: self.width, bottom: self.s(STRIP) } };
+        let c = self.tabs_area();
         !self.fullscreen && x >= c.left && x < c.right && y >= c.top && y < c.bottom
+    }
+
+    /// What a press at `h` can drag, and where it is.
+    pub fn hold(&self, h: Hit) -> Option<(Held, RECT)> {
+        let held = match h {
+            Hit::Tab(i) => Held::Tab(self.tabs.get(i)?.id),
+            Hit::Group(i) => Held::Group(self.groups.get(i)?.id),
+            _ => return None,
+        };
+        Some((held, self.hit_rect(h)))
+    }
+
+    /// Where a tab or the name of a group is now.
+    pub fn held_rect(&self, held: Held) -> RECT {
+        self.hit_rect(match held {
+            Held::Tab(id) => self.tabs.iter().position(|t| t.id == id).map_or(Hit::None, Hit::Tab),
+            Held::Group(id) => self.groups.iter().position(|g| g.id == id).map_or(Hit::None, Hit::Group),
+        })
+    }
+
+    /// Whether this line is what is dragged, or part of it.
+    fn holds(&self, held: Held, line: Line) -> bool {
+        match (held, line) {
+            (Held::Tab(id), Line::Tab(i)) => self.tabs[i].id == id,
+            (Held::Group(id), Line::Tab(i)) => self.group_of(i).is_some_and(|g| g.id == id),
+            (Held::Group(id), Line::Group(g)) => self.groups[g].id == id,
+            _ => false,
+        }
+    }
+
+    /// Where every line begins and ends along the strip or the column, also those scrolled out of it.
+    fn spans(&self) -> Vec<(Line, i32, i32)> {
+        let lines = self.lines();
+        if self.vertical {
+            let (top, first, row) = (self.column_lines(lines.len()).0, self.first_line(lines.len()), self.s(ROW));
+            return lines.into_iter().enumerate().map(|(i, l)| (l, top + (i as i32 - first as i32) * row, top + (i as i32 + 1 - first as i32) * row)).collect();
+        }
+        let t = self.tab_rects();
+        lines.into_iter().map(|l| (l, match l { Line::Group(g) => t.groups[g], Line::Tab(i) => t.tabs[i] })).map(|(l, r)| (l, r.left, r.right)).collect()
+    }
+
+    /// Where the lines that show in the column begin and end.
+    fn column_span(&self, all: usize) -> (i32, i32) {
+        let (top, fit) = self.column_lines(all);
+        (top, top + fit.min(all) as i32 * self.s(ROW))
+    }
+
+    fn tabs_area(&self) -> RECT {
+        if self.vertical { self.column() } else { RECT { left: self.side_width(), top: 0, right: self.width, bottom: self.s(STRIP) } }
+    }
+
+    /// Where `held` would go if let go at (x, y). `still` is set once the mouse has rested there for a moment.
+    pub fn landing(&self, held: Held, _grip: (i32, i32), x: i32, y: i32, still: bool) -> Option<Landing> {
+        let (a, far) = (self.tabs_area(), self.s(24));
+        if self.fullscreen || x < a.left - far || x >= a.right + far || y < a.top - far || y >= a.bottom + far {
+            return None;
+        }
+        // The held tab, or the first one of the held group.
+        let own = (0..self.tabs.len()).find(|i| self.holds(held, Line::Tab(*i)))?;
+        let whole = matches!(held, Held::Group(_));
+        let spans = self.spans();
+        let at = if self.vertical { let (top, end) = self.column_span(spans.len()); y.clamp(top, end) } else { x };
+        let group = |i: usize| self.tabs[i].group.filter(|g| *g < self.groups.len());
+        let next = |from: usize| (from..self.tabs.len()).find(|i| !self.holds(held, Line::Tab(*i))).map(|i| self.tabs[i].id);
+
+        if still && !whole && !self.tabs[own].pinned && self.over_tabs(x, y) {
+            let onto = spans.iter().find_map(|&(l, from, to)| match l {
+                Line::Tab(i) if at >= from + (to - from) / 4 && at < to - (to - from) / 4 => Some(i),
+                _ => None,
+            });
+            if let Some(i) = onto.filter(|&i| i != own && !self.tabs[i].pinned && (group(i).is_none() || group(i) != group(own))) {
+                return Some(Landing::Onto(self.tabs[i].id));
+            }
+        }
+        // The active tab of a collapsed group stays in it while the mouse is still over its place.
+        if let Some(g) = self.group_of(own).filter(|g| g.collapsed && !whole) {
+            if spans.iter().any(|&(l, from, to)| self.holds(held, l) && at >= from && at < to) {
+                return Some(Landing::Slot { before: next(own), group: Some(g.id), pinned: false });
+            }
+        }
+        // All else, with every group that nothing can go into as one line.
+        let mut rest: Vec<(Line, i32, i32)> = Vec::new();
+        for &(l, from, to) in spans.iter().filter(|s| !self.holds(held, s.0)) {
+            let name = match l { Line::Tab(i) => group(i).filter(|g| whole || self.groups[*g].collapsed).map(Line::Group), _ => None };
+            match rest.last_mut() {
+                Some(last) if Some(last.0) == name => last.2 = to,
+                _ => rest.push((l, from, to)),
+            }
+        }
+        let pinned = |l: Line| matches!(l, Line::Tab(i) if self.tabs[i].pinned);
+        let pins = rest.iter().filter(|l| pinned(l.0)).count();
+        let mut n = rest.iter().filter(|(_, from, to)| at >= (from + to) / 2).count();
+        if whole {
+            n = n.max(pins);
+        }
+        let before = rest.get(n).and_then(|l| next(match l.0 { Line::Tab(i) => i, Line::Group(g) => self.tabs.iter().position(|t| t.group == Some(g))? }));
+        if whole {
+            return Some(Landing::Slot { before, group: None, pinned: false });
+        }
+        // Whether the mouse has not passed the last of these lines, the held one included.
+        let within = |these: &dyn Fn(Line) -> bool| spans.iter().rev().find(|s| these(s.0)).is_some_and(|s| at < s.2);
+        if n < pins || n == pins && within(&pinned) {
+            return Some(Landing::Slot { before, group: None, pinned: true });
+        }
+        let last = n.checked_sub(1).and_then(|i| match rest[i].0 { Line::Group(g) => Some(g), Line::Tab(i) => group(i) }).filter(|g| !self.groups[*g].collapsed);
+        let in_group = |g: usize, l: Line| matches!(l, Line::Tab(i) if group(i) == Some(g));
+        let joined = last.filter(|&g| rest.get(n).is_some_and(|l| in_group(g, l.0)) || within(&|l| in_group(g, l)));
+        Some(Landing::Slot { before, group: joined.map(|g| self.groups[g].id), pinned: false })
+    }
+
+    /// While dragging near the top or bottom of a column that has more tabs: how far to scroll it now.
+    pub fn drag_scroll(&self, y: i32) -> i32 {
+        // Not while the mouse is away from the column.
+        if !self.vertical || self.fullscreen || self.lift.is_some_and(|l| l.to.is_none()) {
+            return 0;
+        }
+        let all = self.lines().len();
+        let ((top, end), first, near) = (self.column_span(all), self.first_line(all), self.s(ROW / 2));
+        if first > 0 && y < top + near {
+            -1
+        } else if first + self.column_lines(all).1 < all && y >= end - near {
+            1
+        } else {
+            0
+        }
     }
 
     /// Scrolls the column of tabs so that the active one shows.
@@ -1684,22 +1838,23 @@ impl View {
     fn paint_tabs(&self, c: &Canvas) {
         let at = self.tab_rects();
         if let Some(name) = &self.workspace {
-            let (r, lit) = (at.workspace, self.hover == Hit::Workspace);
+            let (r, lit) = (at.workspace, self.lit(Hit::Workspace));
             c.round(r, self.s(8), if lit { hover() } else { surface() });
             let arrow = r.right - self.s(22);
             c.text(name, RECT { left: r.left + self.s(11), right: arrow, ..r }, self.fonts.bold, text(), DT_END_ELLIPSIS);
             c.text("\u{E70D}", RECT { left: arrow, right: r.right - self.s(5), ..r }, self.fonts.small, dim(), DT_CENTER);
         }
         for (i, r) in at.groups.iter().enumerate().filter(|(_, r)| r.right > r.left) {
-            self.paint_group(c, i, *r);
+            self.paint_group(c, i, *r, self.lit(Hit::Group(i)));
         }
         for (i, t) in self.tabs.iter().enumerate().filter(|(i, _)| at.tabs[*i].right > at.tabs[*i].left) {
-            self.paint_tab(c, i, t, at.tabs[i]);
+            self.paint_tab(c, i, t, at.tabs[i], false);
         }
         if !self.vertical {
-            return self.glyph(c, Hit::Plus, "\u{E710}", text());
+            self.glyph(c, Hit::Plus, "\u{E710}", text());
+            return self.paint_lift(c, &at);
         }
-        let (r, lit) = (at.plus, self.hover == Hit::Plus);
+        let (r, lit) = (at.plus, self.lit(Hit::Plus));
         if lit {
             c.round(r, self.s(8), hover());
         }
@@ -1714,12 +1869,113 @@ impl View {
             let y = top + (room - size) * first as i32 / (all - fit) as i32;
             c.round(rect(self.column().right - self.s(6), y, self.s(4), size), self.s(2), hover());
         }
+        self.paint_lift(c, &at);
     }
 
-    fn paint_group(&self, c: &Canvas, i: usize, r: RECT) {
+    /// Under the mouse, which lights nothing up here while something is dragged.
+    fn lit(&self, h: Hit) -> bool {
+        self.lift.is_none() && self.hover == h
+    }
+
+    /// Where the line goes that marks a slot, along the strip or the column.
+    fn mark_at(&self, held: Held, before: Option<u32>, group: Option<u32>, pinned: bool) -> Option<i32> {
+        let spans = self.spans();
+        let find = |l: Line| spans.iter().position(|s| s.0 == l);
+        let of = |i: usize| self.group_of(i).map(|g| g.id);
+        let own = spans.iter().position(|s| self.holds(held, s.0));
+        let mut n = match before.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+            None => spans.len(),
+            // Before the name of a group, or among its tabs. Only the dragged tab itself can stay among hidden ones.
+            Some(i) if of(i).is_some() && of(i) != group => find(Line::Group(self.tabs[i].group?))?,
+            Some(i) => find(Line::Tab(i)).or(own)?,
+        };
+        // What stays where it is has the line at its beginning.
+        let stays = match held {
+            Held::Tab(id) => self.tabs.iter().position(|t| t.id == id).is_some_and(|i| of(i) == group && self.tabs[i].pinned == pinned),
+            Held::Group(_) => true,
+        };
+        while stays && n > 0 && self.holds(held, spans[n - 1].0) {
+            n -= 1;
+        }
+        let gap = if self.vertical { 0 } else { self.s(3) / 2 + 1 };
+        let at = spans.get(n).map(|s| s.1 - gap).or(spans.last().map(|s| s.2 + gap))?;
+        // Very many tabs run past the window.
+        let (from, to) = if self.vertical { self.column_span(spans.len()) } else { (self.side_width(), self.width - self.s(4)) };
+        Some(at.min(to).max(from))
+    }
+
+    /// What is being dragged, and where it would go.
+    fn paint_lift(&self, c: &Canvas, at: &Tabs) {
+        let Some(l) = self.lift else { return };
+        let Some(first) = (0..self.tabs.len()).find(|i| self.holds(l.held, Line::Tab(*i))) else { return };
+        // Its place fades.
+        let names = at.groups.iter().enumerate().map(|(i, r)| (Line::Group(i), *r));
+        for (_, r) in names.chain(at.tabs.iter().enumerate().map(|(i, r)| (Line::Tab(i), *r))).filter(|(n, r)| r.right > r.left && self.holds(l.held, *n)) {
+            c.blend(RECT { right: r.right + 1, bottom: r.bottom + 1, ..r }, 1, bg(), 150);
+        }
+        let area = self.tabs_area();
+        if let Some(Landing::Slot { before, group, pinned }) = l.to {
+            let color = group.and_then(|id| self.groups.iter().find(|g| g.id == id)).map_or(accent(), |g| g.color);
+            if let Some(p) = self.mark_at(l.held, before, group, pinned) {
+                let (w, dot) = (self.s(3), self.s(8));
+                if self.vertical {
+                    let left = area.left + self.s(if group.is_some() { 11 } else { 5 });
+                    c.round(RECT { left, right: area.right - self.s(8), top: p - w / 2, bottom: p - w / 2 + w + 1 }, w / 2, color);
+                    c.round(rect(left - self.s(2), p - dot / 2, dot + 1, dot + 1), dot / 2, color);
+                } else {
+                    c.round(RECT { left: p - w / 2, right: p - w / 2 + w + 1, top: self.s(3), bottom: area.bottom }, w / 2, color);
+                    c.round(rect(p - dot / 2, area.bottom - dot - 1, dot + 1, dot + 1), dot / 2, color);
+                }
+            }
+        }
+        // The colour of the tab it goes together with, which may be too small to see under it.
+        let onto = self.tabs.iter().position(|t| l.to == Some(Landing::Onto(t.id))).map(|i| self.group_of(i).map_or(accent(), |g| g.color));
+        let count = self.tabs.iter().filter(|t| t.group == self.tabs[first].group).count();
+        let (group, count) = match l.held {
+            Held::Tab(_) => (None, String::new()),
+            // A collapsed group has the number in its name.
+            Held::Group(_) => (self.tabs[first].group, if self.group_of(first).is_some_and(|g| g.collapsed) { String::new() } else { format!("{count} tab{}", if count == 1 { "" } else { "s" }) }),
+        };
+        let was = at.tabs[first];
+        let w = match group {
+            Some(g) => self.chip_width(c, g) + self.s(12) + if count.is_empty() { 0 } else { c.width(&count, self.fonts.text) + self.s(8) },
+            // Only its icon, so that the tab under it can be seen.
+            None if onto.is_some() => self.s(34),
+            None if self.vertical => area.right - area.left - self.s(31),
+            None if self.tabs[first].pinned => self.s(PINNED - 3),
+            // Wide enough to read when there are many.
+            None => (was.right - was.left).max(self.s(120)),
+        };
+        let grip = if onto.is_some() { (w / 2, self.s(ROW / 2)) } else { l.grip };
+        // Along the tabs it follows the mouse, across them it stays, a little aside so that the line can be seen.
+        let keep = |v: i32, from: i32, to: i32| v.min(to).max(from);
+        let r = if self.vertical {
+            let (top, end) = self.column_span(self.lines().len());
+            let left = if onto.is_some() { keep(l.at.0 - grip.0, area.left + self.s(8), area.right - w - self.s(9)) } else { area.left + self.s(22) };
+            rect(left, keep(l.at.1 - grip.1, top, end - self.s(ROW - 4)), w.min(area.right - self.s(9) - left), self.s(ROW - 4))
+        } else {
+            let from = if self.workspace.is_some() { at.workspace.right + self.s(8) } else { area.left + self.s(8) };
+            let w = w.min(area.right - self.s(4) - from);
+            rect(keep(l.at.0 - grip.0, from, area.right - self.s(4) - w), self.s(2), w, self.s(26))
+        };
+        if r.right <= r.left {
+            return;
+        }
+        let grown = |by: i32| RECT { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by };
+        let edge = self.s(1);
+        c.blend(RECT { top: r.top + edge, bottom: r.bottom + self.s(3), ..grown(self.s(2)) }, self.s(9), 0, 70);
+        c.round(grown(edge), self.s(8) + edge, onto.unwrap_or(mix(surface(), text(), 40)));
+        c.round(r, self.s(8), surface());
+        let Some(g) = group else { return self.paint_tab(c, first, &self.tabs[first], r, true) };
+        let chip = rect(r.left + self.s(6), (r.top + r.bottom - self.s(20)) / 2, self.chip_width(c, g).min(r.right - r.left - self.s(12)), self.s(20));
+        self.paint_group(c, g, chip, false);
+        c.text(&count, RECT { left: chip.right + self.s(8), right: r.right - self.s(4), ..r }, self.fonts.text, text(), DT_END_ELLIPSIS);
+    }
+
+    fn paint_group(&self, c: &Canvas, i: usize, r: RECT, lit: bool) {
         let g = &self.groups[i];
         let count = self.count(i);
-        let color = if self.hover == Hit::Group(i) { mix(g.color, 0xffffff, 25) } else { g.color };
+        let color = if lit { mix(g.color, 0xffffff, 25) } else { g.color };
         let chip = if self.vertical {
             // As wide as in the strip, but the whole row can be clicked.
             let w = self.chip_width(c, i).min(r.right - r.left);
@@ -1741,11 +1997,20 @@ impl View {
         c.text(&g.name, RECT { left: chip.left + self.s(8), right, ..chip }, self.fonts.bold, ink(color), DT_END_ELLIPSIS);
     }
 
-    fn paint_tab(&self, c: &Canvas, i: usize, t: &TabView, r: RECT) {
+    /// `afloat` is the tab in the hand, which has its own background.
+    fn paint_tab(&self, c: &Canvas, i: usize, t: &TabView, r: RECT, afloat: bool) {
         let active = i == self.active;
-        let hovered = matches!(self.hover, Hit::Tab(n) | Hit::Close(n) if n == i);
+        let hovered = self.lit(Hit::Tab(i)) || self.lit(Hit::Close(i));
         let partner = self.split.is_some() && self.partner == Some(i);
-        if self.vertical {
+        let onto = !afloat && self.lift.is_some_and(|l| l.to == Some(Landing::Onto(t.id)));
+        if afloat {
+        } else if onto {
+            // The dragged tab goes together with this one.
+            let color = self.group_of(i).map_or(accent(), |g| g.color);
+            let (r, w) = (RECT { bottom: r.bottom - self.s(if self.vertical { 0 } else { 3 }), ..r }, self.s(2));
+            c.round(r, self.s(8), color);
+            c.round(RECT { left: r.left + w, top: r.top + w, right: r.right - w, bottom: r.bottom - w }, self.s(6), mix(surface(), color, 25));
+        } else if self.vertical {
             if active || hovered || partner {
                 c.round(r, self.s(8), if active { surface() } else { tint() });
             }
@@ -1758,7 +2023,7 @@ impl View {
         } else if hovered || partner {
             c.round(RECT { bottom: r.bottom - self.s(4), ..r }, self.s(8), tint());
         }
-        if let Some(g) = self.group_of(i) {
+        if let Some(g) = self.group_of(i).filter(|_| !afloat) {
             if self.vertical {
                 // Joins the line of the next tab, unless that is the last one.
                 let more = self.group_of(i + 1).is_some_and(|n| ptr::eq(n, g)) && !g.collapsed;
@@ -1767,17 +2032,17 @@ impl View {
                 c.fill(rect(r.left + self.s(2), r.bottom - self.s(2), r.right - r.left - self.s(3), self.s(2)), g.color);
             }
         }
-        let color = if active || partner { text() } else if t.asleep { faint() } else { dim() };
+        let color = if active || partner || onto || afloat { text() } else if t.asleep { faint() } else { dim() };
         let width = r.right - r.left;
-        let narrow = t.pinned && !self.vertical;
+        let narrow = t.pinned && !self.vertical || afloat && width <= self.s(34);
         let mut x = r.left + if narrow { (width - self.s(16)) / 2 } else { self.s(10) };
-        let line = |x| rect(x, r.top + self.s(if self.vertical { 8 } else { 9 }), self.s(16), self.s(16));
+        let line = |x| rect(x, r.top + if afloat { (r.bottom - r.top - self.s(16)) / 2 } else { self.s(if self.vertical { 8 } else { 9 }) }, self.s(16), self.s(16));
         let sound = if t.muted { "\u{E74F}" } else if t.playing { "\u{E767}" } else { "" };
         // A small tab has room for one of the two.
         let beside = width > self.s(100);
         // A pinned tab keeps its icon, as nothing else says what it is.
         let corner = narrow && width > self.s(34);
-        let close = self.close_rect(i, r);
+        let close = self.close_rect(i, r).filter(|_| !afloat);
         // Nor is there room for the icon beside the button of a small tab.
         let covered = close.is_some_and(|c| c.left < x + self.s(16));
         if width > self.s(if narrow { 18 } else { 34 }) && !covered {
@@ -1796,7 +2061,7 @@ impl View {
             x += self.s(24);
             if corner && !sound.is_empty() {
                 let at = rect(box_.right - self.s(5), box_.top - self.s(6), self.s(15), self.s(15));
-                c.round(at, self.s(7), if active { surface() } else if hovered || partner { tint() } else { bg() });
+                c.round(at, self.s(7), if active || afloat { surface() } else if hovered || partner { tint() } else { bg() });
                 c.text(sound, at, self.fonts.small, if t.muted { dim() } else { accent() }, DT_CENTER);
             }
         }
@@ -1943,7 +2208,7 @@ impl View {
 
     fn glyph(&self, c: &Canvas, h: Hit, glyph: &str, color: u32) {
         let r = self.hit_rect(h);
-        if self.hover == h {
+        if self.lit(h) {
             c.round(r, self.s(8), hover());
         }
         c.text(glyph, r, self.fonts.icon, color, DT_CENTER);
@@ -2029,6 +2294,11 @@ impl Canvas {
     }
 
     fn round(&self, r: RECT, radius: i32, rgb: u32) {
+        self.blend(r, radius, rgb, 255);
+    }
+
+    /// Lets what is under it show through, unless `alpha` is 255.
+    fn blend(&self, r: RECT, radius: i32, rgb: u32, alpha: u32) {
         let r = self.at(r);
         let (x, y, w, h, d) = (r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1, radius * 2);
         unsafe {
@@ -2039,7 +2309,7 @@ impl Canvas {
             GdipAddPathArcI(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
             GdipAddPathArcI(path, x, y + h - d, d, d, 90.0, 90.0);
             GdipClosePathFigure(path);
-            GdipCreateSolidFill(0xff00_0000 | rgb, &mut brush);
+            GdipCreateSolidFill(alpha << 24 | rgb, &mut brush);
             GdipFillPath(self.g, brush as *mut GpBrush, path);
             GdipDeleteBrush(brush as *mut GpBrush);
             GdipDeletePath(path);
@@ -2096,7 +2366,7 @@ mod tests {
 
     fn view(marks: &[(&str, bool)]) -> View {
         start_gdiplus();
-        let mut v = View { engine: String::new(), pop_ups: 0, typing_on_top: false,
+        let mut v = View { lift: None, engine: String::new(), pop_ups: 0, typing_on_top: false,
             width: 1000, height: 600, dpi: 96, tabs: vec![], active: 0, back: false, forward: false, starred: false, shield_on: true,
             shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), again: false, logo: None, panel: None, marks: vec![], drop: None,
             groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, side_blank: None,
@@ -2120,7 +2390,8 @@ mod tests {
         v.tabs = vec![t("Inbox", None, 0xffe05040), t("Patch notes for the new season", Some(0), 0xff4080f0), TabView { playing: true, ..t("Live: finals", Some(0), 0xff9146ff) },
             t("Hidden one", Some(1), 0), t("Hidden two", Some(1), 0), TabView { muted: true, ..t("Radio", None, 0xff30b060) }, t("New tab", None, 0),
             TabView { asleep: true, ..t("Recipes", Some(2), 0) }];
-        v.groups = [("Raids", 0, false), ("Work", 5, true), ("", 3, false), ("No tabs", 1, false)].map(|(name, c, collapsed)| GroupView { name: name.into(), color: GROUP_COLORS[c].1, collapsed }).into();
+        v.tabs.iter_mut().zip(1..).for_each(|(t, id)| t.id = id);
+        v.groups = [("Raids", 0, false), ("Work", 5, true), ("", 3, false), ("No tabs", 1, false)].map(|(name, c, collapsed)| GroupView { id: 100 + c as u32, name: name.into(), color: GROUP_COLORS[c].1, collapsed }).into();
         (v.active, v.partner, v.split) = (6, Some(2), Some(true));
         v.workspace = Some("Gaming".into());
         let app = |name: &str, glyph, color| SideView { name: name.into(), glyph, color, icon: None, open: false, live: false, playing: false };
@@ -2679,6 +2950,325 @@ mod tests {
         assert!(there(&v, Hit::Tab(3)));
         v.tabs[0].group = Some(77); // a group that is no longer there
         assert!(there(&v, Hit::Tab(0)));
+    }
+
+    /// Pinned 1 and 2, then 3, Raids with 4 and 5, Work with 6 and 7 folded, 8, a group without a name with 9, and 10.
+    fn dragging(width: i32, height: i32, dpi: u32, vertical: bool) -> View {
+        let mut v = full(width * dpi as i32 / 96, height * dpi as i32 / 96, dpi, vertical);
+        v.tabs.insert(0, TabView { icon: Icon::from_png(&test_png(32, 0xff30b060)), ..tab("Pinned") });
+        v.tabs.insert(1, tab("Pinned too"));
+        v.tabs.push(tab("Last"));
+        for (t, id) in v.tabs.iter_mut().zip(1..) {
+            t.id = id;
+            t.pinned = id < 3;
+        }
+        // 8 is one of two after Work; the other one goes.
+        v.tabs.remove(8);
+        v.tabs.iter_mut().zip(1..).for_each(|(t, id)| t.id = id);
+        (v.active, v.split, v.partner, v.side_open) = (2, None, None, None);
+        v
+    }
+
+    fn everywhere(mut test: impl FnMut(&mut View)) {
+        for vertical in [false, true] {
+            for dpi in [96, 144] {
+                for extras in [true, false] {
+                    let mut v = dragging(1500, 700, dpi, vertical);
+                    if !extras {
+                        (v.workspace, v.side_on) = (None, false);
+                        v.side.clear();
+                    }
+                    test(&mut v);
+                }
+            }
+        }
+    }
+
+    /// A point this many percent along a tab or a name.
+    fn along(v: &View, h: Hit, percent: i32) -> (i32, i32) {
+        let r = v.hit_rect(h);
+        assert!(r.right > r.left, "{h:?} doesn't show");
+        let part = |a: i32, b: i32, on: bool| if on { a + (b - a) * percent / 100 } else { (a + b) / 2 };
+        (part(r.left, r.right, !v.vertical), part(r.top, r.bottom, v.vertical))
+    }
+
+    fn land(v: &View, held: Held, (x, y): (i32, i32)) -> Option<Landing> { v.landing(held, (0, 0), x, y, false) }
+
+    fn slot(before: u32, group: u32, pinned: bool) -> Option<Landing> {
+        Some(Landing::Slot { before: (before > 0).then_some(before), group: (group > 0).then_some(group), pinned })
+    }
+
+    /// The tabs after letting go there: id, group and whether it is pinned.
+    fn landed(v: &View, held: Held, to: Landing) -> Vec<(u32, Option<u32>, bool)> {
+        let all = v.tabs.iter().enumerate().map(|(i, t)| (v.holds(held, Line::Tab(i)), (t.id, v.group_of(i).map(|g| g.id), t.pinned)));
+        let (mut own, mut rest): (Vec<_>, Vec<_>) = all.partition(|t| t.0);
+        let Landing::Slot { before, group, pinned } = to else { panic!("not a slot") };
+        if matches!(held, Held::Tab(_)) {
+            (own[0].1.1, own[0].1.2) = (group, pinned);
+        }
+        let at = before.map_or(rest.len(), |id| rest.iter().position(|t| t.1.0 == id).expect("before what is dragged"));
+        rest.splice(at..at, own);
+        rest.into_iter().map(|t| t.1).collect()
+    }
+
+    #[test]
+    fn dragged_tabs_land_between_others() {
+        everywhere(|v| {
+            for (held, over, percent, to) in [
+                (10, Hit::Tab(2), 40, slot(3, 0, false)),
+                (10, Hit::Tab(2), 60, slot(4, 0, false)),
+                (10, Hit::Group(0), 20, slot(4, 0, false)), // before the name
+                (10, Hit::Group(0), 80, slot(4, 100, false)), // after it
+                (10, Hit::Tab(3), 60, slot(5, 100, false)),
+                (10, Hit::Tab(4), 80, slot(6, 100, false)), // over the last one
+                (10, Hit::Group(1), 20, slot(6, 0, false)), // past it
+                (10, Hit::Group(1), 80, slot(8, 0, false)), // past the hidden ones
+                (10, Hit::Tab(8), 80, slot(0, 103, false)),
+                (10, Hit::Tab(9), 50, slot(0, 0, false)),
+                (3, Hit::Tab(9), 80, slot(0, 0, false)),
+                (3, Hit::Group(0), 20, slot(4, 0, false)),
+                (4, Hit::Group(0), 20, slot(5, 0, false)), // out of its group, before the name
+                (4, Hit::Group(0), 80, slot(5, 100, false)),
+                (4, Hit::Tab(4), 80, slot(6, 100, false)),
+                (5, Hit::Tab(4), 80, slot(6, 100, false)),
+                (5, Hit::Group(1), 20, slot(6, 0, false)),
+                (9, Hit::Tab(8), 90, slot(10, 103, false)), // the only one of its group
+                (9, Hit::Tab(9), 20, slot(10, 0, false)),
+                (9, Hit::Tab(9), 80, slot(0, 0, false)),
+                // Pinned ones.
+                (3, Hit::Tab(0), 20, slot(1, 0, true)),
+                (3, Hit::Tab(0), 80, slot(2, 0, true)),
+                (4, Hit::Tab(1), 80, slot(3, 0, true)),
+                (3, Hit::Tab(2), 10, slot(4, 0, false)),
+                (1, Hit::Tab(1), 80, slot(3, 0, true)),
+                (1, Hit::Tab(2), 20, slot(3, 0, false)),
+                (1, Hit::Tab(3), 60, slot(5, 100, false)),
+                (2, Hit::Tab(0), 20, slot(1, 0, true)),
+            ] {
+                assert_eq!(land(v, Held::Tab(held), along(v, over, percent)), to, "{held} over {over:?} at {percent}, column {}, {}", v.vertical, v.dpi);
+            }
+            // Only one is pinned, and it is the dragged one.
+            v.tabs[1].pinned = false;
+            assert_eq!(land(v, Held::Tab(1), along(v, Hit::Tab(0), 90)), slot(2, 0, true));
+            assert_eq!(land(v, Held::Tab(1), along(v, Hit::Tab(1), 20)), slot(2, 0, false));
+            // Nothing is pinned.
+            v.tabs[0].pinned = false;
+            assert_eq!(land(v, Held::Tab(3), along(v, Hit::Tab(0), 10)), slot(1, 0, false));
+        });
+    }
+
+    #[test]
+    fn folded_groups_are_passed_as_one() {
+        everywhere(|v| {
+            v.active = 6; // the second one of Work, which shows
+            let ends = |v: &View| (v.hit_rect(Hit::Group(1)), v.hit_rect(Hit::Tab(6)));
+            let (a, b) = ends(v);
+            let mid = if v.vertical { (a.top + b.bottom) / 2 } else { (a.left + b.right) / 2 };
+            let by = v.s(5);
+            let at = |p: i32| if v.vertical { ((a.left + a.right) / 2, p) } else { (p, (a.top + a.bottom) / 2) };
+            for held in [Held::Tab(3), Held::Tab(10), Held::Group(100)] {
+                assert_eq!(land(v, held, at(mid - by)), slot(6, 0, false));
+                assert_eq!(land(v, held, at(mid + by)), slot(8, 0, false));
+            }
+            // Its own tab stays while the mouse is over its place, and then leaves.
+            assert_eq!(land(v, Held::Tab(7), along(v, Hit::Tab(6), 50)), slot(8, 105, false));
+            assert_eq!(land(v, Held::Tab(7), along(v, Hit::Tab(7), 20)), slot(8, 0, false));
+            assert_eq!(land(v, Held::Tab(7), along(v, Hit::Group(1), 10)), slot(6, 0, false));
+            v.active = 5;
+            assert_eq!(land(v, Held::Tab(6), along(v, Hit::Tab(5), 50)), slot(7, 105, false));
+            assert_eq!(v.landing(Held::Tab(3), (0, 0), along(v, Hit::Tab(5), 50).0, along(v, Hit::Tab(5), 50).1, true), Some(Landing::Onto(6)));
+        });
+    }
+
+    #[test]
+    fn dragged_groups_stay_out_of_others() {
+        everywhere(|v| {
+            for (held, over, percent, to) in [
+                (100, Hit::Tab(0), 10, 3), // never among the pinned ones
+                (100, Hit::Tab(2), 20, 3),
+                (100, Hit::Tab(4), 50, 6), // over itself
+                (100, Hit::Tab(9), 80, 0),
+                (103, Hit::Tab(4), 90, 6), // past the middle of Raids
+                (103, Hit::Group(0), 50, 4),
+                (105, Hit::Group(0), 90, 4),
+                (105, Hit::Tab(7), 80, 9),
+                (105, Hit::Tab(8), 90, 10),
+            ] {
+                assert_eq!(land(v, Held::Group(held), along(v, over, percent)), slot(to, 0, false), "{held} over {over:?} at {percent}, column {}, {}", v.vertical, v.dpi);
+            }
+            let (x, y) = along(v, Hit::Tab(7), 50);
+            assert!(matches!(v.landing(Held::Group(100), (0, 0), x, y, true), Some(Landing::Slot { .. })));
+        });
+    }
+
+    #[test]
+    fn resting_on_a_tab_puts_them_together() {
+        everywhere(|v| {
+            let rest = |v: &View, held, over, percent| { let (x, y) = along(v, over, percent); v.landing(held, (0, 0), x, y, true) };
+            for percent in [30, 50, 70] {
+                assert_eq!(rest(v, Held::Tab(3), Hit::Tab(7), percent), Some(Landing::Onto(8)));
+                assert_eq!(rest(v, Held::Tab(4), Hit::Tab(8), percent), Some(Landing::Onto(9))); // of another group
+            }
+            assert_eq!(rest(v, Held::Tab(3), Hit::Tab(7), 15), slot(8, 0, false));
+            assert_eq!(rest(v, Held::Tab(3), Hit::Tab(7), 85), slot(9, 0, false));
+            for (held, over) in [(4, 4), (3, 0), (1, 7), (8, 7)] { // the same group, pinned ones, itself
+                assert!(matches!(rest(v, Held::Tab(held), Hit::Tab(over), 50), Some(Landing::Slot { .. })), "{held} {over}");
+            }
+        });
+    }
+
+    #[test]
+    fn letting_go_elsewhere_changes_nothing() {
+        everywhere(|v| {
+            let a = v.tabs_area();
+            let (x, y, far) = ((a.left + a.right) / 2, (a.top + a.bottom) / 2, v.s(24));
+            for (x, y) in [(a.left - far - 1, y), (a.right + far, y), (x, a.top - far - 1), (x, a.bottom + far)] {
+                assert_eq!((land(v, Held::Tab(3), (x, y)), land(v, Held::Group(100), (x, y))), (None, None));
+            }
+            for (x, y) in [(a.left - far, y), (a.right + far - 1, y), (x, a.top - far), (x, a.bottom + far - 1)] {
+                assert!(land(v, Held::Tab(3), (x, y)).is_some() && land(v, Held::Group(100), (x, y)).is_some());
+            }
+            for held in [Held::Tab(99), Held::Group(99), Held::Group(101)] { // gone, or without tabs
+                assert_eq!(land(v, held, (x, y)), None);
+            }
+            v.fullscreen = true;
+            assert_eq!((land(v, Held::Tab(3), (x, y)), v.drag_scroll(y)), (None, 0));
+        });
+    }
+
+    /// Wherever it goes, groups stay in one piece and pinned tabs first; and over its own place nothing changes.
+    #[test]
+    fn every_landing_keeps_the_order_sound() {
+        for (w, h, more) in [(1500, 700, 0), (420, 300, 0), (420, 300, 30), (900, 420, 60)] {
+            for (dpi, vertical) in [(96, false), (96, true), (144, false), (144, true)] {
+                let mut v = dragging(w, h, dpi, vertical);
+                v.tabs.extend((0..more).map(|i| TabView { id: 20 + i, group: (i % 10 < 4).then_some(4 + i as usize / 10), ..tab("More") }));
+                v.groups.extend((0..6).map(|i| GroupView { id: 200 + i, name: "More".into(), color: 0x5fcf80, collapsed: i % 2 == 1 }));
+                for active in [2, 5, 6, v.tabs.len() - 1] {
+                    v.active = active;
+                    v.reveal_tab();
+                    let now: Vec<_> = v.tabs.iter().enumerate().map(|(i, t)| (t.id, v.group_of(i).map(|g| g.id), t.pinned)).collect();
+                    let (a, rects) = (v.tabs_area(), v.tab_rects());
+                    let held = v.tabs.iter().map(|t| Held::Tab(t.id)).chain([100, 105, 103].map(Held::Group));
+                    for held in held {
+                        for p in (0..if vertical { a.bottom - a.top } else { a.right - a.left }).step_by(7) {
+                            let (x, y) = if vertical { (a.left + 30, a.top + p) } else { (a.left + p, 15) };
+                            let to = land(&v, held, (x, y)).unwrap();
+                            let after = landed(&v, held, to);
+                            let mut groups: Vec<_> = after.iter().map(|t| t.1).collect();
+                            groups.dedup();
+                            let mut once: Vec<_> = groups.iter().flatten().collect();
+                            once.sort();
+                            assert!(once.windows(2).all(|w| w[0] != w[1]), "{held:?} {to:?} splits a group: {after:?}");
+                            assert!(after.windows(2).all(|w| w[0].2 || !w[1].2) && !after.iter().any(|t| t.2 && t.1.is_some()), "{held:?} {to:?}: {after:?}");
+                            let own = rects.tabs.iter().enumerate().any(|(i, r)| v.holds(held, Line::Tab(i)) && if vertical { y >= r.top && y < r.bottom } else { x >= r.left && x < r.right });
+                            assert!(!own || after == now, "{held:?} {to:?} over its own place, column {vertical}, {dpi}");
+                            let Landing::Slot { before, group, pinned } = to else { unreachable!() };
+                            let mark = v.mark_at(held, before, group, pinned).unwrap();
+                            assert!(if vertical { mark >= a.top && mark <= a.bottom } else { mark >= a.left && mark <= a.right }, "{mark}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_columns_scroll_while_dragging() {
+        for dpi in [96, 144] {
+            let mut v = dragging(900, 400, dpi, true);
+            v.tabs.extend((20..50).map(|id| TabView { id, ..tab("More") }));
+            let a = v.column();
+            let (top, end) = v.column_span(v.lines().len());
+            assert_eq!([top, (top + end) / 2, end - 1, a.bottom].map(|y| v.drag_scroll(y)), [0, 0, 1, 1]);
+            v.scroll_tabs(5);
+            assert_eq!([a.top, top, (top + end) / 2, end - 1].map(|y| v.drag_scroll(y)), [-1, -1, 0, 1]);
+            // At the edges it lands beside a line that shows, not among those scrolled out.
+            assert_eq!(land(&v, Held::Tab(49), (a.left + 30, a.top)), land(&v, Held::Tab(49), (a.left + 30, top)));
+            v.lift = Some(Lift { held: Held::Tab(3), grip: (0, 0), at: (999, end), to: None });
+            assert_eq!(v.drag_scroll(end), 0);
+            v.lift = None;
+            v.scroll_tabs(99);
+            assert_eq!([top, end - 1].map(|y| v.drag_scroll(y)), [-1, 0]);
+            v.tabs.truncate(3);
+            assert_eq!([top, a.bottom].map(|y| v.drag_scroll(y)), [0, 0]);
+            v.vertical = false;
+            assert_eq!(v.drag_scroll(0), 0);
+        }
+    }
+
+    /// Set EMBER_PICTURE to a folder to keep the pictures.
+    #[test]
+    fn draws_what_is_dragged() {
+        let _theme = theme_lock();
+        let keep = |px: &[u32], v: &View, name: &str| {
+            let Some(dir) = std::env::var_os("EMBER_PICTURE") else { return };
+            let path = windows::core::HSTRING::from(std::path::Path::new(&dir).join(format!("{name}.png")).as_path());
+            let png = windows::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+            unsafe {
+                let mut bmp = ptr::null_mut();
+                GdipCreateBitmapFromScan0(v.width, v.height, v.width * 4, 0x22009, Some(px.as_ptr() as *const u8), &mut bmp); // 32 bits, no alpha
+                GdipSaveImageToFile(Icon(bmp).0 as _, &path, &png, ptr::null());
+            }
+        };
+        let states = [("tab", Held::Tab(3), Hit::Tab(7), 70, false), ("join", Held::Tab(10), Hit::Tab(3), 70, false), ("onto", Held::Tab(3), Hit::Tab(7), 50, true), ("onto-group", Held::Tab(10), Hit::Tab(4), 50, true),
+            ("pin", Held::Tab(8), Hit::Tab(0), 70, false), ("pinned", Held::Tab(1), Hit::Tab(1), 70, false), ("group", Held::Group(100), Hit::Tab(7), 70, false), ("folded", Held::Group(105), Hit::Tab(2), 20, false),
+            ("nameless", Held::Group(103), Hit::Tab(2), 20, false), ("rest", Held::Tab(5), Hit::Tab(4), 50, false)];
+        for (n, theme) in (0..THEMES.len()).enumerate() {
+            set_theme(theme, None);
+            for (dpi, width, more) in [(96, 1500, 0), (144, 1100, 0), (96, 560, 14)] {
+                for vertical in [false, true] {
+                    if n > 0 && (dpi, vertical, more) != (96, n % 2 == 1, 0) {
+                        continue;
+                    }
+                    let mut v = dragging(width, if vertical { 620 } else { 130 }, dpi, vertical);
+                    v.tabs.extend((0..more).map(|i| TabView { id: 20 + i, ..tab("More") }));
+                    v.logo = None; // it moves
+                    for &(name, held, over, percent, still) in &states {
+                        v.hover = Hit::None;
+                        v.lift = None;
+                        let plain = pixels(&v, 0x0123fe);
+                        let (x, y) = along(&v, over, percent);
+                        let to = v.landing(held, (v.s(12), v.s(12)), x, y, still);
+                        v.lift = Some(Lift { held, grip: (v.s(12), v.s(12)), at: (x, y), to });
+                        let px = pixels(&v, 0x0123fe);
+                        keep(&px, &v, &format!("{name}-{}-{dpi}-{width}-{theme}", if vertical { "column" } else { "strip" }));
+                        // The line, or the edge of the tab it goes to, in the right colour.
+                        let color = match (name, over) { ("join" | "onto-group" | "rest", _) => GROUP_COLORS[0].1, _ => accent() };
+                        let count = |px: &[u32]| px.iter().filter(|c| **c == color).count();
+                        assert!(count(&px) > count(&plain) || name == "rest", "{name} {dpi} {width} {vertical}: {to:?}");
+                        // Only the part with the tabs changes, and the mouse lights nothing up.
+                        let a = v.tabs_area();
+                        let same = |i: usize| { let (x, y) = (i as i32 % v.width, i as i32 / v.width); x < a.left || x >= a.right || y < a.top || y >= a.bottom };
+                        assert!((0..px.len()).all(|i| px[i] == plain[i] || !same(i)), "{name} {dpi} {width} {vertical}");
+                        for h in [Hit::Tab(3), Hit::Close(3), Hit::Group(0), Hit::Plus, Hit::Workspace] {
+                            v.hover = h;
+                            assert!(pixels(&v, 0x0123fe) == px, "{name} {h:?}");
+                            if name != "tab" { break; }
+                        }
+                        // Away from the tabs, and gone meanwhile.
+                        v.lift = Some(Lift { held, grip: (0, 0), at: (v.width * 2, v.height * 2), to: None });
+                        pixels(&v, 0);
+                        v.hover = Hit::None;
+                        v.lift = Some(Lift { held: Held::Tab(99), grip: (0, 0), at: (x, y), to: Some(Landing::Slot { before: Some(98), group: Some(97), pinned: false }) });
+                        assert!(pixels(&v, 0x0123fe) == plain);
+                    }
+                }
+            }
+        }
+        set_theme(0, None);
+    }
+
+    #[test]
+    fn a_pressed_tab_knows_when_it_slips() {
+        let mut v = full(1600, 900, 96, false);
+        v.active = 4; // in the folded group
+        let (held, from) = v.hold(Hit::Tab(5)).unwrap();
+        assert_eq!((held, v.held_rect(held)), (Held::Tab(v.tabs[5].id), from));
+        v.active = 5;
+        assert_ne!(v.held_rect(held), from);
+        assert_eq!(v.held_rect(Held::Tab(999)), RECT::default());
+        assert!(v.hold(Hit::Plus).is_none());
     }
 
     #[test]

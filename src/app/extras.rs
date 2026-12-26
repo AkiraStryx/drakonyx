@@ -46,6 +46,95 @@ fn arranged(groups: &[Option<u32>]) -> Vec<usize> {
     order
 }
 
+/// What decides where a tab is in the strip. `here`: it is in the strip of this workspace.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Spot { id: u32, group: Option<u32>, pinned: bool, here: bool }
+
+/// All tabs after a drag, or `None` if it changes nothing or what it is about has gone. `fresh` is the number for a new group.
+/// Only tabs of this workspace change places, and only with each other.
+fn moved(all: &[Spot], held: Held, to: Landing, fresh: u32) -> Option<Vec<Spot>> {
+    let old: Vec<Spot> = all.iter().filter(|s| s.here).copied().collect();
+    let is_held = |s: &Spot| match held { Held::Tab(id) => s.id == id, Held::Group(g) => s.group == Some(g) };
+    let (mut taken, mut rest): (Vec<Spot>, Vec<Spot>) = old.iter().copied().partition(is_held);
+    if taken.is_empty() {
+        return None;
+    }
+    let (at, group, pinned) = match to {
+        Landing::Onto(id) => {
+            // Pinned tabs have no groups, and a group doesn't go into another one.
+            let t = rest.iter().position(|s| s.id == id && !s.pinned).filter(|_| matches!(held, Held::Tab(_)))?;
+            let group = *rest[t].group.get_or_insert(fresh);
+            (t + 1, Some(group), false)
+        }
+        Landing::Slot { before, group, pinned } => {
+            let from = match before { Some(b) => old.iter().position(|s| s.id == b)?, None => old.len() };
+            // Before itself is before what follows it.
+            let mut at = old[..from].iter().filter(|s| !is_held(s)).count();
+            let pinned = pinned && matches!(held, Held::Tab(_));
+            let group = group.filter(|_| !pinned && matches!(held, Held::Tab(_)));
+            if group.is_some() && !old.iter().any(|s| s.group == group) {
+                return None;
+            }
+            let pins = rest.iter().filter(|s| s.pinned).count();
+            at = if pinned { at.min(pins) } else { at.max(pins) };
+            let first = rest.iter().position(|s| group.is_some() && s.group == group);
+            if let Some(first) = first {
+                at = at.clamp(first, first + rest.iter().filter(|s| s.group == group).count());
+            } else {
+                // Not into the middle of another group, but after it.
+                while at > 0 && rest.get(at).is_some_and(|s| s.group.is_some() && s.group == rest[at - 1].group) {
+                    at += 1;
+                }
+            }
+            (at, group, pinned)
+        }
+    };
+    if let Held::Tab(_) = held {
+        taken.iter_mut().for_each(|s| (s.group, s.pinned) = (group, pinned));
+    }
+    rest.splice(at..at, taken);
+    if rest == old {
+        return None;
+    }
+    let mut next = rest.into_iter();
+    Some(all.iter().map(|s| if s.here { next.next().unwrap_or(*s) } else { *s }).collect())
+}
+
+/// One step to the right or left for a tab of this strip: past its neighbour, or into or out of a group.
+/// It goes past a folded group (`folded`), and a tab that is alone in its group takes the group along.
+fn stepped(strip: &[Spot], id: u32, right: bool, folded: &[u32]) -> Option<(Held, Landing)> {
+    let i = strip.iter().position(|s| s.id == id)?;
+    let t = strip[i];
+    let next = if right { i + 1 } else { i.wrapping_sub(1) };
+    let n = strip.get(next).filter(|n| n.pinned == t.pinned);
+    let size = |g: Option<u32>| strip.iter().filter(|s| s.group == g).count();
+    let slot = |before: usize, group| Landing::Slot { before: strip.get(before).map(|s| s.id), group, pinned: t.pinned };
+    let past = |by: usize| if right { i + 1 + by } else { i - by };
+    let own = t.group.filter(|_| size(t.group) > 1);
+    if own.is_some() && t.group.is_some_and(|g| folded.contains(&g)) {
+        // Its place among the hidden ones can't be seen, so it leaves at once.
+        let end = if right { strip.iter().rposition(|s| s.group == own)? + 1 } else { strip.iter().position(|s| s.group == own)? };
+        return Some((Held::Tab(id), slot(end, None)));
+    }
+    if own.is_some() {
+        let inside = n.is_some_and(|n| n.group == own);
+        return Some((Held::Tab(id), if inside { slot(past(1), own) } else { slot(i + 1, None) }));
+    }
+    let n = n?;
+    let whole = t.group.is_some() || n.group.is_some_and(|g| folded.contains(&g));
+    let to = match n.group {
+        Some(_) if whole => slot(past(size(n.group)), None),
+        Some(g) => slot(i + 1, Some(g)),
+        None => slot(past(1), None),
+    };
+    Some((t.group.map_or(Held::Tab(id), Held::Group), to))
+}
+
+/// The first colour that no group has, or the one that the fewest have.
+fn free_color(used: &[u32]) -> u32 {
+    ui::GROUP_COLORS.iter().map(|c| c.1).min_by_key(|c| used.iter().filter(|u| *u == c).count()).unwrap_or_default()
+}
+
 impl App {
     /// The tabs of this workspace, in the order of the strip.
     pub(super) fn strip(&self) -> Vec<usize> {
@@ -86,6 +175,7 @@ impl App {
             v.tabs = strip.iter().map(|&i| {
                 let t = &self.tabs[i];
                 TabView {
+                    id: t.id,
                     title: title(t),
                     icon: t.icon.clone(),
                     private: t.private,
@@ -102,7 +192,7 @@ impl App {
             v.split = self.split.filter(|_| partner.is_some()).map(|(left, _)| left == t.id);
             v.partner_blank = partner.map(|p| &self.tabs[p]).filter(|p| p.live().is_none()).map(|p| if p.loading { (String::new(), String::new()) }
                 else { (if p.crashed { page::STOPPED.into() } else { title(p) }, "Click here to use this side".into()) });
-            v.groups = self.state.groups.iter().map(|g| GroupView { name: g.name.clone(), color: g.color, collapsed: g.collapsed }).collect();
+            v.groups = self.state.groups.iter().map(|g| GroupView { id: g.id, name: g.name.clone(), color: g.color, collapsed: g.collapsed }).collect();
             v.vertical = self.state.vertical_tabs;
             v.addons = addons;
             v.workspace = (self.state.workspaces.len() > 1).then(|| self.state.workspaces[self.state.workspace].clone());
@@ -156,6 +246,44 @@ impl App {
         });
         self.arrange();
         self.layout();
+    }
+
+    /// Moves a dragged tab or group to where it was let go.
+    pub(super) fn land(&mut self, held: Held, to: Landing) {
+        let fresh = self.next_group();
+        let Some(all) = moved(&self.spots(), held, to, fresh) else { return };
+        if all.iter().any(|s| s.group == Some(fresh)) {
+            self.new_group(String::new());
+        }
+        let active = self.tabs[self.active].id;
+        self.tabs.sort_by_cached_key(|t| all.iter().position(|s| s.id == t.id));
+        self.active = self.index(active).unwrap_or(0);
+        for (t, s) in self.tabs.iter_mut().zip(all) {
+            (t.group, t.pinned) = (s.group, s.pinned);
+        }
+        self.arrange();
+        self.layout();
+    }
+
+    fn in_group(&self, g: u32) -> Vec<u32> {
+        self.tabs.iter().filter(|t| t.group == Some(g)).map(|t| t.id).collect()
+    }
+
+    fn spots(&self) -> Vec<Spot> {
+        self.tabs.iter().map(|t| Spot { id: t.id, group: t.group, pinned: t.pinned, here: t.side.is_none() && t.workspace == self.state.workspace }).collect()
+    }
+
+    /// Closed tabs remember their group, so a number isn't used again while they might come back.
+    fn next_group(&self) -> u32 {
+        self.state.groups.iter().map(|g| g.id).chain(self.closed.iter().filter_map(|p| p.group)).max().unwrap_or(0) + 1
+    }
+
+    /// Without tabs so far.
+    fn new_group(&mut self, name: String) -> u32 {
+        let id = self.next_group();
+        let used: Vec<u32> = self.state.groups.iter().filter(|g| self.tabs.iter().any(|t| t.group == Some(g.id))).map(|g| g.color).collect();
+        self.state.groups.push(Group { id, name, color: free_color(&used), collapsed: false });
+        id
     }
 
     fn arrange(&mut self) {
@@ -253,22 +381,23 @@ impl App {
         self.activate(at);
     }
 
-    /// Moves a tab elsewhere. If it was the active one, a neighbour takes its place.
-    fn move_to_workspace(&mut self, id: u32, w: usize) {
-        let Some(i) = self.index(id).filter(|_| w < self.state.workspaces.len()) else { return };
-        if self.tabs[i].workspace == w {
+    /// Moves tabs elsewhere. If the active one is among them, a neighbour takes its place.
+    fn move_to_workspace(&mut self, mut ids: Vec<u32>, w: usize) {
+        ids.retain(|&id| self.index(id).is_some_and(|i| self.tabs[i].workspace != w));
+        if ids.is_empty() || w >= self.state.workspaces.len() {
             return;
         }
-        let was_active = i == self.active;
-        if self.split.is_some_and(|(a, b)| a == id || b == id) {
+        let active = self.tabs[self.active].id;
+        let was_active = ids.contains(&active);
+        if self.split.is_some_and(|(a, b)| ids.contains(&a) != ids.contains(&b)) {
             self.split = None;
         }
-        let strip = self.strip();
-        let at = strip.iter().position(|&s| s == i);
-        let next = at.and_then(|p| strip.get(p + 1).or(p.checked_sub(1).and_then(|p| strip.get(p)))).map(|&n| self.tabs[n].id);
-        self.tabs[i].workspace = w;
-        self.last_in.insert(w, id);
-        self.set_group(id, None);
+        let strip: Vec<u32> = self.strip().into_iter().map(|i| self.tabs[i].id).collect();
+        let (before, after) = strip.split_at(strip.iter().position(|&s| s == active).unwrap_or(0));
+        let next = after.iter().chain(before.iter().rev()).find(|s| !ids.contains(s)).copied();
+        self.tabs.iter_mut().filter(|t| ids.contains(&t.id)).for_each(|t| t.workspace = w);
+        self.last_in.insert(w, if was_active { active } else { ids[0] });
+        self.arrange();
         if was_active {
             let to = next.and_then(|n| self.index(n)).unwrap_or_else(|| self.add_tab(String::new(), String::new(), false));
             self.activate(to);
@@ -807,11 +936,18 @@ impl App {
             Hit::Group(i) => if let Some(&g) = self.groups_shown.get(i) {
                 self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| {
                     let Some(group) = app.state.groups.iter().find(|o| o.id == g) else { return };
+                    item(menu, "New tab in this group", Cmd::NewTabIn(g), false);
+                    line(menu);
                     item(menu, "Show only the name", Cmd::Collapse(g), group.collapsed);
                     item(menu, "Rename…", Cmd::RenameGroup(g), false);
                     sub(menu, "Colour", |m| for (name, color) in ui::GROUP_COLORS {
                         item(m, name, Cmd::GroupColor(g, *color), group.color == *color);
                     });
+                    if app.state.workspaces.len() > 1 {
+                        sub(menu, "Move to workspace", |m| for (w, name) in app.state.workspaces.iter().enumerate() {
+                            item(m, name, Cmd::GroupToWorkspace(g, w), app.state.workspace == w);
+                        });
+                    }
                     line(menu);
                     item(menu, "Ungroup", Cmd::Ungroup(g), false);
                     item(menu, "Close these tabs", Cmd::CloseGroup(g), false);
@@ -1313,10 +1449,7 @@ impl App {
             }
             Cmd::NewGroup(id) => {
                 let Some(name) = self.ask_name("New group", "Name of the group (may be empty):", "") else { return };
-                // Closed tabs remember their group, so a number isn't used again while they might come back.
-                let new = self.state.groups.iter().map(|g| g.id).chain(self.closed.iter().filter_map(|p| p.group)).max().unwrap_or(0) + 1;
-                let color = ui::GROUP_COLORS[self.state.groups.len() % ui::GROUP_COLORS.len()].1;
-                self.state.groups.push(Group { id: new, name, color, collapsed: false });
+                let new = self.new_group(name);
                 self.set_group(id, Some(new));
             }
             Cmd::JoinGroup(id, group) => self.set_group(id, Some(group)),
@@ -1343,7 +1476,7 @@ impl App {
                 self.arrange();
             }
             Cmd::CloseGroup(g) => {
-                let all: Vec<u32> = self.tabs.iter().filter(|t| t.group == Some(g)).map(|t| t.id).collect();
+                let all = self.in_group(g);
                 if dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?", count(all.len(), "tab"))) {
                     self.close_all(all);
                 }
@@ -1372,7 +1505,35 @@ impl App {
                     self.activate(self.active);
                 }
             }
-            Cmd::MoveToWorkspace(id, w) => self.move_to_workspace(id, w),
+            Cmd::MoveToWorkspace(id, w) => {
+                // The group stays where it is.
+                if self.index(id).is_some_and(|i| self.tabs[i].workspace != w) && w < self.state.workspaces.len() {
+                    self.with(id, |t| t.group = None);
+                    self.move_to_workspace(vec![id], w);
+                }
+            }
+            Cmd::GroupToWorkspace(g, w) => if w < self.state.workspaces.len() {
+                // Its closed tabs come back to where it is now.
+                self.closed.iter_mut().filter(|p| p.group == Some(g)).for_each(|p| p.workspace = w);
+                self.move_to_workspace(self.in_group(g), w);
+            },
+            Cmd::NewTabIn(g) => if let Some(w) = self.tabs.iter().find(|t| t.group == Some(g)).map(|t| t.workspace) {
+                self.sound(Sound::Open);
+                let at = self.add_tab(String::new(), String::new(), false);
+                let id = self.tabs[at].id;
+                self.tabs[at].workspace = w;
+                self.state.groups.iter_mut().filter(|o| o.id == g).for_each(|o| o.collapsed = false);
+                self.set_group(id, Some(g));
+                self.command(Cmd::Activate(id));
+            },
+            Cmd::MoveTab(right) => {
+                let strip: Vec<Spot> = self.spots().into_iter().filter(|s| s.here).collect();
+                let folded: Vec<u32> = self.state.groups.iter().filter(|g| g.collapsed).map(|g| g.id).collect();
+                if let Some((held, to)) = stepped(&strip, self.tabs[self.active].id, right, &folded) {
+                    self.revealed.0 = u32::MAX; // a long column scrolls along
+                    self.land(held, to);
+                }
+            }
             Cmd::CheckUpdate => if !matches!(self.update, Update::Checking | Update::Downloading(_)) {
                 self.check_update(true);
             },
@@ -1772,5 +1933,167 @@ mod tests {
     fn groups_stay_together() {
         assert_eq!(arranged(&[None, Some(1), None, Some(2), Some(1), None, Some(2)]), [0, 1, 4, 2, 3, 6, 5]);
         assert_eq!(arranged(&[None, None]), [0, 1]);
+    }
+
+    /// "p" is pinned, digits are groups, "." has none, and "x" is in another workspace. The ids count from 1.
+    fn row(text: &str) -> Vec<Spot> {
+        text.chars().zip(1..).map(|(c, id)| Spot { id, group: c.to_digit(10), pinned: c == 'p', here: c != 'x' }).collect()
+    }
+    /// The ids, and the same letters.
+    fn shown(all: &[Spot]) -> (Vec<u32>, String) {
+        let letter = |s: &Spot| if !s.here { 'x' } else if s.pinned { 'p' } else { s.group.map_or('.', |g| char::from_digit(g, 10).unwrap()) };
+        (all.iter().map(|s| s.id).collect(), all.iter().map(letter).collect())
+    }
+    fn slot(before: u32, group: u32, pinned: bool) -> Landing {
+        Landing::Slot { before: Some(before).filter(|b| *b > 0), group: Some(group).filter(|g| *g > 0), pinned }
+    }
+    #[track_caller]
+    fn check(from: &str, held: Held, to: Landing, ids: &[u32], after: &str) {
+        let got = moved(&row(from), held, to, 9).map(|a| shown(&a));
+        assert_eq!(got, (!ids.is_empty()).then(|| (ids.to_vec(), after.to_string())));
+    }
+
+    #[test]
+    fn dragged_tabs_land() {
+        use Held::*;
+        check("....", Tab(1), slot(4, 0, false), &[2, 3, 1, 4], "....");
+        check("....", Tab(2), slot(0, 0, false), &[1, 3, 4, 2], "....");
+        check(".x.x.", Tab(5), slot(1, 0, false), &[5, 2, 1, 4, 3], ".x.x.");
+        // Where it is already, or about something that is gone.
+        check("....", Tab(2), slot(3, 0, false), &[], "");
+        check("....", Tab(2), slot(2, 0, false), &[], "");
+        check("....", Tab(4), slot(0, 0, false), &[], "");
+        check(".x..", Tab(2), slot(1, 0, false), &[], "");
+        check(".x..", Tab(1), slot(2, 0, false), &[], "");
+        check("....", Tab(8), slot(1, 0, false), &[], "");
+        check("....", Tab(1), slot(8, 0, false), &[], "");
+        check("....", Tab(1), slot(3, 5, false), &[], "");
+        // Into, within and out of a group.
+        check(".11.", Tab(4), slot(3, 1, false), &[1, 2, 4, 3], ".111");
+        check(".11.", Tab(1), slot(2, 1, false), &[1, 2, 3, 4], "111.");
+        check(".11.", Tab(3), slot(2, 1, false), &[1, 3, 2, 4], ".11.");
+        check(".11.", Tab(3), slot(4, 0, false), &[1, 2, 3, 4], ".1..");
+        check(".11.", Tab(1), slot(3, 0, false), &[2, 3, 1, 4], "11..");
+        check("..11", Tab(1), slot(2, 1, false), &[2, 1, 3, 4], ".111");
+        check(".1.", Tab(2), slot(1, 1, false), &[2, 1, 3], "1..");
+        // To and from the pinned ones.
+        check("pp1.", Tab(3), slot(2, 1, true), &[1, 3, 2, 4], "ppp.");
+        check("pp..", Tab(4), slot(0, 0, true), &[1, 2, 4, 3], "ppp.");
+        check("pp..", Tab(1), slot(0, 0, false), &[2, 3, 4, 1], "p...");
+        check("pp..", Tab(4), slot(1, 0, false), &[1, 2, 4, 3], "pp..");
+    }
+
+    #[test]
+    fn tabs_land_on_others() {
+        use {Held::*, Landing::Onto};
+        check("....", Tab(1), Onto(3), &[2, 3, 1, 4], ".99.");
+        check("....", Tab(3), Onto(2), &[1, 2, 3, 4], ".99.");
+        check(".11.", Tab(4), Onto(2), &[1, 2, 4, 3], ".111");
+        check("p...", Tab(1), Onto(3), &[2, 3, 1, 4], ".99.");
+        for (held, onto) in [(Tab(1), 1), (Tab(3), 1), (Tab(3), 4), (Tab(3), 7), (Group(1), 3)] {
+            check("p1.x", held, Onto(onto), &[], "");
+        }
+    }
+
+    #[test]
+    fn dragged_groups_land() {
+        use Held::*;
+        check("p.11.22", Group(1), slot(0, 0, false), &[1, 2, 5, 6, 7, 3, 4], "p..2211");
+        check("p.11.22", Group(1), slot(1, 0, false), &[1, 3, 4, 2, 5, 6, 7], "p11..22");
+        check("p.11.22", Group(1), slot(7, 0, false), &[1, 2, 5, 6, 7, 3, 4], "p..2211");
+        check("p.11.22", Group(2), slot(2, 1, true), &[1, 6, 7, 2, 3, 4, 5], "p22.11.");
+        check("1x1.", Group(1), slot(0, 0, false), &[4, 2, 1, 3], ".x11");
+        for to in [3, 4, 5, 9] {
+            check("p.11.22", Group(1), slot(to, 0, false), &[], "");
+        }
+        check("p.11.22", Group(3), slot(1, 0, false), &[], "");
+    }
+
+    #[test]
+    fn tabs_step() {
+        // The letters after each step of the tab and its place, until it stops.
+        let walk = |mut all: Vec<Spot>, id: u32, right: bool, folded: &[u32]| {
+            let mut seen = vec![];
+            while let Some((held, to)) = stepped(&all, id, right, folded) {
+                all = moved(&all, held, to, 9).expect("a step changes something");
+                let (ids, letters) = shown(&all);
+                seen.push(format!("{letters} {}", ids.iter().position(|i| *i == id).unwrap()));
+                assert!(seen.len() < 20);
+            }
+            (all, seen)
+        };
+        let (end, seen) = walk(row("p.11."), 2, true, &[]);
+        assert_eq!(seen, ["p111. 1", "p111. 2", "p111. 3", "p11.. 3", "p11.. 4"]);
+        let (back, seen) = walk(end, 2, false, &[]);
+        assert_eq!((back, seen.len()), (row("p.11."), 5));
+        assert_eq!(walk(row(".11."), 1, true, &[1]).1, ["11.. 2", "11.. 3"]);
+        assert_eq!(walk(row(".11."), 4, false, &[1]).1, ["..11 1", "..11 0"]);
+        // Out of a folded group at once, wherever in it.
+        assert_eq!(walk(row(".1111."), 3, true, &[1]).1, [".111.. 4", ".111.. 5"]);
+        for id in [2, 3, 5] {
+            assert_eq!(walk(row(".1111."), id, false, &[1]).1, ["..111. 1", "..111. 0"]);
+        }
+        // The last tab of the row leaves its group first, and one alone takes the group along.
+        assert_eq!(walk(row(".11"), 3, true, &[]).1, [".1. 2"]);
+        assert_eq!(walk(row("p11"), 2, false, &[]).1, ["p.1 1"]);
+        assert_eq!(walk(row("1.22"), 1, true, &[]).1, [".122 1", ".221 3"]);
+        // Pinned tabs stay among themselves.
+        assert_eq!(walk(row("ppp."), 1, true, &[]).1, ["ppp. 1", "ppp. 2"]);
+        assert_eq!(stepped(&row("pp.."), 3, false, &[]), None);
+    }
+
+    #[test]
+    fn no_drag_loses_or_scatters_tabs() {
+        let mut seed = 7u64;
+        let mut random = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as u32
+        };
+        for _ in 0..500 {
+            let mut all = row("ppp..11.222.4.33");
+            // Tabs of other workspaces, with groups and pins of their own, in between.
+            for id in 50..58 {
+                let at = random(all.len() as u32 + 1) as usize;
+                all.insert(at, Spot { id, group: (id % 3 == 0).then_some(70), pinned: id % 3 == 1, here: false });
+            }
+            for n in 0..40 {
+                let id = |r: u32| if r < 17 { r } else { r + 33 };
+                let held = if random(4) == 0 { Held::Group(random(6)) } else { Held::Tab(id(random(26))) };
+                let before = Some(id(random(26))).filter(|b| *b > 0);
+                let to = match random(4) {
+                    0 => Landing::Onto(before.unwrap_or(1)),
+                    _ => Landing::Slot { before, group: Some(random(7)).filter(|g| *g > 0), pinned: random(4) == 0 },
+                };
+                let step = random(3) == 0;
+                let here: Vec<Spot> = all.iter().filter(|s| s.here).copied().collect();
+                let (held, to) = if step { stepped(&here, here[random(16) as usize].id, random(2) == 0, &[2]).unwrap_or((held, to)) } else { (held, to) };
+                let Some(new) = moved(&all, held, to, 100 + n) else { continue };
+                assert_ne!(new, all);
+                let ids = |all: &[Spot]| { let mut ids: Vec<u32> = all.iter().map(|s| s.id).collect(); ids.sort(); ids };
+                assert_eq!(ids(&new), ids(&all));
+                // The others are exactly where they were.
+                assert!(new.iter().zip(&all).all(|(n, o)| n.here == o.here && (n.here || n == o)));
+                let strip: Vec<Spot> = new.iter().filter(|s| s.here).copied().collect();
+                assert!(strip.is_sorted_by_key(|s| !s.pinned) && strip.iter().all(|s| !s.pinned || s.group.is_none()), "{held:?} {to:?} {strip:?}");
+                let order = arranged(&strip.iter().map(|s| s.group).collect::<Vec<_>>());
+                assert!(order.is_sorted(), "{held:?} {to:?} {strip:?}");
+                // Only what was held moves; the rest keeps its order.
+                let still = |all: &[Spot]| -> Vec<u32> {
+                    all.iter().filter(|s| s.here && match held { Held::Tab(id) => s.id != id, Held::Group(g) => s.group != Some(g) }).map(|s| s.id).collect()
+                };
+                assert_eq!(still(&new), still(&all));
+                all = new;
+            }
+        }
+    }
+
+    #[test]
+    fn new_groups_get_a_free_color() {
+        let colors: Vec<u32> = ui::GROUP_COLORS.iter().map(|c| c.1).collect();
+        assert_eq!(free_color(&[]), colors[0]);
+        assert_eq!(free_color(&[colors[0], colors[2]]), colors[1]);
+        assert_eq!(free_color(&[&colors[..], &colors[..1]].concat()), colors[1]);
     }
 }

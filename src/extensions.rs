@@ -711,11 +711,15 @@ mod tests {
         fs::create_dir(dir.join("extensions/new.1.1")).unwrap();
         fs::create_dir(dir.join("extensions/mine")).unwrap();
         tidy(&dir, &[]);
-        assert_eq!(there(), [e.folder.clone(), again.folder.clone(), "mine".into()]);
+        // The names begin with a random letter.
+        let mut left = vec![e.folder.clone(), again.folder.clone(), "mine".into()];
+        left.sort();
+        assert_eq!(there(), left);
         discard(&dir, &again);
         let holder = Extension { folder: "x".into(), waiting: Some(Box::new(e.clone())), ..Default::default() };
         tidy(&dir, &[holder]);
-        assert_eq!(there(), [e.folder.clone(), "mine".into()]);
+        left = there();
+        assert!(left.len() == 2 && left.contains(&e.folder) && left.contains(&"mine".into()));
         tidy(&dir, &[]);
         assert_eq!(there(), ["mine"]);
         fs::remove_dir_all(dir).unwrap();

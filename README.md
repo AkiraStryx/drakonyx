@@ -56,7 +56,8 @@ The very first time, unless a link starts it, Ember opens with a welcome page (`
 ## Tabs, workspaces and split view
 
 - **Pin a tab** by right-clicking it. Pinned tabs are small, stay at the left and come back when Ember starts, even if other tabs don't.
-- **Right-click a tab** to put it in a group, move it to a workspace, mute or duplicate it, or show it next to the active one. A group has a name and a colour; click its name to fold it away.
+- **Right-click a tab** to put it in a group, move it to a workspace, mute or duplicate it, or show it next to the active one. A group has a name and a colour; click its name to fold it away, or right-click it to open a new tab in it or move it to another workspace.
+- **Drag a tab** to put it somewhere else: in or out of a group, or among the pinned tabs. Hold it over another tab for half a second to make a group of the two. Drag a group by its name to move all of it. Esc cancels.
 - **Workspaces** are separate sets of tabs. Make one under "Tabs > Workspaces" in the menu; a button for switching then appears.
 - **Search tabs** (Ctrl+Shift+A) finds open tabs in every workspace and those you closed since Ember started.
 - **Tabs on the left** is in the same menu.
@@ -150,6 +151,7 @@ Settings, open tabs, bookmarks, history, site permissions, cookies, cached files
 | Ctrl+Shift+N | New private tab |
 | Ctrl+R, Ctrl+Shift+R | Reload, reload without saved files |
 | Ctrl+Tab, Ctrl+1 to 9 | Switch tab |
+| Ctrl+Shift+Page Up, Page Down | Move the tab left, right |
 | Ctrl+L | Address bar |
 | Ctrl+H, Ctrl+Shift+O | History, bookmarks |
 | Ctrl+D | Bookmark this page |

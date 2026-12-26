@@ -8,7 +8,7 @@ mod plugins;
 pub use plugins::News;
 mod settings;
 
-use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
+use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, Held, Landing, Lift, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -48,7 +48,9 @@ pub enum Cmd {
     Permissions, SetPermission(usize, i32), RefuseEverywhere(i32), Https,
     /// Tabs are given by their id, because a menu can outlast their place in the strip.
     Activate(u32), Close(u32), CloseOthers(u32), Duplicate(u32), Mute(u32), Split(u32), Unsplit,
-    NewGroup(u32), JoinGroup(u32, u32), LeaveGroup(u32),
+    NewGroup(u32), JoinGroup(u32, u32), LeaveGroup(u32), NewTabIn(u32), GroupToWorkspace(u32, usize),
+    /// Moves the active tab one place: to the right, or else to the left.
+    MoveTab(bool),
     Collapse(u32), RenameGroup(u32), GroupColor(u32, u32), Ungroup(u32), CloseGroup(u32),
     Workspace(usize), NewWorkspace, RenameWorkspace(usize), RemoveWorkspace(usize), MoveToWorkspace(u32, usize),
     TabSearch, VerticalTabs, Sidebar, AddSideApp(usize), AddOtherSideApp, RemoveSideApp(usize), OpenSideApp(usize), PanelReload, PanelOut, PanelClose,
@@ -105,6 +107,8 @@ impl Cmd {
         const LEFT: u32 = VK_LEFT.0 as u32;
         const RIGHT: u32 = VK_RIGHT.0 as u32;
         const DELETE: u32 = VK_DELETE.0 as u32;
+        const PAGE_UP: u32 = VK_PRIOR.0 as u32;
+        const PAGE_DOWN: u32 = VK_NEXT.0 as u32;
         const F4: u32 = VK_F4.0 as u32;
         const F5: u32 = VK_F5.0 as u32;
         const F11: u32 = VK_F11.0 as u32;
@@ -114,6 +118,8 @@ impl Cmd {
         Some(match (ctrl, shift, alt, key) {
             (true, false, false, TAB) => Cmd::Next,
             (true, true, false, TAB) => Cmd::Previous,
+            (true, true, false, PAGE_UP) => Cmd::MoveTab(false),
+            (true, true, false, PAGE_DOWN) => Cmd::MoveTab(true),
             (true, false, false, F4) => Cmd::CloseTab,
             (false, false, true, LEFT) => Cmd::Back,
             (false, false, true, RIGHT) => Cmd::Forward,
@@ -202,7 +208,7 @@ pub enum Ev {
     Permissions(Vec<Permission>),
     /// The VPN's status changed, or NordVPN answered.
     Nord,
-    Drop(usize, Place),
+    Drop(usize, Place), Land(Held, Landing), Fold(u32),
     Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: Option<signin::Packed> },
     /// Cookies that would have gone with the engine; they are back in a new one; a tab's own storage is about to be.
     Update,
@@ -488,8 +494,86 @@ thread_local! {
     static DROP: RefCell<DropDown> = const { RefCell::new(DropDown { rows: Vec::new(), selected: None }) };
     /// The entry of the bookmarks bar under the pressed button, where it was pressed, and whether it has moved.
     static DRAG: Cell<Option<(usize, i32, bool)>> = const { Cell::new(None) };
+    /// The tab or group under the pressed button, before and while it is dragged.
+    static CARRY: Cell<Option<Carry>> = const { Cell::new(None) };
+    static CANCELLED: Cell<bool> = const { Cell::new(false) };
     static PANEL_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
     static FIELD_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
+}
+
+#[derive(Clone, Copy)]
+struct Carry {
+    held: Held,
+    grip: (i32, i32),
+    start: (i32, i32),
+    /// Where the tab was when it was pressed.
+    from: RECT,
+    at: (i32, i32),
+    moving: bool,
+    /// Where the mouse has been resting, and since when.
+    rest: ((i32, i32), Instant),
+}
+
+/// In a mouse message: the left button is down.
+const MK_LBUTTON: usize = 1;
+/// Runs while something is dragged, for a mouse that rests and a column that scrolls.
+const CARRY_TIMER: usize = 77;
+
+/// The mouse is at (x, y), with a tab or group under the pressed button.
+fn carry(hwnd: HWND, (x, y): (i32, i32)) {
+    let Some(mut c) = CARRY.get() else { return };
+    let scale = |v: i32| v * unsafe { GetDpiForWindow(hwnd) } as i32 / 96;
+    if !c.moving {
+        if (x - c.start.0).abs().max((y - c.start.1).abs()) <= scale(6) {
+            return;
+        }
+        // Showing the pressed tab can fold another one away, so that this one is no longer under the mouse. A click with a small movement
+        // must not take it anywhere then.
+        let (r, slipped) = (c.from, VIEW.with_borrow(|v| v.as_ref().is_some_and(|v| v.held_rect(c.held) != c.from)));
+        if slipped && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            return;
+        }
+        c.moving = true;
+        unsafe {
+            GetAsyncKeyState(VK_ESCAPE.0 as i32); // forgets one from before
+            SetTimer(Some(hwnd), CARRY_TIMER, 60, None);
+        }
+    }
+    // The page has the keyboard, so Esc doesn't come here as a key. This also tells of a short press since the last time.
+    if unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } != 0 {
+        return put_down(hwnd);
+    }
+    if (x - c.rest.0.0).abs().max((y - c.rest.0.1).abs()) > scale(4) {
+        c.rest = ((x, y), Instant::now());
+    }
+    c.at = (x, y);
+    CARRY.set(Some(c));
+    let changed = VIEW.with_borrow_mut(|v| v.as_mut().is_some_and(|v| {
+        let by = v.drag_scroll(y);
+        v.scroll_tabs(by);
+        let to = v.landing(c.held, c.grip, x, y, c.rest.1.elapsed().as_millis() >= 500);
+        let lift = Some(Lift { held: c.held, grip: c.grip, at: (x, y), to });
+        std::mem::replace(&mut v.lift, lift) != lift || by != 0
+    }));
+    if changed {
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    }
+}
+
+/// Ends a drag without moving anything.
+fn put_down(hwnd: HWND) {
+    if CARRY.take().is_none() {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), CARRY_TIMER);
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        if VIEW.with_borrow_mut(|v| v.as_mut().is_some_and(|v| v.lift.take().is_some())) {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
 }
 
 /// Queues an event. Handled from the window procedure, so it also works while a menu or resize loop runs.
@@ -624,7 +708,7 @@ pub fn run() -> Result<()> {
         VIEW.set(Some(View {
             width: 0, height: 0, dpi, tabs: vec![], active: 0, back: false, forward: false, starred: false,
             shield_on: true, shield_ready: false, blocked: 0, insecure: false, vpn: None, blank: None, again: false, logo: None, panel: None, marks: vec![], drop: None, fullscreen: false, hover: Hit::None,
-            fonts: Fonts::new(dpi), groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None, chosen: None,
+            fonts: Fonts::new(dpi), lift: None, groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None, chosen: None,
             key: false, pop_ups: 0, engine: String::new(), typing_on_top: false, dials: vec![], dial_add: false, addons: Default::default(),
         }));
 
@@ -671,6 +755,9 @@ pub fn run() -> Result<()> {
             let at = app.add_tab(p.url, p.title, false);
             (app.tabs[at].group, app.tabs[at].workspace, app.tabs[at].pinned) = (p.group, p.workspace, p.pinned);
         }
+        // A group whose tabs weren't kept is over.
+        app.state.groups.retain(|g| app.tabs.iter().any(|t| t.group == Some(g.id)));
+        app.tabs.iter_mut().for_each(|t| t.group = t.group.filter(|g| app.state.groups.iter().any(|o| o.id == *g)));
         let mut show = app.state.active.min(app.tabs.len().saturating_sub(1));
         if !restore && urls.is_empty() {
             show = app.add_tab(String::new(), String::new(), false);
@@ -759,6 +846,7 @@ fn own_key(msg: &MSG, edit: HWND) -> bool {
         }
         VK_DOWN if msg.hwnd != edit => Some(Ev::Scroll(1)),
         VK_UP if msg.hwnd != edit => Some(Ev::Scroll(-1)),
+        VK_NEXT | VK_PRIOR if Cmd::from_key(key.0 as u32).is_some() => None, // moves the tab
         VK_NEXT if msg.hwnd != edit => Some(Ev::ScrollPage(1)),
         VK_PRIOR if msg.hwnd != edit => Some(Ev::ScrollPage(-1)),
         _ => None,
@@ -809,6 +897,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
         WM_TIMER if wp.0 == plugins::TIMER => post(Ev::Plugins(News::Time)),
+        // Without the button, its release went elsewhere.
+        WM_MOUSEMOVE if CARRY.get().is_some() => if wp.0 & MK_LBUTTON != 0 { carry(hwnd, point()) } else { put_down(hwnd) },
+        // The mouse is where it last was, as every move comes here meanwhile.
+        WM_TIMER if wp.0 == CARRY_TIMER => match CARRY.get() {
+            Some(c) => carry(hwnd, c.at),
+            None => { let _ = KillTimer(Some(hwnd), CARRY_TIMER); }
+        },
+        WM_LBUTTONUP if CARRY.get().is_some() => {
+            carry(hwnd, point());
+            let held = CARRY.get();
+            let to = VIEW.with_borrow(|v| v.as_ref().and_then(|v| v.lift)).and_then(|l| l.to);
+            put_down(hwnd);
+            match (held, to) {
+                (Some(c), Some(to)) if c.moving => post(Ev::Land(c.held, to)),
+                (Some(Carry { held: Held::Group(g), moving: false, .. }), _) => post(Ev::Fold(g)),
+                _ => {}
+            }
+        }
         WM_TIMER => post(Ev::Tick),
         WM_SIZE => {
             post(Ev::Plugins(News::Close(0)));
@@ -863,7 +969,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 _ => post(Ev::Click(Hit::Mark(i))),
             }
         },
+        WM_MBUTTONUP if CARRY.get().is_some() => {}
+        WM_RBUTTONDOWN => {
+            CANCELLED.set(CARRY.get().is_some());
+            put_down(hwnd);
+        }
+        // Only ended a drag, so no menu.
+        WM_RBUTTONUP if CANCELLED.take() => {}
         WM_CAPTURECHANGED => {
+            put_down(hwnd);
             DRAG.set(None);
             if VIEW.with_borrow_mut(|v| v.as_mut().is_some_and(|v| v.drop.take().is_some())) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -884,6 +998,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             Hit::Mark(i) => {
                 SetCapture(hwnd);
                 DRAG.set(Some((i, point().0, false)));
+            }
+            h @ (Hit::Tab(_) | Hit::Group(_)) => {
+                let (x, y) = point();
+                if let Some((held, from)) = VIEW.with_borrow(|v| v.as_ref()?.hold(h)) {
+                    SetCapture(hwnd);
+                    CARRY.set(Some(Carry { held, grip: (x - from.left, y - from.top), from, start: (x, y), at: (x, y), moving: false, rest: ((x, y), Instant::now()) }));
+                }
+                // A tab shows at once. A group folds when the button is released, unless it is dragged.
+                if matches!(h, Hit::Tab(_)) {
+                    post(Ev::Click(h));
+                }
             }
             h => {
                 if h == Hit::None {
@@ -1300,6 +1425,8 @@ impl App {
                     return;
                 }
             }
+            Ev::Land(held, to) => self.land(held, to),
+            Ev::Fold(g) => self.command(Cmd::Collapse(g)),
             Ev::Drop(from, place) => self.drop_mark(from, place),
             // The page may have started something since it was asked.
             Ev::Sleep { id, .. } if !self.index(id).is_some_and(|i| self.may_rest(i)) => {}
@@ -3274,6 +3401,9 @@ mod tests {
         assert_eq!((key('R', true, false, false), key('R', true, true, false)), (Some(Cmd::Reload), Some(Cmd::ReloadFresh)));
         let f5 = |ctrl| Cmd::from_chord(VK_F5.0 as u32, ctrl, false, false);
         assert_eq!((f5(false), f5(true)), (Some(Cmd::Reload), Some(Cmd::ReloadFresh)));
+        let page = |key: VIRTUAL_KEY, shift, alt| Cmd::from_chord(key.0 as u32, true, shift, alt);
+        assert_eq!((page(VK_PRIOR, true, false), page(VK_NEXT, true, false)), (Some(Cmd::MoveTab(false)), Some(Cmd::MoveTab(true))));
+        assert_eq!((page(VK_NEXT, false, false), page(VK_NEXT, true, true)), (None, None));
         // AltGr arrives as Ctrl+Alt and types characters on many keyboards.
         assert_eq!(key('L', true, false, true), None);
     }
