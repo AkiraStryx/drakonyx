@@ -16,7 +16,7 @@ fn certificate(report: &Value) -> Option<Certificate> {
     let state = &report["visibleSecurityState"];
     let c = state["certificateSecurityState"].as_object()?;
     // Whoever made the certificate chose these, so they stay on one line.
-    let name = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").replace(char::is_control, " ").trim().chars().take(100).collect::<String>();
+    let name = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").replace(|c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'), " ").trim().chars().take(100).collect::<String>();
     let wrong = c.get("certificateNetworkError").and_then(Value::as_str).filter(|e| !e.is_empty()).map(|e| match e {
         _ if e.contains("DATE_INVALID") => "It has expired, or isn't valid yet.",
         _ if e.contains("COMMON_NAME_INVALID") => "It belongs to another site.",

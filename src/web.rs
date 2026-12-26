@@ -9,6 +9,8 @@ use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream
 /// Per-tab facts that callbacks need to read synchronously.
 #[derive(Default)]
 pub struct Shared {
+    /// Goes into the names of what our scripts leave in a page.
+    mark: Cell<u64>,
     pub page: RefCell<String>,
     pub blocked: Cell<u32>,
     /// Addresses of the windows this page was not allowed to open, oldest first.
@@ -248,7 +250,7 @@ pub fn attach(
     unsafe {
         let view = controller.CoreWebView2()?;
         // Private tabs never offer to save passwords, so their pages don't report them either.
-        let watch = Rc::new(watch_input(!private && guard.logins.get()));
+        let watch = Rc::new(watch_input(&shared, !private && guard.logins.get()));
         let c2: ICoreWebView2Controller2 = controller.cast()?;
         c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 })?;
 
@@ -368,7 +370,7 @@ pub fn attach(
                     // Scripts registered during a navigation can miss the page they were meant for,
                     // so these run again here. They do nothing if they are already in place.
                     run(&view, &watch);
-                    for js in [early_script(&page, &shields, &guard).map(|js| once(&js)), autoplay_script(&shared, &guard), shields.page_script(&page, &page, send_names())].into_iter().flatten() {
+                    for js in [early_script(&page, &shields, &guard).map(|js| once(&shared, &js)), autoplay_script(&shared, &guard), shields.page_script(&page, &page, send_names())].into_iter().flatten() {
                         run(&view, &js);
                     }
                 }
@@ -878,24 +880,29 @@ fn check_attempt(id: u32, args: &ICoreWebView2NavigationCompletedEventArgs, ok: 
 /// Wraps a script so that it runs only once per document. The marker depends on the script, so one
 /// left over from the previous site can't stand in for another, and on a random key, so that
 /// websites can't look for it.
-fn once(js: &str) -> String {
+fn once(shared: &Shared, js: &str) -> String {
     use std::hash::{BuildHasher, RandomState};
-    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    // Another one in every tab, or sites could tell by it that they have the same visitor.
+    if shared.mark.get() == 0 {
+        shared.mark.set(RandomState::new().hash_one(1));
+    }
     // The engine gives the scriptlets of a site in another order each time, which doesn't make it another script.
     let mut lines: Vec<&str> = js.lines().collect();
     lines.sort_unstable();
-    let name = format!("_{:x}", KEY.get_or_init(RandomState::new).hash_one(lines));
+    let name = format!("_{:x}", std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one((shared.mark.get(), lines)));
     format!("if(!window.{name}){{Object.defineProperty(window,'{name}',{{value:1}});{js}}}")
 }
 
 /// Reports real clicks (for pop-ups), typing (so unsaved text is never unloaded), and sign-ins if `logins` is on.
-fn watch_input(logins: bool) -> String {
-    once(&("const w=window.chrome?.webview,p=w&&w.postMessage.bind(w);try{".to_string() + "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true,enumerable:true})}catch{}\
-        const o={capture:true,once:true,passive:true},\
+fn watch_input(shared: &Shared, logins: bool) -> String {
+    // Strict, and with nothing in the listeners that a page can replace: otherwise it could get hold of them, and of the key.
+    once(shared, &("(()=>{'use strict';const w=window.chrome?.webview,p=w&&w.postMessage.bind(w);try{".to_string() + "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true,enumerable:true})}catch{}\
+        const o={capture:true,once:true,passive:true},{apply,getOwnPropertyDescriptor:own}=Reflect,path=Event.prototype.composedPath,again=own(KeyboardEvent.prototype,'repeat').get,to=own(HTMLAnchorElement.prototype,'href').get,\
         s=m=>{try{p('KEY'+m)}catch{}};addEventListener('input',()=>s('typed'),o);\
         for(const n of['pointerdown','keydown']){if(top===self)addEventListener(n,e=>{if(e.isTrusted)s('touched')},o);\
-        addEventListener(n,e=>{if(e.isTrusted&&!e.repeat)s(n==='keydown'?'key':'click')},{capture:true,passive:true})}\
-        for(const n of['click','auxclick','contextmenu'])addEventListener(n,e=>{const a=e.isTrusted&&e.composedPath().find(x=>x.tagName==='A'&&x.href);if(a&&typeof a.href==='string'&&a.href.length<8000)s('link '+a.href)},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() }).replace("KEY", input_key()))
+        addEventListener(n,e=>{if(e.isTrusted&&!(n==='keydown'&&apply(again,e,[])))s(n==='keydown'?'key':'click')},{capture:true,passive:true})}\
+        for(const n of['click','auxclick','contextmenu'])addEventListener(n,e=>{if(!e.isTrusted)return;const all=apply(path,e,[]);\
+        for(let i=0;i<all.length;i++){let a;try{a=apply(to,all[i],[])}catch{continue}if(a){if(a.length<8000)s('link '+a);return}}},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() } + "})()").replace("KEY", input_key()))
 }
 
 const LINK: &str = "link ";
@@ -955,7 +962,7 @@ fn early_script(page: &str, shields: &Shields, guard: &Guard) -> Option<String> 
 
 /// Keeps videos from starting by themselves, in the page and in every frame, if the user wants that on this site.
 fn autoplay_script(shared: &Shared, guard: &Guard) -> Option<String> {
-    autoplay::script(guard.autoplay_on(&shared.owner(&shared.page.borrow()))).map(|js| once(&js))
+    autoplay::script(guard.autoplay_on(&shared.owner(&shared.page.borrow()))).map(|js| once(shared, &js))
 }
 
 /// Swaps in the ad-disarming script for the site being opened. Running it once the page has
@@ -970,7 +977,7 @@ fn set_early_script(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shie
         }
     }
     let page = shared.page.borrow();
-    let js = [early_script(&page, shields, guard).map(|js| once(&js)), autoplay_script(shared, guard), shields.policy(&page, &page)].into_iter().flatten().collect::<Vec<_>>().join(";");
+    let js = [early_script(&page, shields, guard).map(|js| once(shared, &js)), autoplay_script(shared, guard), shields.policy(&page, &page)].into_iter().flatten().collect::<Vec<_>>().join(";");
     if js.is_empty() {
         return;
     }
@@ -1039,15 +1046,15 @@ fn set_frame_script(view: &ICoreWebView2, url: &str, shared: &Rc<Shared>, shield
         return;
     }
     shared.frames.borrow_mut().insert(host.clone(), String::new());
-    if let Some(js) = frame_early_script(url, &page, shields) {
+    if let Some(js) = frame_early_script(shared, url, &page, shields) {
         register(view, shared, &js, move |shared, script| { shared.frames.borrow_mut().insert(host, script); });
     }
 }
 
 /// Runs once in the frame's own document, and leaves no trace in others.
-fn frame_early_script(url: &str, page: &str, shields: &Shields) -> Option<String> {
+fn frame_early_script(shared: &Shared, url: &str, page: &str, shields: &Shields) -> Option<String> {
     let host = serde_json::to_string(&address::host(url)?).ok()?;
-    let ads = shields.frame_early_script(url, page).map(|js| format!("if(location.hostname==={host}){{{}}}", once(&js)));
+    let ads = shields.frame_early_script(url, page).map(|js| format!("if(location.hostname==={host}){{{}}}", once(shared, &js)));
     let all: Vec<_> = [ads, shields.policy(url, page)].into_iter().flatten().collect();
     (!all.is_empty()).then(|| all.join(";"))
 }
@@ -1078,7 +1085,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
                 }
                 if matches!(shields.check_from(&url, &page, &page, "subdocument", "GET"), Verdict::Allow) {
                     let frame: ICoreWebView2Frame2 = frame.cast()?;
-                    for js in [frame_early_script(&url, &page, &shields), shields.page_script(&url, &page, send_names())].into_iter().flatten() {
+                    for js in [frame_early_script(&shared, &url, &page, &shields), shields.page_script(&url, &page, send_names())].into_iter().flatten() {
                         run_in_frame(&frame, &js);
                     }
                 }
@@ -1086,7 +1093,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
             }
         })), t)?;
         two.add_WebMessageReceived(&FrameWebMessageReceivedEventHandler::create(Box::new({
-            let (shared, shields) = (shared.clone(), shields.clone());
+            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |frame, args| {
                 let (Some(frame), Some(args)) = (frame, args) else { return Ok(()) };
                 if let Some(names) = names_in(&args) {
@@ -1095,7 +1102,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
                         &shared.owner(&shared.page.borrow()), &names) {
                         run_in_frame(&frame.cast()?, &js);
                     }
-                } else if let Some(js) = autoplay::answer(&string(|p| args.TryGetWebMessageAsString(p))).filter(|_| by_click.get() || shared.clicked_within(5)) {
+                } else if let Some(js) = autoplay::answer(&string(|p| args.TryGetWebMessageAsString(p))).filter(|_| guard.autoplay_on(&shared.owner(&shared.page.borrow())) != autoplay::ALLOW && (by_click.get() || shared.clicked_within(5))) {
                     run_in_frame(&frame.cast()?, &js);
                 }
                 Ok(())

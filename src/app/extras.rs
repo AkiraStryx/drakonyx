@@ -496,10 +496,16 @@ impl App {
     pub(super) fn close_but_fetch(&mut self, i: usize) {
         let t = &mut self.tabs[i];
         let from = t.from;
+        if let Some(o) = address::origin(t.lasting_url()).filter(|_| !t.private) {
+            t.been.insert(o); // its download may have left cookies
+        }
         t.opener = from; // the user goes back to where they were
         (t.wanted, t.url) = (None, "about:blank".into()); // not for "Reopen closed tab", which would fetch the file again
         if let Content::Live(l) = std::mem::replace(&mut t.content, Content::Empty) {
             l.show(false);
+            // Whoever opened the window can still reach it, but nothing may go on in it unseen.
+            tools::mute(&l.view, true);
+            tools::ask(&l.view, "Emulation.setScriptExecutionDisabled", serde_json::json!({ "value": true }), |_| {});
             self.fetching.push((l, t.shared.clone(), t.private));
         }
         self.close_tab(i);
@@ -511,7 +517,7 @@ impl App {
     }
 
     pub(super) fn end_fetched(&mut self) {
-        while let Some(n) = self.fetching.iter().position(|f| f.1.downloads.get() == 0) {
+        while let Some(n) = self.fetching.iter().position(|f| f.1.downloads.get() == 0 || !f.1.untouched_window()) {
             let (l, _, private) = self.fetching.remove(n);
             self.let_go(Content::Live(l), private);
         }
@@ -533,7 +539,17 @@ impl App {
         }
     }
     pub(super) fn any_page(&self) -> Option<&Live> {
-        self.tabs.iter().filter(|t| !t.private).find_map(Tab::live).filter(|_| self.stays_signed_in())
+        self.tabs.iter().filter(|t| !t.private).find_map(Tab::live).or_else(|| self.going.iter().find_map(|g| g.page()))
+            .or_else(|| self.fetching.iter().find(|f| !f.2).map(|f| &f.0)).filter(|_| self.stays_signed_in())
+    }
+
+    /// Takes a page that has no tab any more. If no tab has one, only this still knows what keeps the user signed in.
+    pub(super) fn page_without_tab(&mut self) -> Option<Content> {
+        if let Some(l) = self.going.iter_mut().find_map(|g| g.take_page()) {
+            return Some(Content::Live(l));
+        }
+        let n = self.fetching.iter().position(|f| !f.2)?;
+        Some(Content::Live(self.fetching.remove(n).0))
     }
 
     /// Returns whether to wait for `Ev::Kept` before closing.
@@ -545,11 +561,16 @@ impl App {
         self.leaving = true;
         if let Some(i) = self.tabs.iter().position(|t| !t.private && t.live().is_some()) {
             let content = std::mem::replace(&mut self.tabs[i].content, Content::Empty);
-            for t in &mut self.tabs {
-                t.unload();
-            }
+            self.tabs.iter_mut().for_each(Tab::unload);
             self.let_go(content, false);
+        } else {
+            // One may be about to open, and would then seem to hold what keeps the user signed in.
+            self.tabs.iter_mut().for_each(Tab::unload);
+            if let Some(content) = self.page_without_tab().filter(|_| self.parting.is_empty()) {
+                self.let_go(content, false);
+            }
         }
+        self.going.clear(); // what is left is deleted at the next start
         unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
         !self.parting.is_empty()
     }

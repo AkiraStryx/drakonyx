@@ -136,7 +136,8 @@ pub struct Idle { pub id: u32, pub left: Duration, pub asleep: bool, pub refused
 /// A few at a time: it takes a moment to show. `over`: pages use more than the user wants. `low`: Windows runs low.
 pub fn to_free(over: bool, low: bool, mut idle: Vec<Idle>) -> Vec<(u32, bool)> {
     let (mut sleep, mut unload) = if over { (usize::MAX, 3) } else if low { (2, 2) } else { return vec![] };
-    idle.retain(|t| t.left.as_secs() >= 10);
+    // A PC can stay low for hours, and must not lose the page that the user only looked away from.
+    idle.retain(|t| t.left.as_secs() >= if over { 10 } else { 60 });
     idle.sort_by_key(|t| std::cmp::Reverse((t.left, t.id)));
     idle.retain(|t| {
         // One that won't sleep must not keep the others waiting.
@@ -308,6 +309,8 @@ mod tests {
         assert_eq!(to_free(true, false, tabs()), [(2, true), (5, false), (6, false), (7, false), (4, true), (1, true)]);
         assert_eq!(to_free(true, true, tabs()), to_free(true, false, tabs()));
         assert_eq!(to_free(false, true, vec![]), []);
+        assert_eq!(to_free(false, true, vec![idle(1, 59, true)]), []); // just left
+        assert_eq!(to_free(true, true, vec![idle(1, 59, true)]), [(1, true)]);
         // Those that won't sleep let others go first.
         let mut stuck = tabs();
         stuck.iter_mut().filter(|t| t.id == 5 || t.id == 6).for_each(|t| t.refused = true);

@@ -12,6 +12,14 @@ const DELETE: Duration = Duration::from_secs(6);
 pub(super) struct Going { n: u32, page: Option<(u32, Live)>, due: Due, begun: bool, since: Instant }
 
 impl Going {
+    pub(super) fn page(&self) -> Option<&Live> {
+        self.page.as_ref().map(|p| &p.1)
+    }
+
+    pub(super) fn take_page(&mut self) -> Option<Live> {
+        self.page.take().map(|p| p.1)
+    }
+
     pub(super) fn is_waiting(&self, id: u32) -> bool {
         !self.begun && self.page.as_ref().is_some_and(|p| p.0 == id)
     }
@@ -20,7 +28,9 @@ impl Going {
 /// Everything a tab has shown, or will show once it is loaded. Private tabs have nothing to forget.
 fn been(t: &Tab) -> BTreeSet<String> {
     if t.private { return BTreeSet::new() }
-    t.been.iter().cloned().chain([t.url.as_str(), t.lasting_url()].into_iter().chain(t.past.iter().chain(&t.future).map(String::as_str)).filter_map(address::origin)).collect()
+    let own = detour::site_of(&t.url);
+    let frames = t.shared.frame_hosts().into_iter().filter(|h| own.as_ref() == Some(&detour::site(h))).map(|h| format!("https://{h}"));
+    t.been.iter().cloned().chain(frames).chain([t.url.as_str(), t.lasting_url()].into_iter().chain(t.past.iter().chain(&t.future).map(String::as_str)).filter_map(address::origin)).collect()
 }
 
 impl App {
@@ -41,7 +51,7 @@ impl App {
         if self.state.forget_sites.is_empty() || shared {
             let more = if shared { format!("\n\nMany people sign in to other websites and apps with {s}. You may be signed out of those too.") } else { String::new() };
             if !dialog::confirm(self.hwnd, "Forget this site", &format!("When you close the last tab of {s}, or close Ember, its cookies, stored data and history are deleted. \
-                You will be signed out there.\n\nThis counts for every address that ends in {s}. Other sites keep their data.{more}")) {
+                You will be signed out there.\n\nThis counts for every address that ends in {s}. Other sites keep their data. Saved copies of its pictures and files stay until you clear all browsing data.{more}")) {
                 return;
             }
         }

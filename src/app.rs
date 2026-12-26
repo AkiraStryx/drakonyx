@@ -341,6 +341,7 @@ impl Tab {
     }
     fn unload(&mut self) {
         self.content = Content::Empty;
+        self.shared.downloads.set(0); // they ended with the page, which may not have said so
         self.pop_up = None;
         self.loading = false;
         self.asleep = false;
@@ -1851,9 +1852,9 @@ impl App {
     /// Closes the engine and starts it again with the proxy that is needed now.
     fn restart_engine(&mut self) {
         let any = !self.fetching.is_empty() || self.tabs.iter().any(|t| !matches!(t.content, Content::Empty));
-        self.fetching.clear();
         let last = self.tabs.iter().position(|t| !t.private && t.live().is_some());
-        let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty));
+        let last = last.map(|i| std::mem::replace(&mut self.tabs[i].content, Content::Empty)).or_else(|| self.page_without_tab());
+        self.fetching.clear();
         self.tabs.iter_mut().for_each(Tab::unload);
         if let Some(content) = last {
             self.let_go(content, false);
