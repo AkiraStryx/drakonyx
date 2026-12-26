@@ -197,8 +197,8 @@ pub fn load(dir: &Path) -> State {
         if (s.sleep_secs, s.discard_secs) == (60, 900) {
             (s.sleep_secs, s.discard_secs) = (30, 300);
         }
-        // An engine that Ember no longer offers.
-        if !crate::address::ENGINES.iter().any(|e| e.1 == s.search) {
+        // What earlier versions searched with.
+        if s.search.starts_with("https://search.brave.com/") {
             s.search = crate::address::ENGINES[0].1.into();
         }
         if s.workspaces.is_empty() {
@@ -250,15 +250,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_search_engine_that_is_gone_is_replaced() {
+    fn only_the_old_search_engine_is_replaced() {
         let dir = std::env::temp_dir().join(format!("ember-engine-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let with = |search: &str| {
             fs::write(dir.join("state.json"), format!(r#"{{"search":"{search}"}}"#)).unwrap();
             load(&dir).search
         };
-        assert_eq!(with("https://gone.test/?q="), crate::address::ENGINES[0].1);
+        assert_eq!(with("https://search.brave.com/search?q="), crate::address::ENGINES[0].1);
         assert_eq!(with(crate::address::ENGINES[1].1), crate::address::ENGINES[1].1);
+        assert_eq!(with("https://mine.test/?q="), "https://mine.test/?q=");
         fs::remove_dir_all(dir).unwrap();
     }
 }
