@@ -13,9 +13,10 @@ pub const PERMISSIONS: &str = "ember:permissions";
 pub const TABS: &str = "ember:tabs";
 pub const PASSWORDS: &str = "ember:passwords";
 pub const SETTINGS: &str = "ember:settings";
+pub const WELCOME: &str = "ember:welcome";
 
 pub fn is_own_page(url: &str) -> bool {
-    [HISTORY, BOOKMARKS, PERMISSIONS, TABS, PASSWORDS, SETTINGS].contains(&url)
+    [HISTORY, BOOKMARKS, PERMISSIONS, TABS, PASSWORDS, SETTINGS, WELCOME].contains(&url)
 }
 
 pub fn to_url(input: &str, search: &str) -> String {
@@ -149,5 +150,6 @@ mod tests {
             assert_eq!(to_url(typed, "s:"), SETTINGS, "{typed}");
         }
         assert_eq!(to_url("chrome://history", "s:"), HISTORY);
+        assert_eq!(to_url(" Ember:Welcome ", "s:"), WELCOME);
     }
 }

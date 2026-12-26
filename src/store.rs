@@ -197,6 +197,11 @@ fn stop(text: &str) -> ! {
     std::process::exit(1)
 }
 
+/// Ember has never been used with this folder. To be asked before `load`, which can set a damaged file aside.
+pub fn is_new(dir: &Path) -> bool {
+    matches!(dir.join("state.json").try_exists(), Ok(false))
+}
+
 pub fn load(dir: &Path) -> State {
     let file = dir.join("state.json");
     let Some(text) = read(&file) else { return State::default() };
@@ -278,5 +283,19 @@ mod tests {
         let new = State { autoplay: crate::autoplay::NEVER, autoplay_sites: ["b.com".to_string()].into(), strict_tracking: true, ..old };
         let again: State = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(again.autoplay == crate::autoplay::NEVER && again.autoplay_sites.contains("b.com") && again.strict_tracking);
+    }
+
+    #[test]
+    fn only_a_folder_without_settings_is_new() {
+        let dir = std::env::temp_dir().join(format!("ember-new-{}", std::process::id()));
+        assert!(is_new(&dir)); // no folder yet
+        fs::create_dir_all(&dir).unwrap();
+        assert!(is_new(&dir));
+        for text in ["{}", "damaged"] {
+            fs::write(dir.join("state.json"), text).unwrap();
+            assert!(!is_new(&dir), "{text}");
+        }
+        assert!(save(&dir, &load(&dir)) && !is_new(&dir)); // the damaged file was set aside and a new one made
+        let _ = fs::remove_dir_all(dir);
     }
 }

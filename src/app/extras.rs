@@ -294,7 +294,7 @@ impl App {
                 let _ = InvalidateRect(Some(e), None, true);
             }
         }
-        dust::show(self.hwnd, None); // its background has the old colour
+        dust::show(self.hwnd, None, false); // its background has the old colour
         self.changed = true;
     }
 
@@ -748,7 +748,7 @@ impl App {
             self.changed = true;
             return alert("The passwords were read, but could not be saved yet. Keep the file until they are listed under Passwords after a restart.");
         }
-        self.open_own_page(address::PASSWORDS);
+        self.show_imported(address::PASSWORDS);
         self.refresh();
         let mut text = format!("Imported {}.", count(o.added, "password"));
         for (n, what) in [(o.updated, "updated"), (o.same, "already here"), (o.skipped, "skipped, because they have no web address or no password")] {
@@ -1204,7 +1204,7 @@ impl App {
     pub(super) fn leave_list_for(&mut self, open: impl FnOnce(&mut Self)) {
         let list = self.tabs[self.active].id;
         open(self);
-        if let Some(i) = self.index(list).filter(|&i| i != self.active && self.tabs[i].url == address::TABS) {
+        if let Some(i) = self.index(list).filter(|&i| i != self.active && passing(&self.tabs[i].url)) {
             self.close_tab(i);
         }
     }
@@ -1340,6 +1340,7 @@ impl App {
             Cmd::Pin(id) => self.pin(id, true),
             Cmd::Unpin(id) => self.pin(id, false),
             Cmd::Settings => self.open_own_page(address::SETTINGS),
+            Cmd::Welcome => self.open_own_page(address::WELCOME),
             Cmd::UpdatePage => {
                 self.command(Cmd::CheckUpdate);
                 self.open_own_page(address::SETTINGS);
@@ -1698,6 +1699,7 @@ pub(super) fn title(t: &Tab) -> String {
         (_, address::TABS) => "Search tabs".into(),
         (_, address::PASSWORDS) => "Passwords".into(),
         (_, address::SETTINGS) => "Settings".into(),
+        (_, address::WELCOME) => "Welcome".into(),
         (_, "") => if t.private { "Private tab" } else { "New tab" }.into(),
         _ => t.url.clone(),
     }

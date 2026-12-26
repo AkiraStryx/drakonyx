@@ -30,6 +30,8 @@ Ember looks for a newer version at most every 6 hours and downloads it in the ba
 
 "Settings" at the bottom of the menu opens a page with every setting, grouped and searchable. `ember:settings` or `chrome://settings` in the address bar opens it too.
 
+The very first time, unless a link starts it, Ember opens with a welcome page (`ember:welcome`) that offers the most useful of them. Settings > About Ember shows it again.
+
 ## How it saves memory and CPU
 
 - A background tab is suspended after 30 seconds, which stops its CPU use, and unloaded after 5 minutes, which frees its memory. Change the time under "Free memory from idle tabs" in the menu.

@@ -87,12 +87,14 @@ struct Dust {
     /// The background with the glow, for the strength of glow it was made for.
     base: Vec<u32>, lit: i32, ground: u32, glow: Vec<Rgb>,
     began: Instant, last: Instant, every: u32, still: bool,
+    /// Stops on the finished logo, whatever the mouse does.
+    calm: bool,
     mouse: Option<(f32, f32)>, held: (f32, f32), force: f32, knocks: Vec<(f32, f32, f32)>,
 }
 thread_local!(static DUST: RefCell<Option<Dust>> = const { RefCell::new(None) });
 
-/// Shows the logo in this part of the window, or takes it away. It starts anew each time it appears.
-pub fn show(hwnd: HWND, place: Option<(RECT, bool, u32)>) {
+/// Shows the logo in this part of the window, or takes it away. It starts anew each time it appears. A calm one only does that.
+pub fn show(hwnd: HWND, place: Option<(RECT, bool, u32)>, calm: bool) {
     DUST.with_borrow_mut(|d| {
         let Some((at, private, tab)) = place else {
             if d.take().is_some() {
@@ -104,6 +106,7 @@ pub fn show(hwnd: HWND, place: Option<(RECT, bool, u32)>) {
             *d = Some(Dust::new(private, 0)); // no tab has this number, so it starts below
         }
         let Some(d) = d else { return };
+        d.calm = calm;
         let fresh = std::mem::replace(&mut d.tab, tab) != tab;
         if fresh {
             (d.began, d.last) = (Instant::now(), Instant::now());
@@ -129,13 +132,13 @@ pub fn wake(hwnd: HWND) {
 
 pub fn mouse(hwnd: HWND, at: Option<(i32, i32)>) {
     DUST.with_borrow_mut(|d| if let Some(d) = d {
-        d.mouse = at.filter(|p| p.0 >= d.at.left && p.0 < d.at.right && p.1 >= d.at.top && p.1 < d.at.bottom).map(|p| d.units(p));
+        d.mouse = at.filter(|p| !d.calm && p.0 >= d.at.left && p.0 < d.at.right && p.1 >= d.at.top && p.1 < d.at.bottom).map(|p| d.units(p));
         d.wake(hwnd);
     })
 }
 
 pub fn knock(at: (i32, i32)) {
-    DUST.with_borrow_mut(|d| if let Some(d) = d {
+    DUST.with_borrow_mut(|d| if let Some(d) = d.as_mut().filter(|d| !d.calm) {
         let ((x, y), t) = (d.units(at), d.seconds());
         if d.knocks.len() > 7 {
             d.knocks.remove(0);
@@ -169,7 +172,7 @@ pub fn frame(hwnd: HWND) {
             ReleaseDC(Some(hwnd), dc);
             // It never stops halfway, but on the finished logo.
             let t = d.seconds();
-            if d.resting(t) && !watched(hwnd) {
+            if d.resting(t) && (d.calm || !watched(hwnd)) {
                 let _ = KillTimer(Some(hwnd), TIMER);
                 d.every = 0;
             } else {
@@ -318,7 +321,7 @@ impl Dust {
         let sparks = (0..130).map(|_| Spark { x: r.between(-78.0, 78.0), life: r.between(2.2, 4.6), phase: r.next() * 10.0, size: r.between(1.2, 2.8), sway: r.between(5.0, 20.0) }).collect();
         let now = Instant::now();
         Dust { dots, sparks, private, tab, at: RECT::default(), scale: 1.0, picture: None, base: vec![], lit: -1, ground: 0, glow: vec![], began: now, last: now, every: 0,
-            still: animations_off(), mouse: None, held: (0.0, 0.0), force: 0.0, knocks: vec![] }
+            still: animations_off(), calm: false, mouse: None, held: (0.0, 0.0), force: 0.0, knocks: vec![] }
     }
 
     fn colours(&self) -> &'static Colours {
@@ -403,7 +406,7 @@ impl Dust {
     }
 
     fn wake(&mut self, hwnd: HWND) {
-        if self.every == 0 && !self.still && watched(hwnd) {
+        if self.every == 0 && !self.still && !self.calm && watched(hwnd) {
             self.set_pace(hwnd, 15);
         }
     }

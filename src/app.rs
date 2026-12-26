@@ -55,7 +55,7 @@ pub enum Cmd {
     Passwords, ImportPasswords, OfferPasswords, Fill(usize), CopyUser(usize), CopyPassword(usize), RemovePassword(usize),
     ExtraList(usize), AddList, RemoveList(usize), OwnRules, Disguise, ClearOnExit,
     CheckUpdate, UpdatePage, InstallUpdate, AutoUpdate,
-    Settings, Pin(u32), Unpin(u32),
+    Settings, Welcome, Pin(u32), Unpin(u32),
     /// Block ads and trackers everywhere; block pop-ups everywhere, or on the active tab's site.
     Autoplay(u8), AutoplayHere, StrictTracking(bool),
     BlockAds, BlockPopUps, PopUpsHere, OpenPopUp(usize), ForgetPopUpSite(usize), ShieldsBackOn(usize),
@@ -209,6 +209,9 @@ pub enum Ev {
     OpenFirst,
     Scroll(i32),
     ScrollPage(i32),
+    /// On the welcome page: to the next row or the one before, and what a click on it does.
+    Step(i32),
+    Press,
     Address(String),
     ResetAddress,
     Click(Hit),
@@ -535,6 +538,7 @@ pub fn run() -> Result<()> {
         dark_menus();
 
         // All before there is a window: if a file can't be read, Ember only says so and ends.
+        let new = store::is_new(&dir);
         let state = store::load(&dir);
         // Before anything opens: a downloaded update is installed first, and then Ember is started again.
         let Some(urls) = update::at_start(&dir, state.auto_update, urls) else { return Ok(()) };
@@ -593,7 +597,7 @@ pub fn run() -> Result<()> {
         VIEW.set(Some(View {
             width: 0, height: 0, dpi, tabs: vec![], active: 0, back: false, forward: false, starred: false,
             shield_on: true, shield_ready: false, blocked: 0, insecure: false, vpn: None, blank: None, again: false, logo: None, panel: None, marks: vec![], drop: None, fullscreen: false, hover: Hit::None,
-            fonts: Fonts::new(dpi), groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None,
+            fonts: Fonts::new(dpi), groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, side_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, split: None, chosen: None,
             key: false, pop_ups: 0, engine: String::new(), typing_on_top: false, dials: vec![], dial_add: false,
         }));
 
@@ -642,6 +646,9 @@ pub fn run() -> Result<()> {
         let mut show = app.state.active.min(app.tabs.len().saturating_sub(1));
         if !restore && urls.is_empty() {
             show = app.add_tab(String::new(), String::new(), false);
+        }
+        if new && urls.is_empty() {
+            app.add_tab(address::WELCOME.into(), String::new(), false); // not beside a link, which is all that was asked for
         }
         for u in urls {
             show = app.tabs.len();
@@ -705,7 +712,12 @@ fn own_key(msg: &MSG, edit: HWND) -> bool {
         return false;
     }
     let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let welcome = msg.hwnd == WINDOW.get() && msg.message == WM_KEYDOWN && !ctrl_down() && VIEW.with_borrow(|v| v.as_ref().is_some_and(View::welcoming));
     let own = match key {
+        VK_TAB if welcome => Some(Ev::Step(if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { -1 } else { 1 })),
+        VK_DOWN if welcome => Some(Ev::Step(1)),
+        VK_UP if welcome => Some(Ev::Step(-1)),
+        VK_RETURN | VK_SPACE if welcome => if msg.lParam.0 >> 30 & 1 == 0 { Some(Ev::Press) } else { return true },
         VK_DOWN if msg.hwnd == edit => Some(Ev::Pick(1)),
         VK_UP if msg.hwnd == edit => Some(Ev::Pick(-1)),
         VK_RETURN if msg.hwnd == find => Some(Ev::OpenFirst),
@@ -1275,6 +1287,13 @@ impl App {
             }
             Ev::Scroll(rows) => VIEW.with_borrow_mut(|v| if let Some(v) = v { v.scroll_panel(rows) }),
             Ev::ScrollPage(by) => VIEW.with_borrow_mut(|v| if let Some(v) = v { v.scroll_panel(by * v.page_rows()) }),
+            Ev::Step(by) => VIEW.with_borrow_mut(|v| if let Some(v) = v { v.step(by) }),
+            Ev::Press => if let Some((i, x, y)) = VIEW.with_borrow(|v| v.as_ref().and_then(View::chosen_row)) {
+                match self.list_items.get(i) {
+                    Some(&Item::Choose(c)) => self.choose(c, Some(POINT { x, y })),
+                    _ => self.open_row(i, false),
+                }
+            }
             Ev::Address(text) => {
                 self.hide_suggestions();
                 self.sound(Sound::Enter);
@@ -1716,7 +1735,7 @@ impl App {
         if self.side_open == Some(t.id) {
             self.side_open = None;
         }
-        if !t.private && !t.url.is_empty() && t.side.is_none() && t.url != address::TABS && t.lasting_url() != "about:blank" {
+        if !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && t.lasting_url() != "about:blank" {
             self.closed.push(Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned });
             if self.closed.len() > 25 {
                 self.closed.remove(0);
@@ -2370,6 +2389,7 @@ impl App {
         match t.live() {
             Some(l) if !self.minimized => unsafe { let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); },
             None if t.url.is_empty() => self.focus_address(),
+            None if t.url == address::WELCOME => unsafe { let _ = SetFocus(Some(self.hwnd)); },
             None if address::is_own_page(&t.url) && self.find_for == t.id => unsafe { let _ = SetFocus(Some(self.find)); },
             // Leaves the address box, so the new page can take the focus once it is ready.
             None if self.editing() => unsafe { let _ = SetFocus(Some(self.hwnd)); },
@@ -2653,7 +2673,7 @@ impl App {
                 self.state.maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             }
         }
-        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && t.url != address::TABS;
+        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url);
         self.state.active = self.tabs[..self.active].iter().filter(keep).count();
         self.state.tabs = self.tabs.iter().filter(keep).map(|t| Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned }).collect();
         self.changed |= !store::save(&self.dir, &self.state); // tried again if it failed
@@ -2675,6 +2695,13 @@ impl App {
         self.focus_page();
     }
 
+    /// Opens the page with what was just imported. On the welcome page there is more to choose first.
+    fn show_imported(&mut self, page: &str) {
+        if self.tabs[self.active].url != address::WELCOME {
+            self.open_own_page(page);
+        }
+    }
+
     /// Fills in the history or bookmarks page if it is showing and out of date.
     fn build_list(&mut self) {
         let t = &self.tabs[self.active];
@@ -2694,14 +2721,15 @@ impl App {
                 self.find_for = t.id;
                 self.find_page.clone_from(&t.url);
                 VIEW.with_borrow_mut(|v| if let Some(p) = v.as_mut().and_then(|v| v.panel.as_mut()) { p.scroll = 0; });
+                VIEW.with_borrow_mut(|v| if let Some(v) = v { v.chosen = None; });
                 self.list_shown = None;
                 let _ = SetWindowTextW(self.find, w!(""));
             }
             let r = VIEW.with_borrow(|v| v.as_ref().map(View::find_rect).unwrap_or_default());
-            let _ = SetWindowPos(self.find, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(self.find, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | if t.url == address::WELCOME { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW });
         }
         // Open tabs change all the time, so that list is always made afresh.
-        if self.list_shown.replace((t.id, self.list_version)) == Some((t.id, self.list_version)) && t.url != address::TABS && t.url != address::SETTINGS {
+        if self.list_shown.replace((t.id, self.list_version)) == Some((t.id, self.list_version)) && ![address::TABS, address::SETTINGS, address::WELCOME].contains(&t.url.as_str()) {
             return;
         }
         let query = text_of(self.find).to_lowercase();
@@ -2725,6 +2753,10 @@ impl App {
         if page == address::SETTINGS {
             for (heading, row, item) in self.settings_rows(&query) {
                 add(heading, row, item, &mut self.list_items);
+            }
+        } else if page == address::WELCOME {
+            for (row, item) in self.welcome_rows() {
+                add(String::new(), row, item, &mut self.list_items);
             }
         } else if page == address::TABS || page == address::PASSWORDS {
             for (heading, row, item) in self.own_rows(&page, &query) {
@@ -2756,14 +2788,14 @@ impl App {
         VIEW.with_borrow_mut(|v| if let Some(v) = v {
             let scroll = v.panel.as_ref().map_or(0, |p| p.scroll);
             v.panel = Some(Panel {
-                title: if page == address::SETTINGS { "Settings" } else if page == address::TABS { "Tabs" } else if page == address::PASSWORDS { "Passwords" } else if history { "History" } else if permissions { "Site permissions" } else { "Bookmarks" },
+                title: if page == address::SETTINGS { "Settings" } else if page == address::WELCOME { ui::WELCOME } else if page == address::TABS { "Tabs" } else if page == address::PASSWORDS { "Passwords" } else if history { "History" } else if permissions { "Site permissions" } else { "Bookmarks" },
                 empty: if !query.is_empty() { "Nothing matches your search" } else if page == address::TABS { "No other tabs are open" }
                     else if page == address::PASSWORDS { "No passwords yet. Ember offers to save them when you sign in, or import them in the menu" } else if history { "Pages you visit will be listed here. You can also import from another browser in the menu" }
                     else if permissions { "No site has been allowed or refused anything yet" }
                     else { "Press Ctrl+D on a page to bookmark it, or import from another browser in the menu" },
                 rows,
                 scroll,
-                tall: page == address::SETTINGS,
+                tall: page == address::SETTINGS || page == address::WELCOME,
                 sections: if page == address::SETTINGS { settings::SECTIONS.to_vec() } else { vec![] },
             });
             v.scroll_panel(0); // keeps the position valid if the list got shorter
@@ -2788,8 +2820,9 @@ impl App {
         }
         match self.list_items.get(i) {
             Some(&Item::Tab(id)) => return self.leave_list_for(|app| app.command(Cmd::Activate(id))),
+            Some(&Item::Do(Cmd::NewTab)) => return self.leave_list_for(|app| app.command(Cmd::NewTab)),
             Some(&Item::Do(c)) => return self.command(c),
-            Some(&Item::Choose(c)) => return self.choose(c),
+            Some(&Item::Choose(c)) => return self.choose(c, None),
             Some(&Item::Closed(n)) => return self.leave_list_for(|app| app.reopen(n)),
             Some(&Item::Login(n)) => {
                 let mut at = POINT::default();
@@ -2893,7 +2926,7 @@ impl App {
                 let _ = self.icons.import(&source.icons(), &self.dir, &self.state.bookmarks);
                 self.changed = true;
                 self.list_version += 1;
-                self.open_own_page(address::BOOKMARKS);
+                self.show_imported(address::BOOKMARKS);
                 self.refresh();
                 let mut text = format!("Imported {} from {}.", count(o.added, "bookmark"), source.name);
                 if o.repeated > 0 {
@@ -2916,7 +2949,7 @@ impl App {
                 let (added, known) = self.history.import(visits, now);
                 self.history.save(&self.dir);
                 self.list_version += 1;
-                self.open_own_page(address::HISTORY);
+                self.show_imported(address::HISTORY);
                 self.refresh();
                 let mut text = format!("Imported {} from {}.", count(added, "page"), source.name);
                 if known > 0 {
@@ -2960,11 +2993,11 @@ impl App {
                 Content::Empty => Some(("Ember".into(), "Type a search or an address above".into())),
             };
             v.again = t.crashed && !matches!(t.content, Content::Live(_));
-            v.logo = (matches!(t.content, Content::Empty) && t.url.is_empty() && !t.crashed).then_some((t.id, t.private));
+            v.logo = (matches!(t.content, Content::Empty) && (t.url.is_empty() || t.url == address::WELCOME) && !t.crashed).then_some((t.id, t.private));
             placed != Some(places(v))
         });
         let logo = VIEW.with_borrow(|v| v.as_ref().and_then(|v| Some((v.logo_rect()?, v.logo?.1, v.logo?.0))));
-        dust::show(self.hwnd, logo);
+        dust::show(self.hwnd, logo, t.url == address::WELCOME);
         unsafe {
             let name = format!("{} - Ember", extras::title(t));
             if self.window_title != name {
@@ -2977,6 +3010,11 @@ impl App {
             self.layout();
         }
     }
+}
+
+/// Pages that are only for the moment: not kept for next time, nor to be reopened after closing.
+fn passing(url: &str) -> bool {
+    url == address::TABS || url == address::WELCOME
 }
 
 /// Everything that `App::layout` puts somewhere.

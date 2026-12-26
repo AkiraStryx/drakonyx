@@ -162,6 +162,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         on(s.auto_update), Item::Do(Cmd::AutoUpdate));
 
     add(ABOUT, "\u{E946}", concat!("Ember ", env!("CARGO_PKG_VERSION")), "The version you have, and what Ember is made of.", button("Details"), Item::Do(Cmd::About));
+    add(ABOUT, "\u{E76E}", "Show the welcome page", "The first choices once more, as when you started Ember for the first time.", button("Open"), Item::Do(Cmd::Welcome));
     add(ABOUT, "\u{E8A5}", "Source code and licences", "Ember is free software under the GNU GPL, version 3, and comes without any warranty. Opens its page on GitHub.", button("Open"), Item::Do(Cmd::Source));
     all
 }
@@ -170,6 +171,24 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
 fn found(mut all: Vec<(String, Row, Item)>, query: &str) -> Vec<(String, Row, Item)> {
     all.retain(|(heading, r, _)| history::matches(query, "", &format!("{} {} {heading}", r.title, r.detail)));
     all
+}
+
+/// The welcome page: some of the settings, described for someone new, and the button that ends it.
+fn welcome(all: Vec<(String, Row, Item)>) -> Vec<(Row, Item)> {
+    const PICKED: [(&str, &str); 6] = [
+        ("Search with", "Where Ember looks up the words you type."),
+        ("Theme", "The colours of Ember's own window."),
+        ("Tabs on the left", "On: a column at the side. Off: a row along the top."),
+        ("Block ads and trackers", "Removes most ads, and hidden code that follows you from site to site."),
+        ("Import from another browser", "Brings your bookmarks, history and passwords with you."),
+        ("Default browser", "Opens Windows Settings, where you make the choice."),
+    ];
+    let mut rows: Vec<_> = all.into_iter().filter_map(|(_, r, item)| {
+        let at = PICKED.iter().position(|p| p.0 == r.title)?;
+        Some((at, (Row { detail: PICKED[at].1.into(), ..r }, item)))
+    }).collect();
+    rows.sort_by_key(|r| r.0);
+    rows.into_iter().map(|r| r.1).chain([(Row { control: Control::Button("Start browsing".into()), ..Default::default() }, Item::Do(Cmd::NewTab))]).collect()
 }
 
 /// The page is made afresh all the time, but asking Windows takes a while.
@@ -199,14 +218,19 @@ impl App {
         found(rows(&self.state, is_default(), vpn, &self.update), query)
     }
 
-    /// Offers the values of a setting in a menu at the mouse.
-    pub(super) fn choose(&mut self, c: Choice) {
+    pub(super) fn welcome_rows(&self) -> Vec<(Row, Item)> {
+        welcome(self.settings_rows(""))
+    }
+
+    /// Offers the values of a setting in a menu, at the mouse if no place is given.
+    pub(super) fn choose(&mut self, c: Choice, place: Option<POINT>) {
         let (mut at, mut area) = (POINT::default(), RECT::default());
         unsafe {
             let _ = GetCursorPos(&mut at);
             let _ = ScreenToClient(self.hwnd, &mut at);
             let _ = GetClientRect(self.hwnd, &mut area);
         }
+        let at = place.unwrap_or(at);
         let at = POINT { x: at.x.min(area.right).max(0), y: at.y.min(area.bottom).max(0) };
         self.pop_up(at, TPM_LEFTALIGN, |app, menu, item| {
             let s = &app.state;
@@ -290,6 +314,23 @@ mod tests {
             assert!(match r.control { Control::Remove => false, Control::Switch(_) => matches!(item, Item::Do(_)),
                 Control::Choice(_) => matches!(item, Item::Choose(_)), Control::Button(_) => matches!(item, Item::Do(_) | Item::Choose(_)) }, "{}", r.title);
         }
+    }
+
+    #[test]
+    fn welcome_has_the_same_controls() {
+        for is_default in [false, true] {
+            let s = State { vertical_tabs: true, block_ads: false, ..Default::default() };
+            let mut all = welcome(rows(&s, is_default, "Off", &Update::Idle));
+            let (last, item) = all.pop().unwrap();
+            assert!(last.title.is_empty() && last.control == Control::Button("Start browsing".into()) && matches!(item, Item::Do(Cmd::NewTab)));
+            let titles: Vec<_> = all.iter().map(|r| r.0.title.as_str()).collect();
+            assert_eq!(titles, ["Search with", "Theme", "Tabs on the left", "Block ads and trackers", "Import from another browser", "Default browser"]);
+            assert!(all.iter().all(|r| !r.0.detail.is_empty() && !r.0.heading));
+            assert!(all[2].0.control == Control::Switch(true) && all[3].0.control == Control::Switch(false));
+            assert!(matches!((&all[0].1, &all[1].1, &all[4].1), (Item::Choose(Choice::Engine), Item::Choose(Choice::Theme), Item::Choose(Choice::Import))));
+            assert!(matches!((&all[2].1, &all[3].1, &all[5].1), (Item::Do(Cmd::VerticalTabs), Item::Do(Cmd::BlockAds), Item::Do(Cmd::Default))));
+        }
+        assert!(passing(address::WELCOME) && passing(address::TABS) && !passing(address::SETTINGS) && !passing(""));
     }
 
     #[test]

@@ -331,6 +331,8 @@ pub struct View {
     pub dial_add: bool,
     pub fullscreen: bool,
     pub hover: Hit,
+    /// The row of the welcome page that the keyboard is at.
+    pub chosen: Option<usize>,
     pub fonts: Fonts,
 }
 
@@ -386,6 +388,9 @@ const TALL_ROW: i32 = 54;
 const NAV: i32 = 220;
 const NAV_GAP: i32 = 24;
 const NAV_ROW: i32 = 40;
+/// The heading of the welcome page, which looks different from the other own pages, and the line under it.
+pub const WELCOME: &str = "Welcome to Ember";
+const WELCOME_HINT: &str = "Pick what you like. You can change it later in Settings.";
 
 pub struct Fonts { pub text: HFONT, pub field: HFONT, pub icon: HFONT, pub small: HFONT, pub big: HFONT, pub title: HFONT, pub bold: HFONT }
 impl Fonts {
@@ -899,11 +904,55 @@ impl View {
 
     /// The strip of rows on an own page.
     fn list_rect(&self) -> RECT {
+        if let Some((_, list)) = self.welcome() {
+            return list;
+        }
         let p = self.page_rect();
         let nav = self.nav_width();
         let w = (p.right - p.left - self.s(48) - nav).min(self.s(if nav > 0 { 760 } else { 900 })).max(0);
         let x = (p.left + p.right - w + nav) / 2;
         RECT { left: x, top: p.top + self.s(76), right: x + w, bottom: p.bottom }
+    }
+
+    pub fn welcoming(&self) -> bool {
+        self.panel.as_ref().is_some_and(|p| p.title == WELCOME)
+    }
+
+    /// The logo and the rows of the welcome page. The logo only shows if all rows fit under it.
+    fn welcome(&self) -> Option<(Option<RECT>, RECT)> {
+        let (p, all) = (self.page_rect(), self.panel.as_ref().filter(|_| self.welcoming())?.rows.len() as i32);
+        let (width, height) = (p.right - p.left, p.bottom - p.top);
+        let below = self.s(76) + all * self.row() + self.row() / 2;
+        let logo = crate::dust::fit(width, (height - below).min(self.s(330)) * 5 / 4, self.dpi);
+        let high = logo.map_or(0, |l| l.1);
+        let top = p.top + (height - below - high).max(0) * 2 / 5;
+        let w = (width - self.s(48)).min(self.s(680)).max(0);
+        let list = RECT { bottom: p.bottom, ..rect(p.left + (width - w) / 2, top + high + self.s(76), w, 0) };
+        Some((logo.map(|(w, h)| rect(p.left + (width - w) / 2, top, w, h)), list))
+    }
+
+    /// The button that ends the welcome page, which has a row to itself.
+    fn start_button(&self, row: RECT) -> RECT {
+        let w = self.s(200).min(row.right - row.left);
+        rect((row.left + row.right - w) / 2, row.top + self.s(14), w, self.s(36))
+    }
+
+    /// Moves the keyboard to another row of the welcome page, round from the last to the first.
+    pub fn step(&mut self, by: i32) {
+        let (row, l) = (self.row(), self.list_rect());
+        let Some(p) = self.panel.as_mut().filter(|p| !p.rows.is_empty()) else { return };
+        let all = p.rows.len() as i32;
+        let i = self.chosen.map_or(if by > 0 { 0 } else { all - 1 }, |i| (i as i32 + by).rem_euclid(all));
+        self.chosen = Some(i as usize);
+        p.scroll = p.scroll.max((i + 1) * row - (l.bottom - l.top)).min(i * row);
+        self.scroll_panel(0);
+    }
+
+    /// The row the keyboard is at, and where a menu for it opens.
+    pub fn chosen_row(&self) -> Option<(usize, i32, i32)> {
+        let i = self.chosen.filter(|_| self.welcoming())?;
+        let (l, y) = (self.list_rect(), i as i32 * self.row() - self.panel.as_ref()?.scroll);
+        Some((i, l.right - self.s(140), l.top + y + self.row() / 2 + self.s(14)))
     }
 
     /// The height of a row on an own page.
@@ -1007,6 +1056,10 @@ impl View {
         }
         let i = ((y - l.top + p.scroll) / self.row()) as usize;
         match p.rows.get(i) {
+            Some(r) if r.title.is_empty() && self.welcoming() => {
+                let b = self.start_button(rect(l.left, l.top + i as i32 * self.row() - p.scroll, l.right - l.left, self.row()));
+                if x >= b.left && x < b.right && y >= b.top && y < b.bottom { Hit::Row(i) } else { Hit::None }
+            }
             Some(r) if !r.heading => if r.control == Control::Remove && x >= l.right - self.s(36) { Hit::Remove(i) } else { Hit::Row(i) },
             _ => Hit::None,
         }
@@ -1067,7 +1120,7 @@ impl View {
 
     /// Where the animated logo goes. None if there is no new tab, or no room.
     pub fn logo_rect(&self) -> Option<RECT> {
-        self.new_tab().logo
+        self.welcome().map_or_else(|| self.new_tab().logo, |w| w.0)
     }
 
     /// How many entries of the speed dial fit. The others are in the menu of its last tile.
@@ -1340,7 +1393,7 @@ impl View {
         if p.tall {
             // The rows between two headings lie on a card.
             let mut from = 0;
-            for rows in p.rows.split(|r| r.heading) {
+            for rows in p.rows.split(|r| r.heading || r.title.is_empty()) {
                 let r = RECT { top: y(from).max(l.top - row), bottom: y(from + rows.len()).min(l.bottom + row), ..l };
                 if r.bottom > r.top {
                     c.round(r, self.s(12), surface());
@@ -1359,17 +1412,36 @@ impl View {
                 self.paint_row(c, r, at, hovered, true);
                 continue;
             }
-            self.paint_tall_row(c, r, at, hovered);
-            if !r.heading && p.rows.get(i + 1).is_some_and(|n| !n.heading) {
+            let chosen = self.chosen == Some(i) && self.welcoming();
+            if r.title.is_empty() {
+                self.paint_start(c, r, at, hovered, chosen);
+                continue;
+            }
+            if chosen {
+                let ring = |edge| RECT { left: at.left + edge, top: at.top + edge, right: at.right - edge, bottom: at.bottom - edge };
+                c.round(ring(self.s(4)), self.s(9), accent());
+                c.round(ring(self.s(4) + self.s(2)), self.s(7), surface());
+            }
+            self.paint_tall_row(c, r, at, hovered && !chosen);
+            if !r.heading && p.rows.get(i + 1).is_some_and(|n| !n.heading && !n.title.is_empty()) {
                 c.fill(rect(l.left + self.s(16), at.bottom - self.s(1), l.right - l.left - self.s(32), self.s(1)), mix(surface(), hover(), 60));
             }
         }
         // Drawn after the rows, to cover the one that is partly scrolled out.
         let page = self.page_rect();
         c.fill(RECT { bottom: l.top, ..page }, bg());
-        let f = self.find_field();
-        c.text(p.title, RECT { left: l.left - self.nav_width(), right: f.left - self.s(8), ..f }, self.fonts.title, text(), DT_LEFT);
-        c.round(f, self.s(10), surface());
+        if let Some((logo, _)) = self.welcome() {
+            if logo.is_some() {
+                c.logo();
+            }
+            let line = |up, height| RECT { left: l.left, right: l.right, ..rect(0, l.top - self.s(up), 0, self.s(height)) };
+            c.text(p.title, line(68, 30), self.fonts.title, text(), DT_CENTER | DT_END_ELLIPSIS);
+            c.text(WELCOME_HINT, line(36, 22), self.fonts.field, dim(), DT_CENTER | DT_END_ELLIPSIS);
+        } else {
+            let f = self.find_field();
+            c.text(p.title, RECT { left: l.left - self.nav_width(), right: f.left - self.s(8), ..f }, self.fonts.title, text(), DT_LEFT);
+            c.round(f, self.s(10), surface());
+        }
         let now = self.section();
         for (i, (r, (glyph, title))) in self.section_rects().into_iter().zip(&p.sections).enumerate().filter(|(_, (r, _))| r.right > r.left) {
             let there = self.section_top(i).is_some();
@@ -1413,6 +1485,18 @@ impl View {
         let title = if r.detail.is_empty() { at } else { RECT { top: mid - self.s(20), bottom: mid, ..at } };
         c.text(&r.title, RECT { left, right, ..title }, self.fonts.field, text(), DT_END_ELLIPSIS);
         c.text(&r.detail, RECT { left, right, top: mid + self.s(1), bottom: mid + self.s(19) }, self.fonts.text, dim(), DT_END_ELLIPSIS);
+    }
+
+    fn paint_start(&self, c: &Canvas, r: &Row, at: RECT, lit: bool, chosen: bool) {
+        let b = self.start_button(at);
+        if chosen {
+            let ring = |by| RECT { left: b.left - by, top: b.top - by, right: b.right + by, bottom: b.bottom + by };
+            c.round(ring(self.s(4)), self.s(16), text());
+            c.round(ring(self.s(2)), self.s(14), bg());
+        }
+        c.round(b, self.s(12), if lit { mix(accent(), text(), 15) } else { accent() });
+        let Control::Button(label) = &r.control else { return };
+        c.text(label, b, self.fonts.field, ink(accent()), DT_CENTER);
     }
 
     /// Draws what is at the right end of a row, and returns where the room for text ends.
@@ -1852,7 +1936,7 @@ mod tests {
             width: 1000, height: 600, dpi: 96, tabs: vec![], active: 0, back: false, forward: false, starred: false, shield_on: true,
             shield_ready: true, blocked: 0, insecure: false, vpn: None, blank: Some((String::new(), String::new())), again: false, logo: None, panel: None, marks: vec![], drop: None,
             groups: vec![], vertical: false, tab_scroll: 0, partner: None, partner_blank: None, workspace: None, side_on: false, side: vec![], side_open: None, side_blank: None,
-            split: None, key: false, dials: vec![], dial_add: false, fullscreen: false, hover: Hit::None, fonts: Fonts::new(96),
+            split: None, key: false, dials: vec![], dial_add: false, fullscreen: false, hover: Hit::None, chosen: None, fonts: Fonts::new(96),
         };
         v.set_marks(marks.iter().map(|(t, f)| (t.to_string(), *f, None)).collect());
         v
@@ -2310,6 +2394,44 @@ mod tests {
             v.scroll_panel(0);
             v.show_section(4);
             assert_eq!(v.section(), 0);
+        }
+    }
+
+    fn welcome_page(width: i32, height: i32, dpi: u32) -> View {
+        let mut v = view(&[]);
+        (v.width, v.height, v.dpi, v.fonts, v.logo) = (width, height, dpi, Fonts::new(dpi), Some((1, false)));
+        let mut rows: Vec<Row> = (0..6).map(|i| Row { title: format!("Choice {i}"), control: Control::Switch(i % 2 == 0), ..Default::default() }).collect();
+        rows.push(Row { control: Control::Button("Start browsing".into()), ..Default::default() });
+        v.panel = Some(Panel { title: WELCOME, empty: "", scroll: 0, tall: true, sections: vec![], rows });
+        v
+    }
+
+    #[test]
+    fn the_welcome_page_fits_and_works_with_keys() {
+        for (w, h, dpi) in [(1280, 820, 96), (1920, 1230, 144), (3440, 1390, 96), (700, 520, 96), (420, 300, 96), (630, 450, 144), (420, 1200, 96)] {
+            let mut v = welcome_page(w, h, dpi);
+            let (page, l, logo) = (v.page_rect(), v.list_rect(), v.logo_rect());
+            assert!(l.left >= page.left && l.right <= page.right && l.top >= page.top + v.s(76) && l.bottom == page.bottom, "{w} {h}");
+            assert!(logo.is_none_or(|r| within(r, page) && r.bottom <= l.top - v.s(68)));
+            assert_eq!(logo.is_some(), h >= 820 * dpi as i32 / 96, "{w} {h}");
+            assert!(logo.is_none() || v.most_scroll() <= 0);
+            assert_eq!(v.chosen_row(), None);
+            // Every row can be reached, is then in sight, and is what a click there means.
+            for i in (0..7).chain(0..7) {
+                v.step(1);
+                let (n, x, y) = v.chosen_row().unwrap();
+                let (row, scroll) = (v.row(), v.panel.as_ref().unwrap().scroll);
+                let top = l.top + i as i32 * row - scroll;
+                assert!(n == i && x > l.left && x < l.right && y > top && y < top + row, "{w} {h} {i}");
+                assert!(top >= l.top && top + row <= l.bottom, "{w} {h} {i}");
+                assert_eq!(v.hit((l.left + l.right) / 2, top + row / 2), Hit::Row(i));
+                assert_eq!(v.hit(l.left + 2, top + row / 2), if i == 6 { Hit::None } else { Hit::Row(i) }); // beside the button
+            }
+            v.step(1);
+            v.step(-1);
+            assert_eq!(v.chosen, Some(6));
+            v.panel = None;
+            assert_eq!(v.chosen_row(), None);
         }
     }
 
