@@ -1034,7 +1034,7 @@ impl App {
         item(menu, "Mute", Cmd::Mute(id), t.muted);
         if !t.url.is_empty() {
             item(menu, "Duplicate", Cmd::Duplicate(id), false);
-            if !t.private && !address::is_own_page(&t.url) {
+            if !t.private && !t.is_new() && !address::is_own_page(&t.url) {
                 item(menu, "Add to speed dial", Cmd::DialPage(id), self.state.dials.iter().any(|d| d.url == t.url));
             }
         }
@@ -1271,7 +1271,7 @@ impl App {
         item(menu, "Pop out the video", Cmd::PopOut, false);
         item(menu, "Screenshot\tCtrl+Shift+S", Cmd::Screenshot(false), false);
         item(menu, "Screenshot of the whole page", Cmd::Screenshot(true), false);
-        if !t.url.is_empty() && !t.private && !address::is_own_page(&t.url) {
+        if !t.is_new() && !t.private && !address::is_own_page(&t.url) {
             item(menu, "Add to speed dial", Cmd::DialPage(t.id), self.state.dials.iter().any(|d| d.url == t.url));
         }
         line(menu);
@@ -1548,7 +1548,7 @@ impl App {
                 self.open_section(settings::UPDATES);
             }
             Cmd::Addons | Cmd::AddonsPage | Cmd::ChromeStore | Cmd::OperaStore | Cmd::UseAddon(_) | Cmd::SwitchAddon(_) | Cmd::PinAddon(_) | Cmd::AddonSettings(_)
-                | Cmd::AddonRights(_) | Cmd::RemoveAddon(_) | Cmd::UpdateAddon(_) => self.addon_command(c),
+                | Cmd::AddonRights(_) | Cmd::RemoveAddon(_) | Cmd::UpdateAddon(_) | Cmd::NewTabPage(_) => self.addon_command(c),
             Cmd::RestoreTabs => self.state.restore_tabs = !self.state.restore_tabs,
             Cmd::BlockAds => {
                 self.state.block_ads = !self.state.block_ads;
@@ -1857,7 +1857,7 @@ impl App {
 
     fn ask_address(&self, what: &str) -> Option<String> {
         let t = &self.tabs[self.active];
-        let here = if t.private || address::is_own_page(&t.url) { "" } else { &t.url };
+        let here = if t.private || t.is_new() || address::is_own_page(&t.url) { "" } else { &t.url };
         let text = dialog::ask(self.hwnd, what, "Address of the website:", here, false).filter(|t| !t.is_empty())?;
         let url = address::to_url(&text, "");
         if address::host(&url).is_none() {
@@ -1911,6 +1911,7 @@ pub(super) fn title(t: &Tab) -> String {
         (_, address::SETTINGS) => "Settings".into(),
         (_, address::WELCOME) => "Welcome".into(),
         (_, "") => if t.private { "Private tab" } else { "New tab" }.into(),
+        _ if t.is_new() => "New tab".into(),
         _ => t.url.clone(),
     }
 }

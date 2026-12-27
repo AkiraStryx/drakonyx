@@ -246,8 +246,14 @@ impl App {
             return self.discard(&e);
         }
         match self.state.extensions.iter_mut().find(|o| o.id == e.id) {
-            Some(old) => *old = e,
-            None => self.state.extensions.push(e),
+            Some(old) => *old = e.clone(),
+            None => self.state.extensions.push(e.clone()),
+        }
+        if e.new_tab_page().is_some() && self.state.new_tab.as_ref() != Some(&e.id) {
+            let text = "It has a page of its own to show whenever you open a new tab. That page needs more memory than Ember's, which is drawn without the web engine.\n\nYou can change this later in the extension's menu, or in the settings under Appearance.";
+            if dialog::either(self.hwnd, "New tab page", &format!("Use the new tab page of “{}”?", e.name), text, "Use it", "Keep Ember's") {
+                self.state.new_tab = Some(e.id);
+            }
         }
         self.addons_changed();
     }
@@ -255,6 +261,7 @@ impl App {
     fn addons_changed(&mut self) {
         self.addons.untidy = true;
         self.close_popup();
+        self.settle_new_tabs();
         self.save();
         if self.env.is_some() {
             self.sync_extensions();
@@ -393,6 +400,10 @@ impl App {
         }
         item(menu, "On", Cmd::SwitchAddon(i), e.on);
         item(menu, "Pin to toolbar", Cmd::PinAddon(i), e.pinned);
+        if e.new_tab_page().is_some() {
+            let chosen = self.state.new_tab.as_ref() == Some(&e.id);
+            item(menu, "Use its new tab page", Cmd::NewTabPage(Some(i).filter(|_| !chosen)), chosen);
+        }
         if e.on && !held && e.options.is_some() {
             item(menu, "Its settings", Cmd::AddonSettings(i), false);
         }
@@ -405,6 +416,11 @@ impl App {
         let (Cmd::UseAddon(i) | Cmd::SwitchAddon(i) | Cmd::PinAddon(i) | Cmd::AddonSettings(i) | Cmd::AddonRights(i) | Cmd::RemoveAddon(i) | Cmd::UpdateAddon(i)) = c else {
             return match c {
                 Cmd::ChromeStore => self.open_store("https://chromewebstore.google.com/"),
+                Cmd::NewTabPage(i) => {
+                    self.state.new_tab = i.and_then(|i| self.state.extensions.get(i)).filter(|e| e.new_tab_page().is_some()).map(|e| e.id.clone());
+                    self.settle_new_tabs();
+                    self.save();
+                }
                 Cmd::OperaStore => self.open_store("https://addons.opera.com/extensions/"),
                 Cmd::Addons if !self.state.extensions.is_empty() => self.menu_below(Hit::Addons),
                 _ => self.open_section(settings::EXTENSIONS),
@@ -432,6 +448,7 @@ impl App {
             Cmd::RemoveAddon(_) => {
                 if dialog::agree(self.hwnd, "Remove an extension", &format!("Remove “{}” from Ember?", e.name), "What it has saved, such as its settings, is deleted too.", "Remove") {
                     self.state.extensions.remove(i);
+                    self.state.new_tab.take_if(|n| *n == id);
                     // Added again, it starts with what it asks for then.
                     let mut granted = webext::granted(&self.dir);
                     if granted.remove(&id).is_some() {

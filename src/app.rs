@@ -8,7 +8,7 @@ mod plugins;
 pub use plugins::News;
 mod settings;
 
-use crate::{detour, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, Held, Landing, Lift, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
+use crate::{detour, extensions, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, Held, Landing, Lift, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -75,6 +75,8 @@ pub enum Cmd {
     /// Extensions: their menu, their settings, the stores, and what can be done with one of them.
     Addons, AddonsPage, ChromeStore, OperaStore,
     UseAddon(usize), SwitchAddon(usize), PinAddon(usize), AddonSettings(usize), AddonRights(usize), RemoveAddon(usize), UpdateAddon(usize),
+    /// The extension whose page new tabs show, or Ember's own.
+    NewTabPage(Option<usize>),
 }
 
 /// The permissions that can be refused everywhere, then the others: (WebView2's number, name, glyph).
@@ -317,9 +319,16 @@ struct Tab {
     reading: bool,
     /// Its video may be in a small window of its own, so the page has to stay awake.
     popped: bool,
+    /// The page of an extension that it opened with in place of Ember's own new tab page.
+    new_tab: Option<String>,
 }
 
 impl Tab {
+    /// Whether it still is a new tab, with Ember's own page or an extension's.
+    fn is_new(&self) -> bool {
+        let bare = |url: &str| url.split(['?', '#']).next().map(String::from);
+        self.url.is_empty() || self.new_tab.as_ref().is_some_and(|n| bare(n) == bare(&self.url))
+    }
     /// The address to come back to, which isn't the blank one a new window starts with.
     fn lasting_url(&self) -> &str {
         match &self.wanted {
@@ -751,6 +760,7 @@ pub fn run() -> Result<()> {
         app.apply_vpn();
         // Restored tabs cost nothing until they are opened.
         let restore = app.state.restore_tabs;
+        extensions::complete(&app.dir, &mut app.state.extensions);
         for p in std::mem::take(&mut app.state.tabs).into_iter().filter(|p| restore || p.pinned) {
             let at = app.add_tab(p.url, p.title, false);
             (app.tabs[at].group, app.tabs[at].workspace, app.tabs[at].pinned) = (p.group, p.workspace, p.pinned);
@@ -1501,7 +1511,7 @@ impl App {
             Ev::Address(text) => {
                 self.hide_suggestions();
                 self.sound(Sound::Enter);
-                if address::is_extension(&self.tabs[self.active].url) && text == self.shown_address() {
+                if !text.is_empty() && address::is_extension(&self.tabs[self.active].url) && text == self.shown_address() {
                     self.command(Cmd::Reload); // the name of the extension, not something to search for
                 } else if !text.trim().is_empty() {
                     let url = self.extension_address(&text).unwrap_or_else(|| address::to_url(&text, &self.state.search));
@@ -1917,12 +1927,14 @@ impl App {
     }
 
     fn add_tab(&mut self, url: String, title: String, private: bool) -> usize {
+        let new_tab = self.new_tab_page().filter(|n| !private && (url.is_empty() || url == *n));
+        let url = new_tab.clone().unwrap_or(url);
         self.next_id += 1;
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
             crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
             been: BTreeSet::new(), pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
-            group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, reading: false, popped: false,
+            group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, reading: false, popped: false, new_tab,
         });
         self.changed = true;
         self.tabs.len() - 1
@@ -1945,7 +1957,7 @@ impl App {
         if self.side_open == Some(t.id) {
             self.side_open = None;
         }
-        if !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && t.lasting_url() != "about:blank" {
+        if !t.private && !t.is_new() && t.side.is_none() && !passing(&t.url) && t.lasting_url() != "about:blank" {
             self.closed.push(Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned });
             if self.closed.len() > 25 {
                 self.closed.remove(0);
@@ -1981,7 +1993,7 @@ impl App {
         if i != self.active && self.restore_to.is_some() {
             self.set_fullscreen(false);
         }
-        if self.tabs[i].id != self.tabs[self.active].id || self.tabs[i].url.is_empty() {
+        if self.tabs[i].id != self.tabs[self.active].id || self.tabs[i].is_new() {
             VIEW.with_borrow_mut(|v| if let Some(v) = v { v.typing_on_top = false; });
         }
         self.active = i;
@@ -2627,6 +2639,8 @@ impl App {
     fn focus_page(&self) {
         let t = &self.tabs[self.active];
         match t.live() {
+            // An extension's page gets the keyboard once the user is busy in it.
+            Some(_) if t.is_new() && !t.shared.typed.get() => self.focus_address(),
             Some(l) if !self.minimized => unsafe { let _ = l.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); },
             None if t.url.is_empty() => self.focus_address(),
             None if t.url == address::WELCOME => unsafe { let _ = SetFocus(Some(self.hwnd)); },
@@ -2650,7 +2664,7 @@ impl App {
 
     fn toggle_bookmark(&mut self) {
         let t = &self.tabs[self.active];
-        if t.url.is_empty() || address::is_own_page(&t.url) {
+        if t.is_new() || address::is_own_page(&t.url) {
             return;
         }
         let before = self.state.bookmarks.len();
@@ -2916,7 +2930,11 @@ impl App {
         }
         let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url);
         self.state.active = self.tabs[..self.active].iter().filter(keep).count();
-        self.state.tabs = self.tabs.iter().filter(keep).map(|t| Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned }).collect();
+        self.state.tabs = self.tabs.iter().filter(keep).map(|t| {
+            // A new tab comes back as one, whatever page those have by then.
+            let (title, url) = if t.is_new() { Default::default() } else { (t.title.clone(), t.lasting_url().into()) };
+            Page { title, url, group: t.group, workspace: t.workspace, pinned: t.pinned }
+        }).collect();
         self.changed |= !store::save(&self.dir, &self.state); // tried again if it failed
         self.changed |= !self.vault.save(&self.dir);
         self.icons.save(&self.dir, &self.kept_icons());
@@ -2927,11 +2945,12 @@ impl App {
         if let Some(i) = self.tabs.iter().position(|t| t.url == page && t.workspace == self.state.workspace) {
             return self.activate(i);
         }
-        if !self.tabs[self.active].url.is_empty() || self.tabs[self.active].private {
-            let at = self.add_tab(String::new(), String::new(), false);
+        if self.tabs[self.active].is_new() && !self.tabs[self.active].private {
+            self.go(page.into());
+        } else {
+            let at = self.add_tab(page.into(), String::new(), false);
             self.activate(at);
         }
-        self.go(page.into());
         self.build_list();
         self.focus_page();
     }

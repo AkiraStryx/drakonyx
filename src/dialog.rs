@@ -97,10 +97,21 @@ pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
 
 /// Asks something that needs a longer explanation. `yes` is what the button says that goes ahead; Cancel is the default.
 pub fn agree(owner: HWND, title: &str, heading: &str, text: &str, yes: &str) -> bool {
+    task(owner, title, heading, text, yes, None)
+}
+
+/// Asks which of two the user wants, where neither does harm. `no` is the default, and what closing the question means.
+pub fn either(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: &str) -> bool {
+    task(owner, title, heading, text, yes, Some(no))
+}
+
+fn task(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: Option<&str>) -> bool {
     const YES: i32 = 100;
+    let other = no.map(HSTRING::from);
     type Show = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> HRESULT;
     let (title, heading, wide, yes) = (HSTRING::from(title), HSTRING::from(heading), HSTRING::from(text), HSTRING::from(yes));
-    let buttons = [TASKDIALOG_BUTTON { nButtonID: YES, pszButtonText: PCWSTR(yes.as_ptr()) }];
+    let mut buttons = vec![TASKDIALOG_BUTTON { nButtonID: YES, pszButtonText: PCWSTR(yes.as_ptr()) }];
+    buttons.extend(other.iter().map(|o| TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(o.as_ptr()) }));
     let mut picked = 0;
     unsafe {
         // Looked up here because only the newer of Windows' two libraries has it, and tests get the older one.
@@ -110,12 +121,12 @@ pub fn agree(owner: HWND, title: &str, heading: &str, text: &str, yes: &str) -> 
                 cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
                 hwndParent: owner,
                 dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-                dwCommonButtons: TDCBF_CANCEL_BUTTON,
+                dwCommonButtons: if no.is_some() { Default::default() } else { TDCBF_CANCEL_BUTTON },
                 pszWindowTitle: PCWSTR(title.as_ptr()),
-                Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON },
+                Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: if no.is_some() { TD_INFORMATION_ICON } else { TD_WARNING_ICON } },
                 pszMainInstruction: PCWSTR(heading.as_ptr()),
                 pszContent: PCWSTR(wide.as_ptr()),
-                cButtons: 1,
+                cButtons: buttons.len() as u32,
                 pButtons: buttons.as_ptr(),
                 nDefaultButton: IDCANCEL.0,
                 ..Default::default()

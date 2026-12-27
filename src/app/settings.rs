@@ -28,7 +28,7 @@ pub(super) const SECTIONS: &[(&str, &str)] = &[
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Choice {
     // One of several values: see `values`.
-    Engine, Theme, Unload, Memory, Cpu, Network, Autoplay, Tracking,
+    Engine, Theme, Unload, Memory, Cpu, Network, Autoplay, Tracking, NewTab,
     // Lists and actions: see `App::choose`.
     Import, AdSites, PopUpSites, ForgetSites, Lists, Refuse, Vpn, Workspaces, AddToSidebar, RemoveFromSidebar,
 }
@@ -45,6 +45,11 @@ fn values(s: &State, c: Choice) -> Vec<(String, Cmd, bool)> {
             .map(|(name, rule)| (name.to_string(), Cmd::Autoplay(rule), s.autoplay == rule)).into(),
         Choice::Tracking => [("Standard", false), ("Strict", true)]
             .map(|(name, strict)| (name.to_string(), Cmd::StrictTracking(strict), s.strict_tracking == strict)).into(),
+        Choice::NewTab => {
+            let its = s.extensions.iter().enumerate().filter(|(_, e)| e.new_tab_page().is_some());
+            let its: Vec<_> = its.map(|(i, e)| (format!("{}{}", e.name, if e.on { "" } else { " (off)" }), Cmd::NewTabPage(Some(i)), s.new_tab.as_ref() == Some(&e.id))).collect();
+            std::iter::once(("Ember's own".to_string(), Cmd::NewTabPage(None), !its.iter().any(|v| v.2))).chain(its).collect()
+        }
         Choice::Memory => {
             let all = limits::total_memory() >> 20;
             let sizes = [1u64, 2, 3, 4, 6, 8, 12, 16].into_iter().map(|gb| gb * 1024).filter(|mb| *mb < all || *mb == s.ram_limit);
@@ -139,6 +144,10 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     let light = match s.light_sites.len() { 0 => String::new(), n => format!(" Not on {}, as you chose.", count(n, "site")) };
     add(LOOK, "\u{E708}", "Make all sites dark", &format!("Turns bright pages dark. Some may look odd: you can leave a site out in the menu under More tools.{light}"),
         on(s.dark_pages), Item::Do(Cmd::DarkPages));
+    if s.extensions.iter().any(|e| e.new_tab_page().is_some()) {
+        add(LOOK, "\u{E7C3}", "New tab page", "Ember's own needs almost no memory. An extension's loads like a website. Private tabs keep Ember's.",
+            now(Choice::NewTab), Item::Choose(Choice::NewTab));
+    }
     add(LOOK, "\u{E80A}", "Speed dial on new tabs", "Big buttons for your favourite sites on every new tab.", on(s.speed_dial), Item::Do(Cmd::SpeedDial));
     add(LOOK, "\u{E710}", "Add a site to the speed dial", "It gets a button of its own on new tabs.", button("Add…"), Item::Do(Cmd::AddDial));
 
@@ -251,7 +260,7 @@ impl App {
             let line = || unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); };
             let note = |text: &str| unsafe { let _ = AppendMenuW(menu, MF_GRAYED, 0, &HSTRING::from(text)); };
             match c {
-                Choice::Engine | Choice::Theme | Choice::Unload | Choice::Memory | Choice::Cpu | Choice::Network | Choice::Autoplay | Choice::Tracking => {
+                Choice::Engine | Choice::Theme | Choice::Unload | Choice::Memory | Choice::Cpu | Choice::Network | Choice::Autoplay | Choice::Tracking | Choice::NewTab => {
                     for (name, cmd, now) in values(s, c) {
                         item(menu, &name, cmd, now);
                     }
@@ -382,6 +391,21 @@ mod tests {
             let all = values(&s, c);
             assert!(all.len() > 1 && all.iter().filter(|v| v.2).count() == 1, "{c:?}");
         }
+    }
+
+    #[test]
+    fn new_tabs_can_be_an_extensions() {
+        let one = |id: &str, page: &str| crate::extensions::Extension { id: id.repeat(32), name: id.into(), new_tab: Some(page.into()), on: true, ..Default::default() };
+        let mut s = State { extensions: vec![one("a", "")], ..Default::default() };
+        let row = |s: &State| rows(s, true, "Off", &Update::Idle).into_iter().find(|r| r.1.title == "New tab page").map(|r| r.1.control);
+        assert!(row(&s).is_none());
+        s.extensions.push(one("b", "new.html"));
+        assert!(row(&s) == Some(Control::Choice("Ember's own".into())));
+        s.new_tab = Some("b".repeat(32));
+        assert!(row(&s) == Some(Control::Choice("b".into())));
+        assert_eq!(values(&s, Choice::NewTab), [("Ember's own".to_string(), Cmd::NewTabPage(None), false), ("b".into(), Cmd::NewTabPage(Some(1)), true)]);
+        s.new_tab = Some("c".repeat(32)); // it is gone
+        assert!(row(&s) == Some(Control::Choice("Ember's own".into())));
     }
 
     #[test]

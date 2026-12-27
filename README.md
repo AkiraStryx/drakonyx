@@ -69,7 +69,8 @@ Open an extension's page in the [Chrome Web Store](https://chromewebstore.google
 - **Updates:** Ember looks once a day. A new version that wants to do more than before waits for your answer.
 - **Not in private tabs:** extensions get nothing there, and nothing of the files on your PC.
 - **With the VPN on,** extensions that choose their own way to the internet are off.
-- **What no extension gets:** the developer tools' control over pages, managing other extensions, saving whole pages and the privacy settings. Side panels, new tab pages, Ember's bookmarks and signing in with a Google account don't work either. Ember says so before you add one that asks for them.
+- **What no extension gets:** the developer tools' control over pages, managing other extensions, saving whole pages and the privacy settings. Side panels, history and bookmarks pages of their own, Ember's bookmarks and signing in with a Google account don't work either. Ember says so before you add one that asks for them.
+- **New tab pages:** Ember asks whether to use one that an extension brings, and keeps its own otherwise. Change it in the extension's menu or under **Settings > Appearance**. Private tabs always have Ember's.
 - **Opera's files** are signed by their maker only, not by the store as well.
 
 An extension that may change all websites can see everything you do there, passwords included. Add only those whose makers you trust.

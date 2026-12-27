@@ -187,6 +187,44 @@ impl App {
         unsafe { SetTimer(Some(self.hwnd), TIMER, 60, None); }
     }
 
+    // New tabs
+
+    /// The page that new tabs show in place of Ember's own, if the user chose one and it can be shown.
+    pub(super) fn new_tab_page(&self) -> Option<String> {
+        let e = self.extension(self.state.new_tab.as_ref()?)?;
+        // Before the engine starts, nothing is ready yet. `ready_extensions` looks again then.
+        let there = self.env.is_none() && !self.env_pending || self.plugins.ready.contains_key(&e.id);
+        e.new_tab_page().filter(|_| there && !self.extension_broken(&e.id)).map(|p| page_of(&e.id, p))
+    }
+
+    /// New tabs whose page can't be shown any more, or isn't wanted, get Ember's own.
+    pub(super) fn settle_new_tabs(&mut self) {
+        let page = self.new_tab_page();
+        for i in 0..self.tabs.len() {
+            let t = &self.tabs[i];
+            if t.new_tab.is_none() || t.new_tab == page {
+                continue;
+            }
+            let new = t.is_new();
+            if new {
+                self.empty(i);
+            }
+            let t = &mut self.tabs[i];
+            t.new_tab = None;
+            if new {
+                (t.crashed, t.icon, t.icon_from, t.packed, t.resting) = (false, None, Default::default(), None, None);
+                t.url.clear();
+                t.title.clear();
+                t.past.clear();
+                t.future.clear();
+                if i == self.active && !self.composing() {
+                    self.show_address();
+                    self.focus_page();
+                }
+            }
+        }
+    }
+
     // The VPN
 
     /// Changes something about the VPN. Extensions that could go around it are off before that counts.
@@ -248,6 +286,7 @@ impl App {
         *self.guard.extensions.borrow_mut() = p.ready.keys().cloned().collect();
         *self.guard.workers.borrow_mut() = p.ready.iter().filter(|r| r.1.worker).map(|(id, r)| (r.key.clone(), id.clone())).collect();
         *self.guard.shortcuts.borrow_mut() = p.ready.values().flat_map(|r| r.shortcuts.clone()).collect();
+        self.settle_new_tabs();
         if self.tabs.iter().any(|t| self.is_orphan(t)) {
             post(Ev::Plugins(News::Tidy));
         }
@@ -310,15 +349,16 @@ impl App {
         let Some(stamp) = self.plugins.ready.get(&id).map(|r| r.stamp.clone()) else { return };
         let mut loaded = webext::loaded(&self.dir);
         if got.as_ref() == Some(&id) {
-            let new = loaded.insert(id.clone(), stamp).is_none();
+            loaded.insert(id.clone(), stamp);
             webext::keep_loaded(&self.dir, &loaded);
-            // Its pages went with the old version.
-            for t in self.tabs.iter().filter(|t| !new && address::extension(&t.url) == Some(&id) && t.shared.ready.get()) {
+            // Its pages went with the old version, or were opened too early.
+            for t in self.tabs.iter().filter(|t| address::extension(&t.url) == Some(&id) && t.shared.ready.get()) {
                 if let Some(l) = t.live() { l.navigate(&t.url) }
             }
             return;
         }
         self.plugins.broken.insert(id.clone(), stamp);
+        self.settle_new_tabs();
         // Another than what was asked for: away with it.
         if let Some(other) = got {
             loaded.insert(other, String::new());
@@ -741,7 +781,11 @@ impl App {
 
     /// What the address field shows for the tab in front: for pages of extensions, whose they are.
     pub(super) fn shown_address(&self) -> String {
-        let url = &self.tabs[self.active].url;
+        let t = &self.tabs[self.active];
+        if t.is_new() {
+            return String::new();
+        }
+        let url = &t.url;
         address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| url.clone(), |e| format!("Extension: {}", e.name))
     }
 }
