@@ -173,8 +173,11 @@ impl App {
         if self.quitting {
             return self.quit(g.page);
         }
-        if let Some((_, l)) = g.page {
-            self.let_go(Content::Live(l), false);
+        if let Some((id, l)) = g.page {
+            match self.held_back.iter().position(|h| h.0 == id).map(|n| self.held_back.remove(n).1) {
+                Some(shared) if shared.downloads.get() > 0 => self.hold(l, shared, false),
+                _ => self.let_go(Content::Live(l), false),
+            }
         }
         if self.going.is_empty() {
             self.held.drain(..).for_each(|id| post(Ev::Ready(id)));

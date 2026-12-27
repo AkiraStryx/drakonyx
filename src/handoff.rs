@@ -1,7 +1,7 @@
 //! Links that belong to another program, such as a place in Second Life, a Discord invite or an email address.
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::{Foundation::HWND, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}};
+use windows::Win32::{Foundation::HWND, System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_ANY}, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}};
 
 /// What the web engine or Drakonyx opens itself.
 const OURS: &[&str] = &["http", "https", "about", "data", "blob", "javascript", "file", "filesystem", "view-source", "ws", "wss", "ftp", "edge", "chrome",
@@ -9,7 +9,7 @@ const OURS: &[&str] = &["http", "https", "about", "data", "blob", "javascript", 
 
 /// Parts of Windows that websites have used to attack it, and Edge, which would only take the user out of Drakonyx.
 const REFUSED: &[&str] = &["afp", "disk", "disks", "hcp", "ie.http", "its", "jar", "ldap", "microsoft-edge", "mk", "nntp", "res", "rlogin", "search", "search-ms",
-    "shell", "telnet", "tn3270", "vbscript", "vnd.ms.radio", "windowsdefender", "wpad"];
+    "shell", "telnet", "tn3270", "vbscript", "vnd.ms.radio", "windows.tbauth", "windowsdefender", "wpad"];
 /// Of Windows' own many kinds, only these are for links on websites.
 const MICROSOFT: &[&str] = &["ms-windows-store", "ms-word", "ms-excel", "ms-powerpoint", "ms-outlook", "ms-teams"];
 
@@ -33,7 +33,7 @@ pub enum Way {
 }
 
 pub fn way(url: &str) -> Way {
-    let Some(s) = scheme(url).filter(|s| external(url) && !REFUSED.contains(&s.as_str()) && (!s.starts_with("ms-") || MICROSOFT.contains(&s.as_str()))) else { return Way::Refused };
+    let Some(s) = scheme(url).filter(|s| external(url) && !REFUSED.contains(&s.as_str()) && !s.contains("assocprotocol") && (!s.starts_with("ms-") || MICROSOFT.contains(&s.as_str()))) else { return Way::Refused };
     if clean(url).is_none() {
         return Way::Refused;
     }
@@ -54,9 +54,19 @@ pub fn way(url: &str) -> Way {
 
 /// The program that Windows opens this kind of link with.
 fn program(scheme: &str) -> Option<String> {
+    // Names of file types and parts of Windows are answered as well, but only a kind of link is marked as one.
+    unsafe { RegGetValueW(HKEY_CLASSES_ROOT, &HSTRING::from(scheme), w!("URL Protocol"), RRF_RT_ANY, None, None, None) }.ok().ok()?;
+    // Windows' own question which app to use, which it shows when there is none.
+    if ask(scheme, ASSOCSTR_EXECUTABLE).is_some_and(|p| p.to_ascii_lowercase().ends_with("\\openwith.exe")) {
+        return None;
+    }
+    ask(scheme, ASSOCSTR_FRIENDLYAPPNAME)
+}
+
+fn ask(scheme: &str, what: ASSOCSTR) -> Option<String> {
     let mut name = [0u16; 260];
     let mut n = name.len() as u32;
-    unsafe { AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME, &HSTRING::from(scheme), PCWSTR::null(), Some(PWSTR(name.as_mut_ptr())), &mut n) }.ok().ok()?;
+    unsafe { AssocQueryStringW(ASSOCF_IS_PROTOCOL, what, &HSTRING::from(scheme), PCWSTR::null(), Some(PWSTR(name.as_mut_ptr())), &mut n) }.ok().ok()?;
     let name = String::from_utf16_lossy(name.split(|c| *c == 0).next()?).trim().to_string();
     (!name.is_empty()).then_some(name)
 }
@@ -113,10 +123,11 @@ mod tests {
 
     #[test]
     fn refuses_what_is_dangerous() {
-        for u in ["ms-msdt:/id x", "search-ms:query=x", "search:x", "ms-officecmd:{}", "ms-settings:x", "SHELL:startup", "microsoft-edge:https://a.b", "file:///c:/x.exe", "https://a.b"] {
+        for u in ["ms-msdt:/id x", "search-ms:query=x", "search:x", "ms-officecmd:{}", "ms-settings:x", "SHELL:startup", "Explorer.AssocProtocol.search-ms:query=x", "windows.tbauth:x", "microsoft-edge:https://a.b", "file:///c:/x.exe", "https://a.b"] {
             assert!(matches!(way(u), Way::Refused), "{u}");
         }
         assert!(matches!(way(&format!("mailto:{}", "a".repeat(3000))), Way::Refused));
+        assert!(program("htafile").is_none() && program("Folder").is_none() && program("exefile").is_none());
         assert!(matches!(way("drakonyx-nobody-has-this:x"), Way::Nothing(s) if s == "drakonyx-nobody-has-this"));
     }
 

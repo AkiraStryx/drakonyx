@@ -48,7 +48,8 @@ impl History {
     }
 
     pub fn visit(&mut self, url: &str, title: &str, now: u64) {
-        let url = address::without_fragment(url);
+        let url = address::without_login(address::without_fragment(url));
+        let url = url.as_str();
         if address::host(url).is_none() {
             return; // only web pages
         }

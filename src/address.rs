@@ -36,14 +36,26 @@ pub fn to_url(input: &str, search: &str) -> String {
     if ["http://", "https://", "file:///"].iter().any(|p| lower.starts_with(p)) {
         return text.to_string();
     }
+    // A search would tell the search engine the path of a file on this PC, or a password.
+    if lower.as_bytes().get(..3).is_some_and(|b| b[0].is_ascii_lowercase() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) {
+        if let Some(url) = crate::setup::file_url(std::path::Path::new(text.trim_matches('"'))) {
+            return url;
+        }
+    }
+    if lower == "about:blank" || lower.strip_prefix("view-source:").is_some_and(|r| r.starts_with("http://") || r.starts_with("https://")) {
+        return text.to_string();
+    }
     if !text.contains(char::is_whitespace) {
         let authority = text.split(['/', '?', '#']).next().unwrap_or("");
-        let (host, port_ok) = match authority.rsplit_once(':') {
+        let (login, authority) = authority.rsplit_once('@').filter(|(l, _)| l.contains(':')).map_or((false, authority), |(_, a)| (true, a));
+        let (host, port_ok) = match authority.rsplit_once(':').filter(|(_, p)| !p.ends_with(']')) {
             Some((h, p)) => (h, !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
             None => (authority, true),
         };
         if port_ok && !host.contains('@') {
-            if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok() {
+            if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok()
+                || host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok())
+                || (login || authority.len() > host.len()) && is_name(host) {
                 return format!("http://{text}");
             }
             if looks_like_domain(host) {
@@ -52,6 +64,11 @@ pub fn to_url(input: &str, search: &str) -> String {
         }
     }
     format!("{search}{}", encode(text))
+}
+
+/// A single word that can be a device on the home network.
+fn is_name(host: &str) -> bool {
+    host.starts_with(|c: char| c.is_ascii_alphabetic()) && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn looks_like_domain(host: &str) -> bool {
@@ -112,6 +129,14 @@ pub fn origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default()))
 }
 
+/// The address without a name and password in it. Those would show, and could pass for the site: http://bank.com@evil.com/
+pub fn without_login(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| matches!(*s, "http" | "https")) else { return url.into() };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let from = rest[..end].rfind('@').map_or(0, |i| i + 1);
+    format!("{scheme}://{}", &rest[from..])
+}
+
 pub fn without_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
@@ -164,6 +189,13 @@ mod tests {
             ("localhost:8080/x", "http://localhost:8080/x"),
             ("192.168.0.1", "http://192.168.0.1"),
             ("example.com:8443", "https://example.com:8443"),
+            ("[::1]:80/x", "http://[::1]:80/x"),
+            ("[::1]", "http://[::1]"),
+            ("router:8080/a", "http://router:8080/a"),
+            ("bob:pw@example.com/a", "https://bob:pw@example.com/a"),
+            ("about:blank", "about:blank"),
+            ("view-source:https://a.b/", "view-source:https://a.b/"),
+            ("C:\\a b\\c.html", "file:///C:/a%20b/c.html"),
         ] {
             assert_eq!(to_url(input, S), want);
         }
@@ -176,10 +208,20 @@ mod tests {
             ("what is example.com", "https://s.test/?q=what+is+example.com"),
             ("3.14", "https://s.test/?q=3.14"),
             ("a&b=c", "https://s.test/?q=a%26b%3Dc"),
+            ("c++:help", "https://s.test/?q=c%2B%2B%3Ahelp"),
+            ("note: this", "https://s.test/?q=note%3A+this"),
+            ("a:b", "https://s.test/?q=a%3Ab"),
             ("javascript:alert(1)", "https://s.test/?q=javascript%3Aalert%281%29"),
             ("me@example.com", "https://s.test/?q=me%40example.com"),
         ] {
             assert_eq!(to_url(input, S), want);
+        }
+    }
+
+    #[test]
+    fn logins_are_left_out() {
+        for (url, want) in [("http://bank.com@evil.com/a", "http://evil.com/a"), ("https://a:b@c.d:8/x@y?z@#@", "https://c.d:8/x@y?z@#@"), ("https://a.b/x@y", "https://a.b/x@y"), ("https://a.b?x@y", "https://a.b?x@y"), ("mailto:a@b", "mailto:a@b")] {
+            assert_eq!(without_login(url), want);
         }
     }
 

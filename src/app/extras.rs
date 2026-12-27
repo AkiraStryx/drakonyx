@@ -548,7 +548,7 @@ impl App {
     fn install_update(&mut self) {
         let mut lost = vec![];
         for (what, any) in [("Your private tabs will be closed.", self.tabs.iter().any(|t| t.private && !t.url.is_empty())),
-            ("Downloads that haven't finished will stop.", !self.fetching.is_empty() || self.tabs.iter().any(|t| t.shared.downloads.get() > 0)),
+            ("Downloads that haven't finished will stop.", self.downloading()),
             ("Text you typed into pages may be lost.", self.tabs.iter().any(|t| t.live().is_some() && t.shared.typed.get()))] {
             if any {
                 lost.push(what);
@@ -661,13 +661,7 @@ impl App {
         }
         t.opener = from; // the user goes back to where they were
         (t.wanted, t.url) = (None, "about:blank".into()); // not for "Reopen closed tab", which would fetch the file again
-        if let Content::Live(l) = std::mem::replace(&mut t.content, Content::Empty) {
-            l.show(false);
-            // Whoever opened the window can still reach it, but nothing may go on in it unseen.
-            tools::mute(&l.view, true);
-            tools::ask(&l.view, "Emulation.setScriptExecutionDisabled", serde_json::json!({ "value": true }), |_| {});
-            self.fetching.push((l, t.shared.clone(), t.private));
-        }
+        self.keep_fetching(i);
         self.close_tab(i);
         // The list that the engine opened went with the tab.
         let t = &self.tabs[self.active];
@@ -676,9 +670,36 @@ impl App {
         }
     }
 
+    /// Takes the page out of a tab that closes, and keeps it unseen until its downloads have ended.
+    pub(super) fn keep_fetching(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        if let Content::Live(l) = std::mem::replace(&mut t.content, Content::Empty) {
+            let (shared, private) = (t.shared.clone(), t.private);
+            self.hold(l, shared, private);
+        }
+    }
+
+    /// Whoever opened the window can still reach it, but nothing may go on in it unseen: no script, camera or call.
+    pub(super) fn hold(&mut self, l: Live, shared: Rc<Shared>, private: bool) {
+        l.show(false);
+        tools::mute(&l.view, true);
+        tools::ask(&l.view, "Emulation.setScriptExecutionDisabled", serde_json::json!({ "value": true }), |_| {});
+        if !matches!(l.source().as_str(), "" | "about:blank") {
+            l.wake();
+            l.navigate("about:blank");
+        }
+        self.fetching.push((l, shared, private, Instant::now()));
+    }
+
+    pub(super) fn downloading(&self) -> bool {
+        !self.fetching.is_empty() || self.tabs.iter().any(|t| t.shared.downloads.get() > 0)
+    }
+
     pub(super) fn end_fetched(&mut self) {
-        while let Some(n) = self.fetching.iter().position(|f| f.1.downloads.get() == 0 || !f.1.untouched_window()) {
-            let (l, _, private) = self.fetching.remove(n);
+        while let Some(n) = self.fetching.iter().position(|f| f.1.downloads.get() == 0 || !f.1.kept.get() && !f.1.untouched_window()
+            // The user closed it, so if it doesn't leave its page, its download goes too.
+            || f.3.elapsed().as_secs() >= 5 && !matches!(f.0.source().as_str(), "" | "about:blank")) {
+            let (l, _, private, _) = self.fetching.remove(n);
             self.let_go(Content::Live(l), private);
         }
     }
@@ -1422,11 +1443,12 @@ impl App {
             Cmd::Activate(id) => if let Some(i) = self.index(id) { self.activate(i) },
             Cmd::Close(id) => if let Some(i) = self.index(id) {
                 self.sound(Sound::Close);
-                self.close_tab(i);
+                self.ask_and_close(i);
             },
             Cmd::CloseOthers(id) => {
                 let others: Vec<u32> = self.strip().into_iter().filter(|&i| !self.tabs[i].pinned).map(|i| self.tabs[i].id).filter(|o| *o != id).collect();
-                if others.len() > 1 && !dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?", count(others.len(), "tab"))) {
+                let unsaved = self.unsaved(&others);
+                if (others.len() > 1 || !unsaved.is_empty()) && !dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?{unsaved}", count(others.len(), "tab"))) {
                     return;
                 }
                 if let Some(i) = self.index(id) {
@@ -1505,7 +1527,7 @@ impl App {
             }
             Cmd::CloseGroup(g) => {
                 let all = self.in_group(g);
-                if dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?", count(all.len(), "tab"))) {
+                if dialog::confirm(self.hwnd, "Close tabs", &format!("Close {}?{}", count(all.len(), "tab"), self.unsaved(&all))) {
                     self.close_all(all);
                 }
             }
@@ -1870,6 +1892,11 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// What to add to the question whether to close several tabs.
+    fn unsaved(&self, ids: &[u32]) -> &'static str {
+        if self.tabs.iter().any(|t| ids.contains(&t.id) && t.live().is_some() && t.shared.typed.get()) { "\n\nYou typed something in at least one of them, which may not be saved." } else { "" }
     }
 
     fn close_all(&mut self, ids: Vec<u32>) {

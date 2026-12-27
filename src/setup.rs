@@ -11,6 +11,8 @@ use windows::Win32::{
 };
 
 const PAGE_TYPES: [&str; 3] = [".htm", ".html", ".xhtml"];
+/// Other files that the engine shows. Drakonyx opens them, but doesn't offer itself for them.
+const SHOWN: [&str; 14] = [".pdf", ".svg", ".shtml", ".mht", ".mhtml", ".xml", ".txt", ".json", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"];
 
 /// Handles the commands the installer uses. Returns the exit code if this was one of them.
 pub fn run() -> Option<i32> {
@@ -120,13 +122,16 @@ pub fn link(arg: &str) -> Option<String> {
         return Some(arg.into());
     }
     let path = Path::new(arg);
-    if !path.extension().is_some_and(|e| PAGE_TYPES.iter().any(|t| e.eq_ignore_ascii_case(&t[1..]))) {
+    if !path.extension().is_some_and(|e| PAGE_TYPES.iter().chain(&SHOWN).any(|t| e.eq_ignore_ascii_case(&t[1..]))) {
         return None;
     }
-    let path = std::path::absolute(path).ok().filter(|p| p.is_file())?;
+    file_url(&std::path::absolute(path).ok().filter(|p| p.is_file())?)
+}
+
+pub fn file_url(path: &Path) -> Option<String> {
     let mut url = vec![0u16; 2084];
     let mut n = url.len() as u32;
-    unsafe { UrlCreateFromPathW(&HSTRING::from(path.as_path()), windows::core::PWSTR(url.as_mut_ptr()), &mut n, 0).ok()? };
+    unsafe { UrlCreateFromPathW(&HSTRING::from(path), windows::core::PWSTR(url.as_mut_ptr()), &mut n, 0).ok()? };
     Some(String::from_utf16_lossy(&url[..n as usize]))
 }
 

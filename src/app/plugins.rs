@@ -1030,7 +1030,7 @@ impl App {
             return String::new();
         }
         let url = &t.url;
-        address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| url.clone(), |e| format!("Extension: {}", e.name))
+        address::extension(url).and_then(|id| self.extension(id)).map_or_else(|| address::without_login(url), |e| format!("Extension: {}", e.name))
     }
 }
 

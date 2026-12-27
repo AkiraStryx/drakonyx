@@ -97,16 +97,31 @@ pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
 
 /// Asks something that needs a longer explanation. `yes` is what the button says that goes ahead; Cancel is the default.
 pub fn agree(owner: HWND, title: &str, heading: &str, text: &str, yes: &str) -> bool {
-    task(owner, title, heading, text, yes, None)
+    task(owner, title, heading, text, yes, None, false)
 }
 
 /// Asks which of two the user wants, where neither does harm. `no` is the default, and what closing the question means.
 pub fn either(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: &str) -> bool {
-    task(owner, title, heading, text, yes, Some(no))
+    task(owner, title, heading, text, yes, Some(no), false)
 }
 
-fn task(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: Option<&str>) -> bool {
-    const YES: i32 = 100;
+/// The same for a question that a website brought about. A page could have the user double-click where the button is about to
+/// appear, so that only works after a moment.
+pub fn unhurried(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: &str) -> bool {
+    task(owner, title, heading, text, yes, Some(no), true)
+}
+
+unsafe extern "system" fn later(hwnd: HWND, what: TASKDIALOG_NOTIFICATIONS, since: WPARAM, _: LPARAM, _: isize) -> HRESULT {
+    let ready = what == TDN_TIMER && since.0 >= 700;
+    if ready || what == TDN_CREATED {
+        unsafe { SendMessageW(hwnd, TDM_ENABLE_BUTTON.0 as u32, Some(WPARAM(YES as usize)), Some(LPARAM(ready as isize))) };
+    }
+    S_OK
+}
+
+const YES: i32 = 100;
+
+fn task(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: Option<&str>, slowly: bool) -> bool {
     let other = no.map(HSTRING::from);
     type Show = unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> HRESULT;
     let (title, heading, wide, yes) = (HSTRING::from(title), HSTRING::from(heading), HSTRING::from(text), HSTRING::from(yes));
@@ -120,7 +135,8 @@ fn task(owner: HWND, title: &str, heading: &str, text: &str, yes: &str, no: Opti
             let config = TASKDIALOGCONFIG {
                 cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
                 hwndParent: owner,
-                dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+                dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | if slowly { TDF_CALLBACK_TIMER } else { Default::default() },
+                pfCallback: if slowly { Some(later) } else { None },
                 dwCommonButtons: if no.is_some() { Default::default() } else { TDCBF_CANCEL_BUTTON },
                 pszWindowTitle: PCWSTR(title.as_ptr()),
                 Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: if no.is_some() { TD_INFORMATION_ICON } else { TD_WARNING_ICON } },

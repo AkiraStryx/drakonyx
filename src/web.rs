@@ -1,6 +1,6 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
-use crate::{address, autoplay, detour, disguise, handoff, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, app::News, Cmd, Ev};
+use crate::{address, autoplay, detour, disguise, handoff, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, tools, app::News, Cmd, Ev};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::{Duration, Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -11,6 +11,8 @@ use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream
 pub struct Shared {
     /// Goes into the names of what our scripts leave in a page.
     mark: Cell<u64>,
+    /// What the wire is called in a window that a page opened: see `add_wire`.
+    wire: std::cell::OnceCell<String>,
     pub page: RefCell<String>,
     pub blocked: Cell<u32>,
     /// Addresses of the windows this page was not allowed to open, oldest first.
@@ -18,6 +20,8 @@ pub struct Shared {
     pub downloads: Cell<u32>,
     /// One of them started in a window that a page opened, before anything else did.
     pub fetched: Cell<bool>,
+    /// Its tab was closed, and the page only stays until its downloads have ended.
+    pub kept: Cell<bool>,
     /// What the page is sending that is more than a message: the address, and since when.
     uploads: RefCell<Vec<(String, Instant)>>,
     /// When one of those last ended. The next part of a large file may follow.
@@ -26,6 +30,8 @@ pub struct Shared {
     sent: Cell<Option<Instant>>,
     /// This document or a frame in it asked for the camera or microphone.
     pub calls: Cell<bool>,
+    /// When the page or a frame in it last said that a call or recording is going on.
+    in_call: Cell<Option<Instant>>,
     /// The end of uploads is being watched for, which only pages that send something need.
     watching_uploads: Cell<bool>,
     /// The input watcher is installed, so pages may load.
@@ -37,14 +43,28 @@ pub struct Shared {
     touched: Cell<bool>,
     /// Counts clicks and keys, in the page and the frames directly in it.
     clicks: Cell<u32>,
+    /// The keys that mark what our scripts say in this tab's page, and in the frames in it.
+    keys: std::cell::OnceCell<(String, String)>,
+    /// A page opened this window, so that page can send it elsewhere.
+    opened: Cell<bool>,
+    /// A shortcut that the page may use first, and since when it hasn't told whether it did.
+    pub offered_key: Cell<Option<(Cmd, Instant)>>,
+    /// How often in a row the user refused a link for another program, and when they last did.
+    pub refusals: Cell<(u32, Option<Instant>)>,
+    /// It was asked before whether it can be closed, so its question may still be open.
+    pub asked: Cell<bool>,
+    /// The origin of the document that was last clicked or typed in: the page, or a frame directly in it.
+    acted_in: RefCell<Option<String>>,
+    /// The last click was with the middle button.
+    middle: Cell<bool>,
     /// When the current document or a frame directly in it was last clicked.
     clicked: Cell<Option<Instant>>,
     /// When a click or key last reached it, there or in such a frame.
     acted: Cell<Option<Instant>>,
     /// The click that last opened a window, and when: one click is good for one window.
     spent: Cell<Option<(u32, Instant)>>,
-    /// The document and the click that last had a link for another program, and when.
-    handed: Cell<Option<(u32, u32, Instant)>>,
+    /// The click that last had a link for another program.
+    handed: Cell<Option<u32>>,
     /// Counts documents, so that a refused window isn't noted for the next page.
     document: Cell<u32>,
     /// The page that opened this window, until the window has a page of its own.
@@ -59,6 +79,16 @@ pub struct Shared {
     /// The user has typed in the current page or a frame in it, so it must not be unloaded.
     pub typed: Cell<bool>,
     pub canvas: Cell<Canvas>,
+    /// The tab this belongs to.
+    pub id: Cell<u32>,
+    /// The page is the answer to a form, which can't be asked for again. The first is for the page on its way.
+    posting: Cell<bool>,
+    pub posted: Cell<bool>,
+    /// The page would ask before it is left, so it isn't unloaded.
+    pub objects: Cell<bool>,
+    /// When the page was asked whether its tab may close, and whether it has shown since that it still works.
+    pub leaving: Cell<Option<Instant>>,
+    pub answers: Rc<Cell<bool>>,
     /// The HTTPS address being tried in place of an HTTP one, and since when.
     pub trying: RefCell<Option<(String, Instant)>>,
     trying_id: Cell<u64>,
@@ -160,6 +190,8 @@ impl Shared {
         self.cleaned.borrow_mut().clear();
         self.detours.borrow_mut().clear();
         self.replacements.set(0);
+        self.handed.take();
+        self.refusals.take();
         self.from.take();
     }
     /// The page that decides what is blocked. A blank window belongs to the page that opened it.
@@ -276,6 +308,7 @@ pub fn attach(
     let t = &mut token;
     unsafe {
         let view = controller.CoreWebView2()?;
+        shared.id.set(id);
         // Private tabs never offer to save passwords, so their pages don't report them either.
         let watch = Rc::new(webext::not_in_extensions(&watch_input(&shared, !private && guard.logins.get())));
         let c2: ICoreWebView2Controller2 = controller.cast()?;
@@ -290,8 +323,11 @@ pub fn attach(
                         args.SetCancel(true)?;
                         // A window opened only for this has nothing to show.
                         let empty = shared.untouched_window();
-                        let page = shared.owner(&view.as_ref().map(|v| string(|p| v.Source(p))).unwrap_or_default());
-                        shared.hand_over(id, url, flag(|b| args.IsUserInitiated(b)), page);
+                        // The site that sent the link on is the one to name, not the page that is still on screen.
+                        let page = if flag(|b| args.IsRedirected(b)) { shared.page.borrow().clone() } else { view.as_ref().map(|v| string(|p| v.Source(p))).unwrap_or_default() };
+                        // Whoever opened the window, or a frame in it, can send it to such a link as well. The engine doesn't tell.
+                        let sure = empty || flag(|b| args.IsRedirected(b)) || !shared.opened.get() && shared.acted_in.borrow().as_ref().is_none_or(|a| Some(a) == address::origin(&page).as_ref());
+                        shared.hand_over(id, url, shared.wanted(flag(|b| args.IsUserInitiated(b))), if sure { shared.owner(&page) } else { String::new() });
                         if empty {
                             post(Ev::CloseTab(id));
                         }
@@ -322,6 +358,7 @@ pub fn attach(
                         return Ok(());
                     }
                     *shared.page.borrow_mut() = string(|p| args.Uri(p));
+                    shared.posting.set(args.RequestHeaders().is_ok_and(|h| flag(|b| h.Contains(w!("Content-Type"), b))));
                     if shared.canvas.get().full {
                         shared.canvas.set(Canvas { full: true, ..Default::default() });
                         post(Ev::Canvas(id));
@@ -362,7 +399,7 @@ pub fn attach(
                         return Ok(());
                     }
                     let white = shared.canvas.get().white;
-                    let noted = note_input(&shared, &args);
+                    let noted = note_input(&shared, &args, true);
                     if shared.canvas.get().white != white {
                         post(Ev::Canvas(id));
                     }
@@ -382,12 +419,7 @@ pub fn attach(
                 if let (Some(view), Some(args)) = (view, args) {
                     let url = string(|p| args.Uri(p));
                     if handoff::external(&url) {
-                        args.SetCancel(true)?;
-                        // Ads are in frames too, so there it takes a click.
-                        if shared.acted_within(5) {
-                            shared.hand_over(id, url, true, shared.owner(&string(|p| view.Source(p))));
-                        }
-                        return Ok(());
+                        return Ok(()); // `dress_frame` knows which frame it is
                     }
                     set_frame_script(&view, &string(|p| args.Uri(p)), &shared, &shields, &guard);
                 }
@@ -401,11 +433,11 @@ pub fn attach(
                 let (shared, from) = (shared.clone(), guard.clone());
                 let mut token = 0i64;
                 let frame = args.Frame()?;
-                let _ = dress_frame(&frame, &shared, &shields, &guard);
+                let _ = dress_frame(id, &frame, None, &shared, &shields, &guard);
                 frame.cast::<ICoreWebView2Frame2>()?.add_WebMessageReceived(
                     &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                         if let Some(args) = args.filter(|a| !webext::heard(a, &from, Some(id))) {
-                            note_input(&shared, &args); // sign-ins in frames are not saved
+                            note_input(&shared, &args, false); // sign-ins in frames are not saved
                         }
                         Ok(())
                     })), &mut token)
@@ -431,10 +463,14 @@ pub fn attach(
                 shared.clicked.set(None);
                 shared.acted.set(None);
                 shared.typed.set(false);
+                shared.posted.set(shared.posting.take());
+                shared.objects.set(false);
+                shared.leaving.set(None);
                 shared.document.set(shared.document.get().wrapping_add(1));
                 shared.uploads.borrow_mut().clear();
                 shared.sent.set(None);
                 shared.calls.set(false);
+                shared.in_call.set(None);
                 shared.popups.borrow_mut().clear();
                 shared.link.borrow_mut().clear();
                 if let Some(view) = view {
@@ -450,7 +486,7 @@ pub fn attach(
                         return Ok(());
                     }
                     run(&view, &watch);
-                    for js in [early_script(&page, &shields, &guard).map(|js| once(&shared, &js)), autoplay_script(&shared, &guard), shields.page_script(&page, &page, send_names())].into_iter().flatten() {
+                    for js in [early_script(&page, &shields, &guard).map(|js| once(&shared, &js)), autoplay_script(&shared, &guard), shields.page_script(&page, &page, &send_names(&shared))].into_iter().flatten() {
                         run(&view, &js);
                     }
                 }
@@ -475,7 +511,7 @@ pub fn attach(
                     *shared.page.borrow_mut() = string(|p| view.Source(p));
                     // Does nothing if it is in place already. It isn't if the filters have only just loaded.
                     let page = shared.page.borrow();
-                    if let Some(js) = shields.page_script(&page, &page, send_names()) {
+                    if let Some(js) = shields.page_script(&page, &page, &send_names(&shared)) {
                         run(&view, &js);
                     }
                 }
@@ -584,7 +620,8 @@ pub fn attach(
             // Google's own button is such a frame too, but has the page around it open the window. Only for signing in: otherwise
             // a click on a video in a frame would do for an ad.
             let url = string(|p| args.Uri(p));
-            let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || opener.acted_within(5) && security::sign_in(&url) || !from_main_frame(&args));
+            let user = flag(|b| args.IsUserInitiated(b));
+            let asked = opener.wanted(user) || user && (opener.acted_within(5) && security::sign_in(&url) || !from_main_frame(&args));
             args.SetHandled(true)?;
             if webext::heard_worker(&url, &guard, &view) {
                 return Ok(());
@@ -603,7 +640,7 @@ pub fn attach(
             // it was on, so its window can start at the destination. Others, such as for a form, are left to `redirected_to_safety`.
             let direct = Some(&url).filter(|u| guard.detours.get() && !sized && **u == *opener.link.borrow() && shields.wanted_on(u) && shields.wanted_on(&from.page)).and_then(|u| detour::end(u));
             match security::opens(Window {
-                own: security::own(&url), ad: shields.ad_window(&url, &from.page) || direct.as_ref().is_some_and(|d| shields.ad_window(d, &from.page)), free: guard.free(&from.page) || address::is_extension(&from.page), asked, again, ctrl: crate::ctrl_down(), sized,
+                own: security::own(&url), ad: shields.ad_window(&url, &from.page) || direct.as_ref().is_some_and(|d| shields.ad_window(d, &from.page)), free: guard.free(&from.page) || address::is_extension(&from.page), asked, again, ctrl: opener.middle.get() || crate::ctrl_down() && !crate::shift_down(), sized,
             }) {
                 Some(background) => {
                     opener.spent.set(Some((opener.clicks.get(), Instant::now())));
@@ -686,6 +723,7 @@ pub fn attach(
             })), t)?;
         }
 
+        let pressed = shared.clone();
         controller.add_AcceleratorKeyPressed(&AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
@@ -694,6 +732,16 @@ pub fn attach(
             if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
                 // Pages have the engine's own find bar, zoom and tools.
                 if let Some(cmd) = Cmd::from_key(key).filter(|c| !matches!(c, Cmd::Find | Cmd::Zoom(_) | Cmd::DevTools)) {
+                    // As in other browsers, the page may use these itself. Its script tells if it didn't. It has to have shown that it works.
+                    if let (true, true, Ok(a)) = (cmd.page_first(), pressed.touched.get(), args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>()) {
+                        let mut held = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        let _ = args.PhysicalKeyStatus(&mut held);
+                        if !(held.WasKeyDown.as_bool() && cmd.once()) {
+                            pressed.offered_key.set(Some((cmd, Instant::now())));
+                            windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, UNANSWERED.as_millis() as u32, Some(unanswered));
+                        }
+                        return a.SetIsBrowserAcceleratorKeyEnabled(false);
+                    }
                     args.SetHandled(true)?;
                     let mut held = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     let _ = args.PhysicalKeyStatus(&mut held);
@@ -727,6 +775,7 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
         *shared.from.borrow_mut() = Some(p.from.clone());
     }
     let waiting = pop_up.filter(|p| p.open_in(view).is_ok());
+    let (wired, blocking) = (shared.clone(), shields.clone());
     unsafe {
         // Includes requests from workers and cross-site frames where the runtime supports it.
         let every = HSTRING::from("*");
@@ -807,7 +856,7 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
         })), t)?;
     }
     match waiting {
-        Some(p) => drop(p), // its page starts loading now
+        Some(p) => add_wire(view, &wired, blocking, p), // its page starts loading once that is there
         // Its first scripts already use what Drakonyx adds, so that has to be there before.
         None if address::is_extension(url) => unsafe {
             let (view, url) = (view.clone(), HSTRING::from(url));
@@ -817,6 +866,46 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
         None => live.navigate(url),
     }
     Ok(())
+}
+
+/// Another way for our scripts to reach Drakonyx. If a page opens a window for another page of its site, that page gets the
+/// window as the engine made it, blank, and what `postMessage` there belonged to is gone. This stays with the window.
+/// Anything in the page can see it, so messages carry a key that is good for this tab only, and it isn't for passwords.
+fn add_wire(view: &ICoreWebView2, shared: &Rc<Shared>, shields: Rc<Shields>, page: PopUp) {
+    shared.opened.set(true);
+    let mut token = 0i64;
+    unsafe {
+        if let Ok(r) = view.GetDevToolsProtocolEventReceiver(w!("Runtime.bindingCalled")) {
+            let (view, shared) = (view.clone(), shared.clone());
+            let _ = r.add_DevToolsProtocolEventReceived(&DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                let call: serde_json::Value = args.and_then(|a| serde_json::from_str(&string(|p| a.ParameterObjectAsJson(p))).ok()).unwrap_or_default();
+                let (Some(wire), Some(text)) = (shared.wire.get(), call["payload"].as_str()) else { return Ok(()) };
+                if call["name"] != wire.as_str() {
+                    return Ok(());
+                }
+                if let Some(names) = text.strip_prefix(names_key()) {
+                    let page = shared.page.borrow().clone();
+                    if let Some(js) = shields.generic_script(&page, &page, names) {
+                        run(&view, &js);
+                    }
+                } else if let Some(m) = text.strip_prefix(wire.as_str()) {
+                    let white = shared.canvas.get().white;
+                    let _ = note(&shared, m, &string(|p| view.Source(p)), true);
+                    if shared.canvas.get().white != white {
+                        post(Ev::Canvas(shared.id.get()));
+                    }
+                }
+                Ok(())
+            })), &mut token);
+        }
+    }
+    let page = RefCell::new(Some(page));
+    tools::ask(view, "Runtime.addBinding", serde_json::json!({ "name": wire(shared) }), move |_| drop(page.take()));
+}
+
+fn wire(shared: &Shared) -> &str {
+    use std::hash::{BuildHasher, RandomState};
+    shared.wire.get_or_init(|| format!("_{:x}{:x}", RandomState::new().hash_one(1), RandomState::new().hash_one(2)))
 }
 
 /// Whether a request carries a file or something else that takes a while to send.
@@ -868,17 +957,31 @@ impl Shared {
 
     /// Has the user asked about a link for another program. A page gets one question for each click, and one without any.
     fn hand_over(&self, id: u32, url: String, asked: bool, page: String) {
-        let (document, clicks) = (self.document.get(), self.clicks.get());
-        // Not every click is counted, so for those only the time tells.
-        if self.handed.get().is_some_and(|(d, c, t)| (d, c) == (document, clicks) && !(asked && t.elapsed().as_secs() >= 3)) {
+        // Whatever the page does meanwhile, such as loading itself again: the next question takes another click.
+        if self.handed.replace(Some(self.clicks.get())) == Some(self.clicks.get()) {
             return;
         }
-        self.handed.set(Some((document, clicks, Instant::now())));
         post(Ev::HandOver { id, url, asked, page });
+    }
+
+    /// The engine's word that the user wanted something is only good after a real click: opening an address counts as one
+    /// for a moment. A window that a page opened took one there, until it has a page.
+    fn wanted(&self, user: bool) -> bool {
+        user && (self.touched.get() || self.untouched_window())
+    }
+
+    /// The page says so every 20 seconds, but the timers of hidden pages may run only once a minute.
+    pub fn in_call(&self) -> bool {
+        self.in_call.get().is_some_and(|t| t.elapsed().as_secs() < 130)
     }
 
     fn acted_within(&self, seconds: u64) -> bool {
         self.acted.get().is_some_and(|t| t.elapsed().as_secs() < seconds)
+    }
+
+    /// The user did something in the page, so it may have something to lose.
+    pub fn used(&self) -> bool {
+        self.typed.get() || self.acted.get().is_some()
     }
 
     /// Whether a site has a frame in this page.
@@ -1036,10 +1139,24 @@ fn check_attempt(id: u32, args: &ICoreWebView2NavigationCompletedEventArgs, ok: 
     }
 }
 
+/// How long a page has to tell whether it used a shortcut. Frames without scripts can't.
+pub const UNANSWERED: Duration = Duration::from_millis(700);
+
+unsafe extern "system" fn unanswered(_: HWND, _: u32, timer: usize, _: u32) {
+    unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, timer); }
+    post(Ev::Unanswered);
+}
+
 /// Wraps a script so that it runs only once per document. The marker depends on the script, so one
 /// left over from the previous site can't stand in for another, and on a random key, so that
 /// websites can't look for it.
 fn once(shared: &Shared, js: &str) -> String {
+    once_in("window", shared, js)
+}
+
+/// `place` is what the script marks: the window, or the document if it must run again in each. The first page in a window that
+/// another page of its site opened keeps the window of the blank one before it, but what that one used to reach Drakonyx is dead.
+fn once_in(place: &str, shared: &Shared, js: &str) -> String {
     use std::hash::{BuildHasher, RandomState};
     // Another one in every tab, or sites could tell by it that they have the same visitor.
     if shared.mark.get() == 0 {
@@ -1049,23 +1166,31 @@ fn once(shared: &Shared, js: &str) -> String {
     let mut lines: Vec<&str> = js.lines().collect();
     lines.sort_unstable();
     let name = format!("_{:x}", std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one((shared.mark.get(), lines)));
-    format!("if(!window.{name}){{Object.defineProperty(window,'{name}',{{value:1}});{js}}}")
+    format!("if(!{place}.{name}){{Object.defineProperty({place},'{name}',{{value:1}});{js}}}")
 }
 
 /// Reports real clicks (for pop-ups), typing (so unsaved text is never unloaded), and sign-ins if `logins` is on.
 fn watch_input(shared: &Shared, logins: bool) -> String {
     // Strict, and with nothing in the listeners that a page can replace: otherwise it could get hold of them, and of the key.
-    once(shared, &("(()=>{'use strict';const w=window.chrome?.webview,p=w&&w.postMessage.bind(w);try{".to_string() + "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true,enumerable:true})}catch{}\
+    // A page can prepare the window of a frame before our script gets there, so what frames say is good for less: see `note`.
+    once_in("(top===window?document:window)", shared, &("(()=>{'use strict';const w=window.chrome?.webview,p=w&&w.postMessage.bind(w);try{".to_string() + "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true,enumerable:true})}catch{}\
         const o={capture:true,once:true,passive:true},{apply,getOwnPropertyDescriptor:own}=Reflect,path=Event.prototype.composedPath,again=own(KeyboardEvent.prototype,'repeat').get,to=own(HTMLAnchorElement.prototype,'href').get,\
-        s=m=>{try{p('KEY'+m)}catch{}};addEventListener('input',()=>s('typed'),o);\
+        q=top===window&&window['WIRE'],s=typeof q==='function'?m=>{try{q('WIRE'+m)}catch{}}:m=>{try{p((top===window?'KEY':'INNER')+m)}catch{}};if(q)try{Object.defineProperty(window,'WIRE',{enumerable:false})}catch{}addEventListener('auxclick',e=>{if(e.isTrusted&&e.button===1)s('middle')},{capture:true,passive:true});addEventListener('input',()=>s('typed'),o);\
+        for(const n of['drop','paste'])addEventListener(n,e=>{if(e.isTrusted)s('typed')},{capture:true,passive:true});\
         for(const n of['pointerdown','keydown']){if(top===self)addEventListener(n,e=>{if(e.isTrusted)s('touched')},o);\
         addEventListener(n,e=>{if(e.isTrusted&&!(n==='keydown'&&apply(again,e,[])))s(n==='keydown'?'key':'click')},{capture:true,passive:true})}\
+        {const get=(o,n)=>own(o.prototype,n).get,used=get(Event,'defaultPrevented'),code=get(KeyboardEvent,'keyCode'),mods=['ctrlKey','shiftKey','altKey'].map(n=>get(KeyboardEvent,n)),wait=setTimeout;\
+        addEventListener('keydown',e=>{if(!e.isTrusted||apply(again,e,[]))return;const c=apply(code,e,[]),a=apply(mods[0],e,[]),b=apply(mods[1],e,[]),d=apply(mods[2],e,[]);if(a||d||c>111&&c<124)\
+        wait(()=>s(apply(used,e,[])?'used':'unused '+c+' '+(a|0)+(b|0)+(d|0)),0)},{capture:true,passive:true})}\
         CANVAS\
+        CALLS\
+        try{delete window.documentPictureInPicture}catch{}\
         for(const n of['click','auxclick','contextmenu'])addEventListener(n,e=>{if(!e.isTrusted)return;const all=apply(path,e,[]);\
-        for(let i=0;i<all.length;i++){let a;try{a=apply(to,all[i],[])}catch{continue}if(a){if(a.length<8000)s('link '+a);return}}},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() } + "})()").replace("CANVAS", CANVAS).replace("KEY", input_key()))
+        for(let i=0;i<all.length;i++){let a;try{a=apply(to,all[i],[])}catch{continue}if(a){if(a.length<8000)s('link '+a);return}}},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() } + "})()").replace("CANVAS", CANVAS).replace("CALLS", include_str!("../assets/calls.js")).replace("KEY", &keys(shared).0).replace("INNER", &keys(shared).1).replace("WIRE", wire(shared)))
 }
 
 const LINK: &str = "link ";
+const UNUSED: &str = "unused ";
 const BARE: &str = "bare";
 const FULL: &str = "full";
 
@@ -1107,39 +1232,60 @@ const CANVAS: &str = "if(top===self)try{const css=getComputedStyle,frame=request
     addEventListener('load',()=>{wait(full,100);wait(full,1000)},{once:true});addEventListener('pageshow',e=>{if(e.persisted){told=false;n=0;step();full()}})}catch{}";
 
 /// Marks our own messages, so a website can't claim that the user clicked.
-fn input_key() -> &'static str {
+/// Others in every tab, so whatever gets hold of them can only pretend to be itself.
+fn keys(shared: &Shared) -> &(String, String) {
     use std::hash::{BuildHasher, RandomState};
-    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    KEY.get_or_init(|| format!("{:x}{:x} ", RandomState::new().hash_one(1), RandomState::new().hash_one(2)))
+    let key = || format!("{:x}{:x} ", RandomState::new().hash_one(1), RandomState::new().hash_one(2));
+    shared.keys.get_or_init(|| (key(), key()))
 }
 
 /// Returns the user name and password if the message is about a sign-in.
-fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<(String, String)> {
+fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs, top: bool) -> Option<(String, String)> {
     let text = string(|p| unsafe { args.TryGetWebMessageAsString(p) });
+    text.strip_prefix(if top { &keys(shared).0 } else { &keys(shared).1 }.as_str()).and_then(|m| note(shared, m, &string(|p| unsafe { args.Source(p) }), top))
+}
+
+/// `from` is the address of the page or frame that says so, and `top` whether it is the page.
+fn note(shared: &Shared, message: &str, from: &str, top: bool) -> Option<(String, String)> {
     let own = shared.quiet.get().is_some_and(|t| Instant::now() < t); // Drakonyx's click, not the user's
-    match text.strip_prefix(input_key()) {
-        Some("click" | "touched") if own => {}
-        Some(m) if own && m.starts_with(LINK) => {}
-        Some("typed") => shared.typed.set(true),
-        Some(BARE) => shared.canvas.set(Canvas { white: true, ..shared.canvas.get() }),
-        Some(FULL) => shared.canvas.set(Canvas { full: true, ..shared.canvas.get() }),
-        Some(what @ ("click" | "key")) => {
+    match message {
+        "click" | "touched" if own => {}
+        m if own && m.starts_with(LINK) => {}
+        "touched" | BARE | FULL if !top => {}
+        "used" => { shared.offered_key.take(); }
+        "typed" => shared.typed.set(true),
+        "middle" => shared.middle.set(true),
+        "call" => shared.in_call.set(Some(Instant::now())),
+        BARE => shared.canvas.set(Canvas { white: true, ..shared.canvas.get() }),
+        FULL => shared.canvas.set(Canvas { full: true, ..shared.canvas.get() }),
+        what @ ("click" | "key") => {
             shared.clicks.set(shared.clicks.get().wrapping_add(1));
             shared.acted.set(Some(Instant::now()));
+            shared.middle.set(false);
+            *shared.acted_in.borrow_mut() = address::origin(from);
             if what == "click" {
                 shared.clicked.set(Some(Instant::now()));
             }
             shared.detours.borrow_mut().clear(); // the same link again is a new visit
             shared.link.borrow_mut().clear();
         }
-        Some("touched") => {
+        "touched" => {
             shared.touched.set(true);
             shared.replacements.set(0);
             shared.cleaned.borrow_mut().clear(); // the same link again is a new visit
         }
-        Some(m) if m.starts_with(LINK) => *shared.link.borrow_mut() = m[LINK.len()..].into(),
-        Some(m) => return m.strip_prefix(vault::NOTE).and_then(vault::parse_note),
-        None => {}
+        m if m.starts_with(UNUSED) => {
+            let mut parts = m[UNUSED.len()..].split(' ');
+            if let (Some(Ok(key)), Some(&[ctrl, shift, alt])) = (parts.next().map(str::parse), parts.next().map(str::as_bytes)) {
+                if let Some(cmd) = Cmd::from_chord(key, ctrl == b'1', shift == b'1', alt == b'1').filter(|c| shared.offered_key.get().is_some_and(|o| o.0 == *c)) {
+                    // Only for a key that was really pressed.
+                    shared.offered_key.take();
+                    post(Ev::PageKey(shared.id.get(), cmd));
+                }
+            }
+        }
+        m if m.starts_with(LINK) => *shared.link.borrow_mut() = m[LINK.len()..].into(),
+        m => return m.strip_prefix(vault::NOTE).and_then(vault::parse_note),
     }
     None
 }
@@ -1231,10 +1377,9 @@ pub fn run(view: &ICoreWebView2, js: &str) {
 }
 
 /// How a page script sends the names it found, as JavaScript.
-fn send_names() -> &'static str {
-    static JS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+fn send_names(shared: &Shared) -> String {
     // Strict, or what this calls could read its source, and the key in it. That key is good for nothing else.
-    JS.get_or_init(|| format!("(w=>{{'use strict';const p=w&&w.postMessage.bind(w);return n=>{{if(p&&typeof n==='string')p('{}'+n)}}}})(window.chrome?.webview)", names_key()))
+    format!("((w,q)=>{{'use strict';const p=typeof q==='function'?m=>q(m):w&&w.postMessage.bind(w);return n=>{{if(p&&typeof n==='string')p('{}'+n)}}}})(window.chrome?.webview,top===self&&window['{}'])", names_key(), wire(shared))
 }
 
 /// Marks reports of class names. Not `input_key`: a report is made while the page's own code can interfere.
@@ -1280,25 +1425,38 @@ fn frame_early_script(shared: &Shared, url: &str, page: &str, shields: &Shields)
     (!all.is_empty()).then(|| all.join(";"))
 }
 
-/// Hides the ads in a frame, and in the frames within it.
-fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shields>, guard: &Rc<Guard>) -> Result<()> {
+/// Hides the ads in a frame, and in the frames within it. `around` is the address of the frame that it is in, if it is in one.
+fn dress_frame(id: u32, frame: &ICoreWebView2Frame, around: Option<Rc<RefCell<String>>>, shared: &Rc<Shared>, shields: &Rc<Shields>, guard: &Rc<Guard>) -> Result<()> {
     let mut token = 0i64;
     let t = &mut token;
     let url = Rc::new(RefCell::new(String::new()));
     let by_click = Rc::new(Cell::new(false)); // the user clicked just before its page was opened
+    let arrived = Rc::new(Cell::new(false)); // it has a page
     unsafe {
         let two: ICoreWebView2Frame2 = frame.cast()?;
         two.add_NavigationStarting(&FrameNavigationStartingEventHandler::create(Box::new({
-            let (url, shared, by_click) = (url.clone(), shared.clone(), by_click.clone());
+            let (url, shared, by_click, arrived, around) = (url.clone(), shared.clone(), by_click.clone(), arrived.clone(), around.clone());
             move |_, args| {
+                if let Some((args, to)) = args.as_ref().map(|a| (a, string(|p| a.Uri(p)))).filter(|a| handoff::external(&a.1)) {
+                    args.SetCancel(true)?;
+                    // Ads are in frames too, so it takes a click in the frame itself, or one that the frame was opened with.
+                    let own = Some(url.borrow().clone()).filter(|u| address::host(u).is_some() && (arrived.get() || flag(|b| args.IsRedirected(b))))
+                        .or_else(|| around.as_ref().map(|u| u.borrow().clone())); // one without a page got it from the frame around it
+                    let clicked = own.as_ref().is_none_or(|u| by_click.get() || address::origin(u) == *shared.acted_in.borrow());
+                    if clicked && shared.acted_within(5) {
+                        shared.hand_over(id, to, true, own.unwrap_or_else(|| shared.owner(&shared.page.borrow())));
+                    }
+                    return Ok(());
+                }
                 by_click.set(shared.clicked_within(2));
                 *url.borrow_mut() = args.map(|a| string(|p| a.Uri(p))).unwrap_or_default();
                 Ok(())
             }
         })), t)?;
         two.add_ContentLoading(&FrameContentLoadingEventHandler::create(Box::new({
-            let (url, shared, shields, guard) = (url.clone(), shared.clone(), shields.clone(), guard.clone());
+            let (url, shared, shields, guard, arrived) = (url.clone(), shared.clone(), shields.clone(), guard.clone(), arrived.clone());
             move |frame, _| {
+                arrived.set(true);
                 let (Some(frame), url) = (frame, url.borrow()) else { return Ok(()) };
                 if address::is_extension(&url) {
                     if let Some(js) = extension_script(&url, &shared, &guard) {
@@ -1312,7 +1470,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
                 }
                 if matches!(shields.check_from(&url, &page, &page, "subdocument", "GET"), Verdict::Allow) {
                     let frame: ICoreWebView2Frame2 = frame.cast()?;
-                    for js in [frame_early_script(&shared, &url, &page, &shields), shields.page_script(&url, &page, send_names())].into_iter().flatten() {
+                    for js in [frame_early_script(&shared, &url, &page, &shields), shields.page_script(&url, &page, &send_names(&shared))].into_iter().flatten() {
                         run_in_frame(&frame, &js);
                     }
                 }
@@ -1320,9 +1478,12 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
             }
         })), t)?;
         two.add_WebMessageReceived(&FrameWebMessageReceivedEventHandler::create(Box::new({
-            let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
+            let (shared, shields, guard, url) = (shared.clone(), shields.clone(), guard.clone(), url.clone());
             move |frame, args| {
                 let (Some(frame), Some(args)) = (frame, args) else { return Ok(()) };
+                if around.is_some() {
+                    note_input(&shared, &args, false);
+                }
                 if let Some(names) = names_in(&args) {
                     if let Some(js) = shields.generic_script(
                         &Some(string(|p| args.Source(p))).filter(|s| address::host(s).is_some()).unwrap_or_else(|| url.borrow().clone()),
@@ -1339,7 +1500,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             seven.add_FrameCreated(&FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
-                    let _ = dress_frame(&args.Frame()?, &shared, &shields, &guard);
+                    let _ = dress_frame(id, &args.Frame()?, Some(url.clone()), &shared, &shields, &guard);
                 }
                 Ok(())
             })), t)?;
@@ -1434,6 +1595,11 @@ impl Live {
         }
     }
 
+    /// Tells the page that it doesn't fill the screen any more, for when that wasn't its own doing.
+    pub fn leave_fullscreen(&self) {
+        run(&self.view, "if(document.fullscreenElement)document.exitFullscreen().catch(()=>{})");
+    }
+
     /// Opens the engine's list of downloads over the page.
     pub fn show_downloads(&self) {
         if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
@@ -1512,6 +1678,34 @@ impl Live {
                     Ok(())
                 })));
             }
+        }
+    }
+
+    /// Closes the page as a site would itself: the engine has it ask first, and then reports `Ev::CloseTab`.
+    /// `shared.answers` tells a page that is asking from one that hangs.
+    pub fn ask_to_close(&self, shared: &Shared) {
+        self.wake();
+        shared.leaving.set(Some(Instant::now()));
+        shared.answers.set(false);
+        let answers = shared.answers.clone();
+        unsafe {
+            let _ = self.view.ExecuteScript(w!("1"), &ExecuteScriptCompletedHandler::create(Box::new(move |_, _| {
+                answers.set(true);
+                Ok(())
+            })));
+        }
+        tools::ask(&self.view, "Page.close", serde_json::json!({}), |_| {});
+    }
+
+    /// Whether the page would ask before it is left.
+    pub fn objects(&self, done: impl FnOnce(bool) + 'static) {
+        self.wake();
+        const ASK: &str = "(()=>{const e=document.createEvent('BeforeUnloadEvent');e.initEvent('beforeunload',false,true);dispatchEvent(e);return e.defaultPrevented||e.returnValue!==''})()";
+        unsafe {
+            let _ = self.view.ExecuteScript(&HSTRING::from(ASK), &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
+                done(answer == "true");
+                Ok(())
+            })));
         }
     }
 
