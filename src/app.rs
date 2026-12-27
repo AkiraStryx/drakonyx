@@ -2596,6 +2596,7 @@ impl App {
     /// Sizes the pages the user can see, and hides the others.
     fn place_all(&mut self) {
         let (active, partner, side) = (self.tabs[self.active].id, self.partner(), self.side_open);
+        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
         let whole = self.restore_to.is_some();
         let active = self.full.filter(|_| whole).unwrap_or(active);
         let Some((page, other, panel)) = VIEW.with_borrow(|v| v.as_ref().map(|v| (v.page_rect(), v.partner_rect(), v.side_page_rect()))) else { return };
@@ -2604,7 +2605,7 @@ impl App {
                 else if whole { None } else if Some(t.id) == partner { Some(other) } else if Some(t.id) == side { Some(panel) } else { None };
             let Content::Live(l) = &t.content else { continue };
             if let Some(r) = at {
-                unsafe { let _ = l.controller.SetBounds(r); }
+                l.place(r, scale);
                 t.asleep = false;
                 // From now on, the page may change what it stores.
                 if t.shared.ready.get() {

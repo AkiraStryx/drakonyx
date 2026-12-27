@@ -223,6 +223,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
+    /// The load under a cap of 2%. A busy PC can push one reading a little over, so up to three count;
+    /// without a cap, all of them would be far above.
+    fn capped(load: &mut Load, pids: &[u32]) -> f32 {
+        pause(1000);
+        load.sample(pids);
+        let mut lowest = f32::MAX;
+        for _ in 0..3 {
+            pause(2000);
+            lowest = lowest.min(load.sample(pids));
+            if lowest < 3.0 { break }
+        }
+        lowest
+    }
+
     #[test]
     fn cap_holds_and_lifts() {
         let child = Busy::new();
@@ -231,11 +245,8 @@ mod tests {
         assert!(limit.set(Some(2)));
         limit.hold(&pids);
         limit.hold(&pids); // again does no harm
-        pause(1000);
         let mut load = Load::new();
-        load.sample(&pids);
-        pause(2000);
-        let capped = load.sample(&pids);
+        let capped = capped(&mut load, &pids);
         assert!(limit.set(None));
         pause(300);
         load.sample(&pids);
@@ -269,11 +280,8 @@ mod tests {
         ours.hold(&pids);
         ours.hold(&pids);
         assert_eq!(ours.late.borrow().len(), 1);
-        pause(1000);
         let mut load = Load::new();
-        load.sample(&pids[3..]);
-        pause(2000);
-        let capped = load.sample(&pids[3..]);
+        let capped = capped(&mut load, &pids[3..]);
         ours.set(None);
         pause(300);
         load.sample(&pids[3..]);

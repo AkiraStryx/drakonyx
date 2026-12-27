@@ -1422,6 +1422,18 @@ impl Live {
             })));
         }
     }
+    /// Sizes the page, and keeps the engine's list of downloads inside it. Left to itself, that reaches past the right edge
+    /// by its shadow, and then opens on the next screen if the window is maximised.
+    pub fn place(&self, at: RECT, scale: f32) {
+        unsafe {
+            let _ = self.controller.SetBounds(at);
+            if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
+                let _ = v.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
+                let _ = v.SetDefaultDownloadDialogMargin(POINT { x: (20.0 * scale) as i32, y: 0 });
+            }
+        }
+    }
+
     /// Opens the engine's list of downloads over the page.
     pub fn show_downloads(&self) {
         if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
