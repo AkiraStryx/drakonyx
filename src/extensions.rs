@@ -32,6 +32,8 @@ pub struct Extension {
     pub popup: Option<String>,
     pub options: Option<String>,
     pub icon: Option<String>,
+    /// The page it offers for new tabs, empty if it has none. `None`: added by an Ember that didn't look, see `complete`.
+    pub new_tab: Option<String>,
     /// Its button does something without a pop-up.
     pub clickable: bool,
     /// What the user agreed to, in plain words.
@@ -40,6 +42,12 @@ pub struct Extension {
     pub asks: Vec<String>,
     /// A newer version wants more than that, and waits here until the user agrees.
     pub waiting: Option<Box<Extension>>,
+}
+
+impl Extension {
+    pub fn new_tab_page(&self) -> Option<&str> {
+        self.new_tab.as_deref().filter(|p| !p.is_empty())
+    }
 }
 
 /// An extension that a page of a store shows.
@@ -263,16 +271,12 @@ fn read(files: &Path, key: &[u8], engine: u32, languages: &[String]) -> Result<E
     if name.is_empty() {
         return Err(BROKEN.into());
     }
-    let there = |path: &str| {
-        let path = path.trim_start_matches('/');
-        let file = path.split(['?', '#']).next().unwrap_or_default();
-        let ok = !file.is_empty() && !file.contains(['\\', ':', '%']) && !file.split('/').any(|p| p == "..") && files.join(file).is_file();
-        ok.then(|| path.to_string())
-    };
+    let there = |path: &str| page_in(files, path);
     let button = ["action", "browser_action", "page_action"].iter().find_map(|a| m.get(*a));
     let popup = button.and_then(|b| b.get("default_popup")?.as_str()).and_then(there);
     let options = m.get("options_ui").and_then(|o| o.get("page")).or(m.get("options_page")).and_then(Value::as_str).and_then(there);
     let icon = icon(m.get("icons"), &there).or_else(|| icon(button?.get("default_icon"), &there));
+    let new_tab = Some(new_tab_in(&m, files));
     let clickable = button.is_some() && popup.is_none() && m.contains_key("background");
     keep_from_files(&mut m);
     let (may, asks) = permissions(&m);
@@ -282,7 +286,35 @@ fn read(files: &Path, key: &[u8], engine: u32, languages: &[String]) -> Result<E
     for file in [file, files.join(webext::ORIGINAL)] {
         write_atomic(&file, &text).map_err(|_| DISK)?;
     }
-    Ok(Extension { name, description, version, popup, options, icon, clickable, may, asks, ..Default::default() })
+    Ok(Extension { name, description, version, popup, options, icon, new_tab, clickable, may, asks, ..Default::default() })
+}
+
+/// The path of a page if it is a file of the extension.
+fn page_in(files: &Path, path: &str) -> Option<String> {
+    let path = path.trim_start_matches('/');
+    let file = path.split(['?', '#']).next().unwrap_or_default();
+    let ok = !file.is_empty() && !file.contains(['\\', ':', '%']) && !file.split('/').any(|p| p == "..") && files.join(file).is_file();
+    ok.then(|| path.to_string())
+}
+
+fn new_tab_in(m: &Map<String, Value>, files: &Path) -> String {
+    m.get("chrome_url_overrides").and_then(|o| o.get("newtab")?.as_str()).and_then(|p| page_in(files, p)).unwrap_or_default()
+}
+
+/// Looks up what an earlier Ember didn't note of the extensions it added.
+pub fn complete(dir: &Path, all: &mut [Extension]) {
+    let look = |e: &mut Extension| {
+        let files = folder(dir, e);
+        let read = |name: &str| fs::read(files.join(name)).ok().and_then(|d| json(&d));
+        if let (None, Some(m)) = (&e.new_tab, read(webext::ORIGINAL).or_else(|| read("manifest.json"))) {
+            e.new_tab = Some(new_tab_in(&m, &files));
+            e.may = permissions(&m).0; // it said that new tab pages and side panels don't work
+        }
+    };
+    for e in all {
+        look(e);
+        e.waiting.as_deref_mut().into_iter().for_each(look);
+    }
 }
 
 /// Lets unpacked extensions into web pages only. The engine gives them this PC's files along with "<all_urls>", even those
@@ -423,7 +455,7 @@ const MISSING: &[(&str, &str)] = &[
     ("privacy", "changing privacy settings"), ("debugger", "controlling pages with the developer tools"), ("pageCapture", "saving whole pages"),
     ("management", "managing other extensions"), ("bookmarks", "Ember's bookmarks"), ("readingList", "a reading list"), ("sessions", "Ember's closed tabs"), ("tabGroups", "groups of tabs"),
     ("identity", "signing in with a Google account"),
-    ("gcm", "messages from its maker"), ("userScripts", "adding scripts of your own"), ("chrome_url_overrides", "a new tab page of its own"),
+    ("gcm", "messages from its maker"), ("userScripts", "adding scripts of your own"), ("chrome_url_overrides.history", "a history page of its own"), ("chrome_url_overrides.bookmarks", "a bookmarks page of its own"),
     ("chrome_settings_overrides", "changing your search engine or start page"),
 ];
 
@@ -451,7 +483,8 @@ fn permissions(m: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
     if !more.is_empty() {
         may.push(format!("May ask later to: {}", more.join("; ")));
     }
-    let mut missing: Vec<&str> = MISSING.iter().filter(|(n, _)| m.contains_key(*n) || asks.iter().any(|a| a == n)).map(|(_, t)| *t).collect();
+    let has = |name: &str| name.split_once('.').map_or(m.contains_key(name), |(a, b)| m.get(a).and_then(|v| v.get(b)).is_some());
+    let mut missing: Vec<&str> = MISSING.iter().filter(|(n, _)| has(n) || asks.iter().any(|a| a == n)).map(|(_, t)| *t).collect();
     missing.dedup();
     if !missing.is_empty() {
         may.push(format!("Won't work in Ember: {}", missing.join(", ")));
@@ -722,6 +755,30 @@ mod tests {
         assert!(left.len() == 2 && left.contains(&e.folder) && left.contains(&"mine".into()));
         tidy(&dir, &[]);
         assert_eq!(there(), ["mine"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_tab_pages() {
+        let (dir, signer) = (temp("newtab"), Signer::new());
+        let of = |page: &str| made(&dir, &signer, &format!(r#"{{"manifest_version":3,"name":"a","version":"1","chrome_url_overrides":{{"newtab":{page}}}}}"#), &[("tab/new.html", "")]).unwrap();
+        let mut good = of(r#""/tab/new.html?a#b""#);
+        assert_eq!((good.new_tab_page(), good.may.len()), (Some("tab/new.html?a#b"), 0));
+        for bad in [r#""../new.html""#, r#""tab/none.html""#, r#""https://a.test/""#, r#""tab""#, r#""""#, "1"] {
+            assert_eq!(of(bad).new_tab_page(), None, "{bad}");
+        }
+        // One that an earlier Ember added, and a newer version that waits.
+        let whole = good.clone();
+        (good.new_tab, good.may) = (None, vec!["Won't work in Ember: a new tab page of its own".into()]);
+        good.waiting = Some(Box::new(good.clone()));
+        let gone = Extension { folder: "x".into(), ..Default::default() };
+        let mut all = [good, gone.clone()];
+        complete(&dir, &mut all);
+        assert_eq!(**all[0].waiting.as_ref().unwrap(), whole);
+        assert_eq!((all[0].new_tab.clone(), all[0].may.len()), (whole.new_tab, 0));
+        assert_eq!(all[1], gone);
+        assert_eq!(may(json!({"chrome_url_overrides": {"newtab": "a.html", "history": "b.html"}})), ["Won't work in Ember: a history page of its own"]);
+        assert_eq!(may(json!({"chrome_url_overrides": {"bookmarks": "b.html"}})), ["Won't work in Ember: a bookmarks page of its own"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

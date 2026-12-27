@@ -108,6 +108,8 @@ pub struct State {
     pub net_limit: u64,
     #[serde(deserialize_with = "whole_ones")]
     pub extensions: Vec<crate::extensions::Extension>,
+    /// The extension whose page new tabs show in place of Ember's own.
+    pub new_tab: Option<String>,
     /// When updates for them were last looked for, in seconds since 1970.
     pub extensions_checked: u64,
     /// Addresses of block lists the user added.
@@ -167,6 +169,7 @@ impl Default for State {
             cpu_limit: 0,
             net_limit: 0,
             extensions: vec![],
+            new_tab: None,
             extensions_checked: 0,
             lists: vec![],
             disguise: false,
