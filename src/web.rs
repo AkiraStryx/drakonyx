@@ -358,7 +358,8 @@ pub fn attach(
                         return Ok(());
                     }
                     *shared.page.borrow_mut() = string(|p| args.Uri(p));
-                    shared.posting.set(args.RequestHeaders().is_ok_and(|h| flag(|b| h.Contains(w!("Content-Type"), b))));
+                    // After a form is sent on, as after most sign-ins, the page is an ordinary one, though the engine still shows this header.
+                    shared.posting.set(!flag(|b| args.IsRedirected(b)) && args.RequestHeaders().is_ok_and(|h| flag(|b| h.Contains(w!("Content-Type"), b))));
                     if shared.canvas.get().full {
                         shared.canvas.set(Canvas { full: true, ..Default::default() });
                         post(Ev::Canvas(id));
