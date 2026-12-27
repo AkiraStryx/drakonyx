@@ -27,6 +27,7 @@ const WM_UPDATE: u32 = WM_APP + 40;
 const WM_ADDONS: u32 = WM_APP + 50;
 /// The timer for `App::parting`.
 const PARTING: usize = 77;
+const GATHER: usize = 90;
 /// When some pages may have loaded for long enough to be white behind.
 const SETTLE: usize = 81;
 const MENU_TIMER: usize = 82;
@@ -243,7 +244,7 @@ pub enum Ev {
     Nord,
     Drop(usize, Place), Land(Held, Landing), Fold(u32),
     /// `on`: its player says that it is playing, though there may be no sound just now.
-    Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: Option<signin::Packed>, on: bool },
+    Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: signin::Answer, on: bool },
     /// What has to be behind a page has changed.
     Canvas(u32),
     /// Some pages may have loaded for long enough.
@@ -252,6 +253,10 @@ pub enum Ev {
     Update,
     /// An extension or updates for them were fetched.
     Addons,
+    /// What the page of a tab had stored for it, as Drakonyx closes, and that it has waited long enough for that.
+    Stored(u32, signin::Answer), Gathered,
+    /// A page has loaded in this tab, so it may have got back what it had stored.
+    Given(u32),
     Kept(u32, Vec<serde_json::Value>), Overdue, PutBack, Unpacked { id: u32, script: String },
     Slept(u32, bool),
     Refresh,
@@ -311,6 +316,8 @@ struct Tab {
     /// What its page had stored for this tab when it went to sleep, and the script that gives it back.
     packed: Option<signin::Packed>,
     unpacking: Option<String>,
+    /// What that script gives back, until a page of the same site has loaded.
+    giving: Option<signin::Packed>,
     /// Where to scroll once a page that had been unloaded is back.
     return_to: Option<i64>,
     /// History from before the tab was unloaded, nearest page last. The engine only knows what came after.
@@ -407,8 +414,28 @@ impl Tab {
             }
         }
     }
+    /// Without an answer, what was kept before is still right.
+    fn note_stored(&mut self, a: signin::Answer) {
+        match a {
+            Some(p) => (self.packed, self.giving) = (p.filter(|_| !self.private), None),
+            None if self.packed.is_none() => self.packed = self.giving.clone(),
+            None => {}
+        }
+    }
+    fn stop_giving(&mut self) {
+        self.giving = None;
+        if let (Some(script), Some(l)) = (self.unpacking.take(), self.live()) {
+            unsafe { let _ = l.view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(script)); }
+        }
+    }
+    /// Whether it is there again when Drakonyx starts the next time.
+    fn lasts(&self) -> bool {
+        !self.private && !self.url.is_empty() && self.side.is_none() && !passing(&self.url) && !self.shared.sign_in.borrow().as_ref().is_some_and(|s| s.ticket.is_none())
+    }
     fn unload(&mut self) {
         self.content = Content::Empty;
+        self.unpacking = None;
+        self.packed = self.packed.take().or(self.giving.take()); // its page never came
         self.shared.downloads.set(0); // they ended with the page, which may not have said so
         self.shared.asking.take().iter().for_each(|over| over.set(true));
         self.pop_up = None;
@@ -518,6 +545,8 @@ struct App {
     ending: Option<Instant>,
     /// The window is gone.
     gone: bool,
+    /// Drakonyx is closing, and these tabs haven't told yet what their pages stored.
+    gathering: Option<Vec<u32>>,
     /// The download whose question is open, and those that wait for theirs.
     saving: Option<web::Save>,
     saves: std::collections::VecDeque<web::Save>,
@@ -814,6 +843,9 @@ pub fn run() -> Result<()> {
         guard.refused.borrow_mut().clone_from(&state.refused);
         let maximized = state.maximized;
         let cookies = signin::load(&dir);
+        let mut stored = signin::load_tabs(&dir);
+        if state.clear_on_exit || state.clear_pending { stored.clear() }
+        stored.retain(|s| detour::site_of(&s.1).is_none_or(|s| !state.forget_pending.contains_key(&s)));
         let update = update::status(&dir);
         let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies.into_iter().filter(|c| !forget::takes(&state.forget_pending, c)).collect() };
         let mut app = App {
@@ -821,7 +853,7 @@ pub fn run() -> Result<()> {
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             by_key: false, env: None, env_pending: false, engine_tries: 0, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], held_back: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
-            cpu: None, ending: None, gone: false, saving: None, saves: Default::default(), no_folder: false, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, objecting: None, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
+            cpu: None, ending: None, gone: false, gathering: None, saving: None, saves: Default::default(), no_folder: false, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, objecting: None, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
         };
         app.apply_font();
         app.apply_vpn();
@@ -829,8 +861,10 @@ pub fn run() -> Result<()> {
         // Restored tabs cost nothing until they are opened.
         let restore = app.state.restore_tabs;
         extensions::complete(&app.dir, &mut app.state.extensions);
-        for p in std::mem::take(&mut app.state.tabs).into_iter().filter(|p| restore || p.pinned) {
+        for (n, p) in std::mem::take(&mut app.state.tabs).into_iter().enumerate().filter(|(_, p)| restore || p.pinned) {
+            let packed = stored.iter().position(|s| s.0 == n && s.1 == p.url).map(|i| stored.remove(i).2);
             let at = app.add_tab(p.url, p.title, false);
+            app.tabs[at].packed = packed;
             (app.tabs[at].group, app.tabs[at].workspace, app.tabs[at].pinned) = (p.group, p.workspace, p.pinned);
         }
         // A group whose tabs weren't kept is over.
@@ -845,7 +879,12 @@ pub fn run() -> Result<()> {
         }
         for u in urls {
             show = app.tabs.len();
+            // After an update, tabs that aren't restored come back as links.
+            // With the same address twice, it isn't known which is whose.
+            let twice = stored.iter().filter(|s| s.1 == u).count() > 1;
+            let packed = stored.iter().position(|s| !restore && !twice && s.1 == u).map(|i| stored.remove(i).2);
             app.add_tab(u, String::new(), false);
+            app.tabs[show].packed = packed;
         }
         if app.tabs.is_empty() {
             app.add_tab(String::new(), String::new(), false);
@@ -1014,6 +1053,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_UPDATE => post(Ev::Update),
         WM_ADDONS => post(Ev::Addons),
         WM_TIMER if wp.0 == dust::TIMER => dust::frame(hwnd),
+        WM_TIMER if wp.0 == GATHER => {
+            let _ = KillTimer(Some(hwnd), GATHER);
+            post(Ev::Gathered);
+        }
         WM_TIMER if wp.0 == PARTING => {
             let _ = KillTimer(Some(hwnd), PARTING);
             post(Ev::Overdue);
@@ -1060,9 +1103,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // The engine still has what keeps the user signed in. Windows waits a few seconds.
             let found = Rc::new(RefCell::new(None));
             let to = found.clone();
+            let stored = Rc::new(RefCell::new(vec![]));
+            let pages = APP.with(|a| a.try_borrow().ok().and_then(|a| {
+                let a = a.as_ref()?;
+                a.any_page()?;
+                Some(a.to_gather().map(|(id, l)| { let to = stored.clone(); l.stored(move |p| to.borrow_mut().push((id, p))); }).count())
+            })).unwrap_or(0);
             let asked = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref()?.any_page().map(|l| signin::collect(l, move |c| *to.borrow_mut() = Some(c)))).is_some());
             let start = Instant::now();
-            while asked && found.borrow().is_none() && start.elapsed().as_millis() < 1500 {
+            while (asked && found.borrow().is_none() || stored.borrow().len() < pages) && start.elapsed().as_millis() < 1500 {
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     DispatchMessageW(&m);
@@ -1070,7 +1119,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 std::thread::sleep(Duration::from_millis(10));
             }
             let found = found.take().unwrap_or_default();
-            APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(a) = a.as_mut() { a.end_of_session(); a.forget_later(lp); a.save_signin(found); a.save(); a.history.save(&a.dir); } });
+            APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(a) = a.as_mut() {
+                a.end_of_session();
+                for (id, p) in stored.take() { a.with(id, |t| t.note_stored(p)) }
+                a.forget_later(lp);
+                a.save_signin(found);
+                a.save();
+                a.save_tab_storage();
+                a.history.save(&a.dir);
+            } });
         }
         WM_INITMENUPOPUP => menu_opens(hwnd, wp.0 as isize),
         // A menu is open, and there is nothing else to do.
@@ -1345,6 +1402,8 @@ impl App {
             Ev::Forgotten(n, ok) => return self.forgotten(n, ok),
             Ev::ForgetLate => return self.forget_late(),
             // The page is only blank so that it can't store anything. The tab keeps its address for next time.
+            // Nothing may ask or open while Drakonyx closes. `Ev::Url` still counts: what a page stored goes with its address.
+            Ev::OpenTab { .. } | Ev::HandOver { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Notify(..) | Ev::Tell(..) if self.gathering.is_some() => return,
             Ev::OpenTab { .. } | Ev::HandOver { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Url(..) | Ev::Title(..) | Ev::Visited { .. } if self.ending.is_some() || self.quitting => return,
             Ev::Loading(id, false) if self.ending.is_some() => return self.emptied(id),
             Ev::Cmd(c) => self.command(c),
@@ -1399,6 +1458,7 @@ impl App {
                 let packed = t.packed.take().filter(|p| t.pop_up.is_none() && !t.shared.ready.get() && address::origin(&t.url).as_ref() == Some(&p.origin));
                 if let (Some(p), Content::Live(l)) = (packed, &t.content) {
                     if signin::unpack(l, id, &p).is_ok() {
+                        t.giving = Some(p);
                         return; // `Ev::Unpacked` continues
                     }
                 }
@@ -1434,6 +1494,14 @@ impl App {
             Ev::Update => while let Ok(s) = self.updates.1.try_recv() { self.update = s; },
             Ev::Addons => self.addons_news(),
             Ev::Kept(n, cookies) => return self.kept(n, cookies),
+            Ev::Stored(id, packed) => return self.stored(id, packed),
+            Ev::Given(id) => return self.with(id, |t| {
+                if t.live().is_some_and(|l| address::origin(&l.source()) == t.giving.as_ref().map(|g| g.origin.clone())) { t.stop_giving() }
+            }),
+            Ev::Gathered => {
+                if self.gathering.as_mut().is_some_and(|g| !std::mem::take(g).is_empty()) { self.close_now() }
+                return;
+            }
             Ev::Overdue => return if let Some(n) = self.parting.first().map(|p| p.1) {
                 self.kept(n, vec![]);
                 if !self.parting.is_empty() {
@@ -1445,10 +1513,8 @@ impl App {
             },
             Ev::Loading(id, on) => {
                 // Only for the first page: later the site may have emptied its storage on purpose.
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id).filter(|_| !on) {
-                    if let (Some(script), Some(l)) = (t.unpacking.take(), t.live()) {
-                        unsafe { let _ = l.view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(script)); }
-                    }
+                if let Some(l) = self.tabs.iter().find(|t| t.id == id && !on && t.giving.is_some()).and_then(Tab::live) {
+                    l.stored(move |a| if a.is_some() { post(Ev::Given(id)) }); // not from an error, or the blank page a tab begins with
                 }
                 if !on {
                     self.note_frames(id);
@@ -1669,7 +1735,7 @@ impl App {
                         l.suspend(id);
                         t.scroll = scroll;
                         t.resting = Some((past, future));
-                        t.packed = packed.filter(|_| !t.private);
+                        t.note_stored(packed);
                     }
                 });
             }
@@ -1858,7 +1924,7 @@ impl App {
                 }
                 self.held.drain(..).for_each(|id| post(Ev::Ready(id)));
             }
-            Ev::Close if self.ending.is_some() || self.quitting || self.leaving && !self.parting.is_empty() => return,
+            Ev::Close if self.gathering.is_some() || self.ending.is_some() || self.quitting || self.leaving && !self.parting.is_empty() => return,
             Ev::Close if self.ask_before_exit() => return,
             Ev::Close if !self.leaving && !self.updating && self.downloading()
                 && !dialog::confirm(self.hwnd, "Close Drakonyx", "Downloads that haven't finished will stop.\n\nClose Drakonyx now?") => self.objecting = None,
@@ -1866,19 +1932,26 @@ impl App {
                 update::stop();
                 self.stop_adding();
                 self.close_popup();
-                if self.clear_before_exit() {
-                    return; // `Ev::Cleared` continues
+                if self.gather_before_exit() {
+                    return; // `Ev::Stored` continues
                 }
-                if self.forget_before_exit() {
-                    return; // `Ev::Forgotten` continues
-                }
-                if self.keep_before_exit() {
-                    return; // `Ev::Kept` continues
-                }
-                return self.finish(false);
+                return self.close_now();
             }
         }
         self.refresh();
+    }
+
+    fn close_now(&mut self) {
+        if self.clear_before_exit() {
+            return; // `Ev::Cleared` continues
+        }
+        if self.forget_before_exit() {
+            return; // `Ev::Forgotten` continues
+        }
+        if self.keep_before_exit() {
+            return; // `Ev::Kept` continues
+        }
+        self.finish(false);
     }
 
     /// Saves everything and closes the window. `cleared` if the site data was deleted just now.
@@ -1906,6 +1979,9 @@ impl App {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if self.leaving {
+                    self.save_tab_storage();
                 }
                 self.tabs.iter_mut().for_each(Tab::unload);
                 self.fetching.clear();
@@ -2177,7 +2253,7 @@ impl App {
         self.next_id += 1;
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
-            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), heard: None, claimed: None, opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
+            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, giving: None, past: vec![], future: vec![], left_at: Instant::now(), heard: None, claimed: None, opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
             been: BTreeSet::new(), pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
             group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, canvas: None, reading: false, popped: false, new_tab,
         });
@@ -2801,7 +2877,7 @@ impl App {
                 l.place(r, scale);
                 t.asleep = false;
                 // From now on, the page may change what it stores.
-                if t.shared.ready.get() {
+                if t.shared.ready.get() && self.gathering.is_none() {
                     t.packed = None;
                 }
             }
@@ -3100,8 +3176,15 @@ impl App {
             self.history.save(&self.dir);
             self.list_version += 1;
             self.cookies.clear();
-            signin::forget(&self.dir);
-            self.tabs.iter_mut().for_each(|t| t.packed = None);
+            signin::forget_all(&self.dir);
+            for t in self.tabs.iter_mut().filter(|t| !t.private) {
+                t.packed = None;
+                t.stop_giving();
+                if let Some(l) = t.live() {
+                    l.empty_storage();
+                    t.asleep = false;
+                }
+            }
             let n = self.sweep + 1;
             // Private tabs keep their data apart, so any ordinary page will do.
             match self.tabs.iter().filter(|t| !t.private).find_map(Tab::live) {
@@ -3341,9 +3424,8 @@ impl App {
                 self.state.maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             }
         }
-        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && !t.shared.sign_in.borrow().as_ref().is_some_and(|s| s.ticket.is_none());
-        self.state.active = self.tabs[..self.active].iter().filter(keep).count();
-        self.state.tabs = self.tabs.iter().filter(keep).map(|t| {
+        self.state.active = self.tabs[..self.active].iter().filter(|t| t.lasts()).count();
+        self.state.tabs = self.tabs.iter().filter(|t| t.lasts()).map(|t| {
             // A new tab comes back as one, whatever page those have by then.
             let (title, url) = if t.is_new() { Default::default() } else { (t.title.clone(), t.lasting_url().into()) };
             Page { title, url, group: t.group, workspace: t.workspace, pinned: t.pinned }
@@ -3888,7 +3970,7 @@ mod tests {
 
     #[test]
     fn timers_have_their_own_numbers() {
-        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE, MENU_TIMER];
+        let mut all = [1, dust::TIMER, PARTING, GATHER, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE, MENU_TIMER];
         all.sort();
         assert!(all.windows(2).all(|t| t[0] != t[1]), "{all:?}");
     }

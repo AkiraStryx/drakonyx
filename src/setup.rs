@@ -66,7 +66,7 @@ fn delete_browsing_data(dir: &Path) -> io::Result<()> {
     let own = |name: &str| {
         let database = |n: &str| ["", "-journal", "-wal", "-shm"].iter().any(|end| n.ends_with(&format!("-history.tmp{end}")) || n.ends_with(&format!("-icons.tmp{end}")));
         ["state", "history", "icons"].iter().any(|n| name == format!("{n}.json") || name == format!("{n}.tmp"))
-            || ["signin", "logins"].iter().any(|n| name == format!("{n}.dat") || name == format!("{n}.tmp")) || name.starts_with("state.damaged") && name.ends_with(".json") || database(name)
+            || ["signin", "signin-tabs", "logins"].iter().any(|n| name == format!("{n}.dat") || name == format!("{n}.tmp")) || name.starts_with("state.damaged") && name.ends_with(".json") || database(name)
     };
     let mut result = Ok(());
     // The web engine takes a moment to let go of its files after the window closes.
@@ -220,7 +220,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ember-data-{}", std::process::id()));
         fs::create_dir_all(dir.join("profile/x")).unwrap();
         fs::create_dir_all(dir.join("extensions/x")).unwrap();
-        for f in ["signin.dat", "logins.dat", "logins.tmp", "state.json", "history.json", "state.damaged.json", "import-history.tmp-wal", "my thesis.txt"] {
+        for f in ["signin.dat", "signin-tabs.dat", "logins.dat", "logins.tmp", "state.json", "history.json", "state.damaged.json", "import-history.tmp-wal", "my thesis.txt"] {
             fs::write(dir.join(f), "x").unwrap();
         }
         delete_browsing_data(&dir).unwrap();

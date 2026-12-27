@@ -11,6 +11,9 @@ use webview2_com::{AddScriptToExecuteOnDocumentCreatedCompletedHandler, Microsof
 use windows::core::{Interface, HSTRING};
 
 const FILE: &str = "signin.dat";
+const TABS: &str = "signin-tabs.dat";
+/// Many times what sites need for this, and little enough to write while Windows shuts down.
+const MOST: usize = 16 << 20;
 
 /// Asks for the cookies that go with the engine. The page itself does nothing more.
 pub fn collect(l: &Live, done: impl Fn(Vec<Value>) + 'static) {
@@ -79,11 +82,36 @@ pub fn load(dir: &Path) -> Vec<Value> {
     found
 }
 
-pub fn forget(dir: &Path) {
+fn forget(dir: &Path) {
     let _ = fs::remove_file(dir.join(FILE));
 }
 
+/// Deletes all that was kept.
+pub fn forget_all(dir: &Path) {
+    forget(dir);
+    let _ = fs::remove_file(dir.join(TABS));
+}
+
+/// Keeps what pages stored for as long as their tab is open, with the place and address of the tab. Encrypted like the cookies.
+pub fn save_tabs<'a>(dir: &Path, tabs: impl Iterator<Item = (usize, &'a str, &'a Packed)>) {
+    let mut room = MOST;
+    let all: Vec<Value> = tabs.filter(|(_, url, p)| address::origin(url).as_ref() == Some(&p.origin)).map(|(n, url, p)| json!([n, url, p.origin, p.items]))
+        .filter(|v| { let size = v.to_string().len(); let fits = size <= room; if fits { room -= size } fits }).collect();
+    let sealed = if all.is_empty() { None } else { serde_json::to_vec(&all).ok().and_then(|j| nord::protect(&j)) };
+    if !sealed.is_some_and(|s| fs::write(dir.join(TABS), s).is_ok()) {
+        let _ = fs::remove_file(dir.join(TABS));
+    }
+}
+
+/// What `save_tabs` kept. Only used once, too.
+pub fn load_tabs(dir: &Path) -> Vec<(usize, String, Packed)> {
+    let found: Vec<(usize, String, String, Value)> = fs::read(dir.join(TABS)).ok().and_then(|s| nord::unprotect(&s)).and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default();
+    let _ = fs::remove_file(dir.join(TABS));
+    found.into_iter().filter_map(|(n, url, origin, items)| pack(&url, items).filter(|p| p.origin == origin).map(|p| (n, url, p))).collect()
+}
+
 /// What a page stored for as long as its tab is open, and whose it is.
+#[derive(Clone)]
 pub struct Packed { pub origin: String, pub items: Value }
 
 /// Fills the storage of the next page before that page can look. `Ev::Unpacked` answers.
@@ -96,6 +124,15 @@ pub fn unpack(l: &Live, id: u32, p: &Packed) -> windows::core::Result<()> {
             Ok(())
         })))
     }
+}
+
+/// What a page says it stored, or None if there is no answer: it is just falling asleep, or an error is shown in its place.
+pub type Answer = Option<Option<Packed>>;
+
+/// `source` is where the engine says the page is. What the page says about that is only believed if it's the same.
+pub fn answer(source: &str, claimed: &Value, items: Value) -> Answer {
+    let origin = address::origin(source)?;
+    (claimed.as_str()?.trim_end_matches('/') == origin).then(|| pack(source, items))
 }
 
 /// Only http(s) pages have an origin of their own to give things back to.
@@ -134,7 +171,35 @@ mod tests {
     }
 
     #[test]
+    fn what_tabs_stored_is_encrypted_and_used_once() {
+        let dir = std::env::temp_dir().join(format!("ember-signin-tabs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = pack("https://a.test/x", json!({ "token": "very-secret" })).unwrap();
+        // The second tab has moved to another site, which must not get it.
+        save_tabs(&dir, [(0, "https://a.test/y", &p), (1, "https://b.test/", &p)].into_iter());
+        let raw = fs::read(dir.join(TABS)).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"very-secret"));
+        let back = load_tabs(&dir);
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0, back[0].1.as_str(), back[0].2.origin.as_str()), (0, "https://a.test/y", "https://a.test"));
+        assert_eq!(back[0].2.items["token"], "very-secret");
+        assert!(load_tabs(&dir).is_empty());
+        let big = pack("https://a.test/", json!({ "a": "x".repeat(MOST) })).unwrap();
+        save_tabs(&dir, [(0, "https://a.test/", &big), (1, "https://a.test/", &p)].into_iter());
+        assert_eq!(load_tabs(&dir).iter().map(|t| t.0).collect::<Vec<_>>(), [1]);
+        save_tabs(&dir, [(0, "https://a.test/", &p)].into_iter());
+        save_tabs(&dir, [].into_iter());
+        assert!(!dir.join(TABS).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn storage_belongs_to_a_site() {
+        assert!(answer("https://a.test/x", &Value::Null, Value::Null).is_none());
+        assert!(answer("https://a.test/x", &json!("null"), json!({})).is_none());
+        assert!(answer("https://a.test/x", &json!("https://b.test"), json!({ "a": "1" })).is_none());
+        assert!(answer("https://a.test/x", &json!("https://a.test"), json!({})).is_some_and(|p| p.is_none()));
+        assert!(answer("https://a.test:8443/x", &json!("https://a.test:8443"), json!({ "a": "1" })).is_some_and(|p| p.is_some()));
         assert!(pack("about:blank", json!({ "a": "1" })).is_none());
         assert!(pack("https://a.test/x", json!({})).is_none());
         assert_eq!(pack("https://a.test/x", json!({ "a": "1" })).unwrap().origin, "https://a.test");

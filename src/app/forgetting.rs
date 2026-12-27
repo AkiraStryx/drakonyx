@@ -114,7 +114,9 @@ impl App {
         self.history.changed |= self.history.pages.len() < before;
         self.closed.retain(|p| of(&p.url).is_none());
         self.cookies.retain(|c| !forget::takes(&self.state.forget_pending, c));
-        for t in &self.tabs {
+        for t in &mut self.tabs {
+            t.packed.take_if(|p| of(&p.origin).is_some());
+            t.giving.take_if(|p| of(&p.origin).is_some());
             t.shared.passed.borrow_mut().take_if(|u| of(u).is_some()); // not into the history after all
         }
         self.changed = true;

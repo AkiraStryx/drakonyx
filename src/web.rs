@@ -1694,6 +1694,28 @@ impl Live {
         }
     }
 
+    /// Empties what the page stored for as long as its tab is open, which the engine leaves when it deletes the rest.
+    pub fn empty_storage(&self) {
+        if let Ok(v) = self.view.cast::<ICoreWebView2_3>() {
+            unsafe { let _ = v.Resume(); }
+        }
+        run(&self.view, "try{sessionStorage.clear()}catch{}");
+    }
+
+    /// Asks the page what it stored for as long as its tab is open.
+    pub fn stored(&self, done: impl Fn(crate::signin::Answer) + 'static) {
+        const JS: &str = "(()=>{let o={};try{const s={...sessionStorage};if(JSON.stringify(s).length<2e6)o=s}catch{}return[o,location.origin]})()";
+        let view = self.view.clone();
+        unsafe {
+            let _ = self.view.ExecuteScript(&HSTRING::from(JS), &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
+                let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+                let items = answer.get_mut(0).map(serde_json::Value::take).unwrap_or_default();
+                done(crate::signin::answer(&string(|p| view.Source(p)), &answer[1], items));
+                Ok(())
+            })));
+        }
+    }
+
     /// Notes where the user was (scroll position and history), then posts `Ev::Sleep`. The engine pauses what
     /// a page plays when it sleeps, and leaves it so: what was playing goes on after it, such as a muted video.
     pub fn prepare_sleep(&self, id: u32) {
@@ -1713,7 +1735,7 @@ impl Live {
                     let on = answer[4] == true;
                     let scroll = answer[0].as_i64().unwrap_or(0);
                     let stored = answer.get_mut(1).map(serde_json::Value::take).unwrap_or_default();
-                    let packed = RefCell::new(crate::signin::pack(answer[2].as_str().unwrap_or_default(), stored));
+                    let packed = RefCell::new(crate::signin::answer(&string(|p| view.Source(p)), &answer[2], stored));
                     view.CallDevToolsProtocolMethod(&HSTRING::from("Page.getNavigationHistory"), &HSTRING::from("{}"),
                         &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
                             let (past, future) = parse_history(&json);

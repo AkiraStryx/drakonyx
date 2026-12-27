@@ -644,7 +644,7 @@ impl App {
 
     /// Asks where a download goes, unless the user doesn't want that. Cancelling stops the download.
     pub(super) fn save_where(&mut self, s: web::Save) {
-        if self.gone || self.quitting || self.leaving || self.ending.is_some() {
+        if self.gone || self.gathering.is_some() || self.quitting || self.leaving || self.ending.is_some() {
             return; // dropped, which cancels it
         }
         if !self.state.ask_where {
@@ -782,6 +782,51 @@ impl App {
         }
         let n = self.fetching.iter().position(|f| !f.2)?;
         Some(Content::Live(self.fetching.remove(n).0))
+    }
+
+    /// Asks the open pages what they stored for their tab, which some sites need to keep the user signed in.
+    /// Returns whether to wait for `Ev::Stored`, or `Ev::Gathered` if a page doesn't answer.
+    pub(super) fn gather_before_exit(&mut self) -> bool {
+        if !self.stays_signed_in() || self.leaving {
+            return false;
+        }
+        let ids: Vec<u32> = self.to_gather().map(|(id, l)| { l.stored(move |p| post(Ev::Stored(id, p))); id }).collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.gathering = Some(ids);
+        self.offer = None;
+        self.save();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            SetTimer(Some(self.hwnd), GATHER, 1000, None);
+        }
+        true
+    }
+
+    /// Those that sleep were asked when they went to sleep.
+    pub(super) fn to_gather(&self) -> impl Iterator<Item = (u32, &Live)> {
+        self.tabs.iter().filter(|t| t.lasts() && !t.asleep && t.shared.ready.get()).filter_map(|t| Some((t.id, t.live()?)))
+    }
+
+    pub(super) fn stored(&mut self, id: u32, packed: signin::Answer) {
+        if self.gathering.as_ref().is_none_or(|g| !g.contains(&id)) {
+            return; // too late
+        }
+        self.with(id, |t| t.note_stored(packed));
+        let left = self.gathering.as_mut().unwrap();
+        left.retain(|i| *i != id);
+        if left.is_empty() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), GATHER); }
+            self.close_now();
+        }
+    }
+
+    /// After `save`, which decides on the place of each tab.
+    pub(super) fn save_tab_storage(&self) {
+        if self.stays_signed_in() {
+            signin::save_tabs(&self.dir, self.tabs.iter().filter(|t| t.lasts()).enumerate().filter_map(|(n, t)| Some((n, t.lasting_url(), t.packed.as_ref()?))));
+        }
     }
 
     /// Returns whether to wait for `Ev::Kept` before closing.
