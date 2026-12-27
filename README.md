@@ -178,6 +178,17 @@ Settings, open tabs, bookmarks, history, site permissions, cookies, cached files
 | Ctrl+F, Ctrl+P, Ctrl+J | Find, print, downloads |
 | F11, F12 | Full screen, developer tools |
 
+## Code signing policy
+
+Drakonyx is applying to the SignPath Foundation for code signing. **Releases are not signed yet**, so Windows may warn about an unknown publisher. If the project is accepted, this will apply to signed releases:
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Authors and reviewers: [AkiraStryx](https://github.com/AkiraStryx)
+- Approvers: [AkiraStryx](https://github.com/AkiraStryx)
+
+Signed files will be built by GitHub Actions from the source in this repository, and every release will be approved by hand. See the [privacy policy](PRIVACY.md).
+
 ## Licences
 
 `assets/scriptlets.json` is generated from [uBlock Origin](https://github.com/gorhill/uBlock) 1.78.2 (GPL-3.0) and is built into the browser. So Drakonyx is under the [GNU GPL, version 3](LICENSE). The libraries in it keep their own licences, listed in [THIRD-PARTY.txt](THIRD-PARTY.txt); `python tools/make-notices.py` writes that file again. Drakonyx uses Microsoft's WebView2, whose SmartScreen check sends data to Microsoft.
