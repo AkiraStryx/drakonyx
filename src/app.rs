@@ -29,6 +29,7 @@ const WM_ADDONS: u32 = WM_APP + 50;
 const PARTING: usize = 77;
 /// When some pages may have loaded for long enough to be white behind.
 const SETTLE: usize = 81;
+const MENU_TIMER: usize = 82;
 /// How long the HTTPS form of an address gets before Drakonyx asks about HTTP.
 const HTTPS_WAIT: u64 = 12;
 const TICK: Duration = Duration::from_secs(5);
@@ -513,8 +514,9 @@ struct App {
 thread_local! {
     /// Belong to the menu that is showing.
     static MENU_PICTURES: RefCell<Vec<HBITMAP>> = const { RefCell::new(vec![]) };
-    /// The menus on the screen that were drawn completely: each one's window, and the menu in it.
-    static MENUS_DRAWN: RefCell<Vec<(HWND, isize)>> = const { RefCell::new(vec![]) };
+    static MENU_OPENED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The menus on the screen: each one's window, the menu in it, when it was first seen, and how often it was drawn since.
+    static MENUS_DRAWN: RefCell<Vec<(HWND, isize, Instant, usize)>> = const { RefCell::new(vec![]) };
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
     static WAKING: Cell<bool> = const { Cell::new(false) };
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -952,6 +954,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 _ => {}
             }
         }
+        WM_TIMER if wp.0 == MENU_TIMER => {
+            draw_menus();
+            if MENU_OPENED.get().is_none_or(|t| t.elapsed().as_millis() > 1000) {
+                let _ = KillTimer(Some(hwnd), MENU_TIMER);
+            }
+        }
         WM_TIMER => post(Ev::Tick),
         WM_SIZE => {
             post(Ev::Plugins(News::Close(0)));
@@ -976,8 +984,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let found = found.take().unwrap_or_default();
             APP.with(|a| if let Ok(mut a) = a.try_borrow_mut() { if let Some(a) = a.as_mut() { a.end_of_session(); a.forget_later(lp); a.save_signin(found); a.save(); a.history.save(&a.dir); } });
         }
+        WM_INITMENUPOPUP => menu_opens(hwnd, wp.0 as isize),
         // A menu is open, and there is nothing else to do.
-        WM_ENTERIDLE if wp.0 == MSGF_MENU as usize => draw_menu(HWND(lp.0 as _)),
+        WM_ENTERIDLE if wp.0 == MSGF_MENU as usize => draw_menus(),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1187,17 +1196,48 @@ fn windows_dark() -> bool {
     light == 0
 }
 
-/// Draws a menu that has just opened. Windows at times leaves one white, apart from the items the mouse has been over.
-unsafe fn draw_menu(w: HWND) {
+/// Milliseconds after a menu appears when it is drawn. More than once, as Windows may still be fading it in.
+const MENU_DRAWINGS: [u128; 5] = [0, 60, 150, 300, 500];
+
+/// Draws the menus that have just opened. Windows at times leaves them white, apart from the items the mouse has been
+/// over: above all submenus, which it fades in as a picture without ever drawing the window itself.
+unsafe fn draw_menus() {
     const MN_GETHMENU: u32 = 0x1e1;
-    let menu = SendMessageW(w, MN_GETHMENU, None, None).0;
-    let new = MENUS_DRAWN.with_borrow_mut(|m| {
-        m.retain(|m| IsWindowVisible(m.0).as_bool() && (m.0 != w || m.1 == menu));
-        !m.contains(&(w, menu)) && { m.push((w, menu)); true }
+    unsafe extern "system" fn found(w: HWND, all: LPARAM) -> windows::core::BOOL {
+        let mut name = [0u16; 8];
+        let n = GetClassNameW(w, &mut name) as usize;
+        if String::from_utf16_lossy(&name[..n]) == "#32768" && IsWindowVisible(w).as_bool() {
+            (*(all.0 as *mut Vec<HWND>)).push(w);
+        }
+        true.into()
+    }
+    let mut open: Vec<HWND> = vec![];
+    let _ = EnumThreadWindows(Threading::GetCurrentThreadId(), Some(found), LPARAM(&mut open as *mut _ as isize));
+    let open: Vec<(HWND, isize)> = open.into_iter().map(|w| (w, SendMessageW(w, MN_GETHMENU, None, None).0)).collect();
+    let due: Vec<HWND> = MENUS_DRAWN.with_borrow_mut(|m| {
+        m.retain(|m| open.contains(&(m.0, m.1)));
+        for &(w, menu) in &open {
+            if !m.iter().any(|m| (m.0, m.1) == (w, menu)) {
+                m.push((w, menu, Instant::now(), 0));
+            }
+        }
+        m.iter_mut().filter(|m| MENU_DRAWINGS.get(m.3).is_some_and(|t| m.2.elapsed().as_millis() >= *t)).map(|m| { m.3 += 1; m.0 }).collect()
     });
-    if new {
+    for w in due {
+        // While it is faded in, what is drawn in the window isn't shown.
+        let style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED.0 as isize != 0 {
+            SetWindowLongPtrW(w, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        }
         let _ = RedrawWindow(Some(w), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
     }
+}
+
+/// A menu or submenu is about to open. For a moment, its drawing is looked after.
+unsafe fn menu_opens(hwnd: HWND, menu: isize) {
+    MENUS_DRAWN.with_borrow_mut(|m| m.retain(|m| m.1 != menu)); // the same one can open again, in the same window
+    MENU_OPENED.set(Some(Instant::now()));
+    SetTimer(Some(hwnd), MENU_TIMER, 10, None);
 }
 
 /// Dark pop-up menus. Windows has no documented switch for this, so do nothing if it is missing.
@@ -2852,9 +2892,10 @@ impl App {
     unsafe fn track_menu(&self, menu: HMENU, mut at: POINT, align: TRACK_POPUP_MENU_FLAGS) -> usize {
         let _ = ClientToScreen(self.hwnd, &mut at);
         let _ = SetForegroundWindow(self.hwnd); // or Windows may dismiss the menu at once
-        // Not faded in: see `draw_menu`.
+        // Not faded in: see `draw_menus`.
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NOANIMATION | align, at.x, at.y, None, self.hwnd, None);
         MENUS_DRAWN.take();
+        let _ = KillTimer(Some(self.hwnd), MENU_TIMER);
         let _ = DestroyMenu(menu);
         for b in MENU_PICTURES.take() {
             let _ = DeleteObject(b.into());
@@ -3464,47 +3505,64 @@ mod tests {
     /// Shows a menu, so it is only run where nobody sees it: `cargo test -- --ignored menus_are_drawn`, on a desktop of its own.
     #[test]
     #[ignore]
-    fn menus_are_drawn_once_when_they_open() {
+    fn menus_and_submenus_are_drawn_when_they_open() {
         use std::cell::Cell;
-        thread_local!(static DRAWN: Cell<(u32, u32)> = const { Cell::new((0, 0)) });
+        // Each menu's window, how often it was drawn, and how often of those it was still being faded in.
+        thread_local!(static DRAWN: RefCell<Vec<(isize, u32, u32)>> = const { RefCell::new(vec![]) }; static STEP: Cell<u32> = const { Cell::new(0) });
         // Sees what is sent, not what is fetched from the queue: only a drawing that doesn't wait for its turn.
         unsafe extern "system" fn sent(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let m = &*(lp.0 as *const CWPSTRUCT);
             let mut name = [0u16; 16];
             let n = GetClassNameW(m.hwnd, &mut name) as usize;
-            if code >= 0 && String::from_utf16_lossy(&name[..n]) == "#32768" && m.message == WM_PAINT {
-                DRAWN.set((DRAWN.get().0 + 1, DRAWN.get().1));
+            if code >= 0 && String::from_utf16_lossy(&name[..n]) == "#32768" && matches!(m.message, WM_CREATE | WM_PAINT) {
+                let faded = GetWindowLongPtrW(m.hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize != 0;
+                DRAWN.with_borrow_mut(|d| match (m.message, d.iter().rposition(|d| d.0 == m.hwnd.0 as isize)) {
+                    (WM_PAINT, Some(i)) => { d[i].1 += 1; d[i].2 += faded as u32; }
+                    (WM_PAINT, None) => d.push((m.hwnd.0 as isize, 1, faded as u32)),
+                    _ => d.push((m.hwnd.0 as isize, 0, 0)),
+                });
             }
             CallNextHookEx(None, code, wp, lp)
         }
         unsafe extern "system" fn step(h: HWND, _: u32, id: usize, _: u32) {
-            let n = DRAWN.get();
-            DRAWN.set((n.0, n.1 + 1));
-            match n.1 {
-                0..=5 => { let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0)); } // goes idle again and again
-                _ => { let _ = KillTimer(Some(h), id); let _ = EndMenu(); }
+            STEP.set(STEP.get() + 1);
+            // Points at the third item and opens its submenu, as the mouse does.
+            if matches!(STEP.get(), 4 | 22) {
+                let menu = HWND(DRAWN.with_borrow(|d| d[0].0) as _);
+                SendMessageW(menu, 0x1e5, Some(WPARAM(2)), None);
+                SendMessageW(menu, 0x1e3, None, None);
             }
+            // Points at another item and closes it again.
+            if STEP.get() == 20 {
+                let menu = HWND(DRAWN.with_borrow(|d| d[0].0) as _);
+                SendMessageW(menu, 0x1e4, None, None);
+                SendMessageW(menu, 0x1e5, Some(WPARAM(0)), None);
+            }
+            if STEP.get() == 40 { let _ = KillTimer(Some(h), id); let _ = EndMenu(); }
         }
         unsafe {
             let class = WNDCLASSW { lpfnWndProc: Some(window_proc), lpszClassName: w!("MenuTest"), ..Default::default() };
             RegisterClassW(&class);
             let h = CreateWindowExW(Default::default(), w!("MenuTest"), PCWSTR::null(), WS_POPUP | WS_VISIBLE, 0, 0, 300, 300, None, None, None, None).unwrap();
             let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(sent), None, Threading::GetCurrentThreadId()).unwrap();
-            for round in 1..=3 {
-                DRAWN.set((0, 0));
-                let menu = CreatePopupMenu().unwrap();
-                for i in 1..=20 {
-                    let _ = AppendMenuW(menu, if i % 5 == 0 { MF_SEPARATOR } else { MF_STRING }, i, w!("Item"));
+            for round in 1..=2 {
+                DRAWN.take();
+                STEP.set(0);
+                let (menu, sub) = (CreatePopupMenu().unwrap(), CreatePopupMenu().unwrap());
+                for i in 1..=4 { let _ = AppendMenuW(sub, MF_STRING, 100 + i, w!("Sub item")); }
+                for i in 1..=6 {
+                    let _ = if i == 3 { AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("More")) } else { AppendMenuW(menu, MF_STRING, i, w!("Item")) };
                 }
                 SetTimer(Some(h), 77, 40, Some(step));
                 let _ = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NOANIMATION, 10, 10, None, h, None);
                 MENUS_DRAWN.take();
-                let _ = DestroyMenu(menu);
-                assert!(DRAWN.get().1 > 5, "the menu closed too early");
-                assert_eq!(DRAWN.get().0, 1, "round {round}");
+                let _ = (KillTimer(Some(h), MENU_TIMER), DestroyMenu(menu));
+                let drawn = DRAWN.take();
+                println!("round {round}: {drawn:?}");
+                assert_eq!(drawn.len(), 3, "the menu, and its submenu twice");
+                assert!(drawn.iter().all(|d| d.1 as usize >= MENU_DRAWINGS.len() && d.1 <= 12 && d.2 == 0), "{drawn:?}");
             }
-            let _ = UnhookWindowsHookEx(hook);
-            let _ = DestroyWindow(h);
+            let _ = (UnhookWindowsHookEx(hook), DestroyWindow(h));
         }
     }
 
@@ -3536,7 +3594,7 @@ mod tests {
 
     #[test]
     fn timers_have_their_own_numbers() {
-        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE];
+        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE, MENU_TIMER];
         all.sort();
         assert!(all.windows(2).all(|t| t[0] != t[1]), "{all:?}");
     }
