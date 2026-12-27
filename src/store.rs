@@ -211,7 +211,7 @@ pub fn data_dir() -> PathBuf {
 /// path, and moving everything while something still has a file open could cost the user their sign-ins.
 fn data_dir_in(local: &Path) -> PathBuf {
     let (new, old) = (local.join("Drakonyx"), local.join("Ember"));
-    // Passwords stay when someone deletes the rest, and a damaged file is set aside until the next one is written.
+    // Up to 0.13.0, passwords stayed when someone deleted the rest. A damaged file is set aside until the next one is written.
     let kept = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().any(|f| {
         f.file_name().to_str().is_some_and(|n| ["state.json", "logins.dat"].contains(&n) || n.starts_with("state.damaged"))
     });
