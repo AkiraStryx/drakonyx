@@ -67,9 +67,10 @@ The very first time, unless a link starts it, Ember opens with a welcome page (`
 Open an extension's page in the [Chrome Web Store](https://chromewebstore.google.com) or in [Opera add-ons](https://addons.opera.com) and press **Add to Ember** in the toolbar. Ember downloads it, checks its signature and shows what it may do before anything is added. The puzzle button has the menu of all extensions: switch them off, unpin them, open their options or remove them. **Settings > Extensions** has the same.
 
 - **Updates:** Ember looks once a day. A new version that wants to do more than before waits for your answer.
+- **Side panels** open beside the page: from the extension's button if its maker chose that, or with "Open side panel" in its menu.
 - **Not in private tabs:** extensions get nothing there, and nothing of the files on your PC.
 - **With the VPN on,** extensions that choose their own way to the internet are off.
-- **What no extension gets:** the developer tools' control over pages, managing other extensions, saving whole pages and the privacy settings. Side panels, new tab pages, Ember's bookmarks and signing in with a Google account don't work either. Ember says so before you add one that asks for them.
+- **What no extension gets:** the developer tools' control over pages, managing other extensions, saving whole pages and the privacy settings. New tab pages, Ember's bookmarks and signing in with a Google account don't work either. Ember says so before you add one that asks for them.
 - **Opera's files** are signed by their maker only, not by the store as well.
 
 An extension that may change all websites can see everything you do there, passwords included. Add only those whose makers you trust.

@@ -35,6 +35,9 @@ pub struct Ready {
     pub worker: bool,
     /// It gets the page in front only when the user clicks its button.
     pub asks_page: bool,
+    /// It may have a side panel, and the page in it unless the extension says otherwise.
+    pub side: bool,
+    pub panel: Option<String>,
     pub shortcuts: Vec<Shortcut>,
 }
 
@@ -48,11 +51,10 @@ fn shim() -> &'static str {
     JS.get_or_init(|| include_str!("plugin.js").lines().map(str::trim).filter(|l| !l.starts_with("//") && !l.starts_with("/**")).collect::<Vec<_>>().join("\n"))
 }
 
-/// For a page of the extension `id`: in a tab, or in a pop-up over the tab with the address `hint`.
-pub fn page_script(id: &str, popup: Option<&str>) -> String {
-    let role = if popup.is_some() { "popup" } else { "page" };
+/// For a page of the extension `id`. `role`: "page" in a tab, "side" in the side panel, or "popup" over the tab with the address `hint`.
+pub fn page_script(id: &str, role: &str, hint: &str) -> String {
     format!("if(location.origin==='chrome-extension://{id}'&&!window.emberShim){{Object.defineProperty(window,'emberShim',{{value:1}});{}\
-        ((w=>m=>w.postMessage(JSON.stringify(m)))(chrome.webview),'{role}',{})}}", shim(), Value::from(popup.unwrap_or_default()))
+        ((w=>m=>w.postMessage(JSON.stringify(m)))(chrome.webview),'{role}',{})}}", shim(), Value::from(hint))
 }
 
 /// For everything of Ember's that pages get: extensions have a right to be left alone.
@@ -96,7 +98,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
             return Err(bad());
         }
     }
-    let mut ready = Ready { worker: worker.is_some(), asks_page: asks_page(&new), shortcuts: shortcuts(&manifest, id), ..Default::default() };
+    let mut ready = Ready { worker: worker.is_some(), asks_page: asks_page(&new), side: panel(&new).0, panel: panel(&new).1, shortcuts: shortcuts(&manifest, id), ..Default::default() };
     if let Some((place, theirs)) = &worker {
         let place = folder.join(place);
         let old = fs::read_to_string(place.join(SHIM)).ok().and_then(|s| s.strip_prefix("//").map(|s| s.chars().take(32).collect::<String>()));
@@ -142,6 +144,12 @@ fn is_old(m: &Value) -> bool {
 
 fn asks_page(m: &Value) -> bool {
     list(m, "permissions").contains(&"activeTab") && !["permissions", "host_permissions"].iter().any(|l| list(m, l).iter().any(|p| everywhere(p)))
+}
+
+/// Whether it may have a side panel, and which page is in it from the start. Version 2 calls it a sidebar.
+fn panel(m: &Value) -> (bool, Option<String>) {
+    let path = m["side_panel"]["default_path"].as_str().or(m["sidebar_action"]["default_panel"].as_str()).filter(|p| !p.is_empty());
+    (path.is_some() || list(m, "permissions").contains(&"sidePanel"), path.map(String::from))
 }
 
 /// The manifest for the engine, with the folder of the service worker and the name of the extension's own.
@@ -538,7 +546,7 @@ pub fn dress(controller: ICoreWebView2Controller, n: u32, id: &str, over: &str, 
             }
             Ok(())
         })), t)?;
-        view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page_script(id, Some(over))),
+        view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page_script(id, "popup", over)),
             &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| { post(Ev::Plugins(News::Dressed(n))); Ok(()) })))?;
         Ok(Live { controller, view })
     }
@@ -591,6 +599,14 @@ mod tests {
         let more = Granted { permissions: ["tabs", "history"].map(String::from).into(), origins: ["https://a.test/*", "file:///*"].map(String::from).into() };
         let (m, _) = adapt(&json!({ "optional_permissions": ["tabs"], "optional_host_permissions": ["*://*/*"] }), &more, false);
         assert_eq!((&m["permissions"], &m["host_permissions"], &m["optional_permissions"]), (&json!(["tabs"]), &json!(["https://a.test/*"]), &json!([])));
+    }
+
+    #[test]
+    fn side_panels() {
+        assert_eq!(panel(&json!({ "permissions": ["sidePanel"], "side_panel": { "default_path": "a.html" } })), (true, Some("a.html".into())));
+        assert_eq!(panel(&json!({ "manifest_version": 2, "sidebar_action": { "default_panel": "b.html" } })), (true, Some("b.html".into())));
+        assert_eq!(panel(&json!({ "permissions": ["sidePanel"] })), (true, None));
+        assert_eq!(panel(&json!({ "permissions": ["tabs"], "side_panel": {} })), (false, None));
     }
 
     #[test]

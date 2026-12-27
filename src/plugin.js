@@ -1,6 +1,6 @@
 // What extensions expect of a browser, in a web engine without tabs: every page is alone in a "window" of its own there.
 // Runs before the extension's own code, in its service worker and in its pages. `ask` tells Ember what to do, `role` is
-// "worker", "page" (in a tab) or "popup", `hint` the address of the tab in front when a pop-up opens.
+// "worker", "page" (in a tab), "popup" or "side" (in the side panel), `hint` the address of the tab in front when a pop-up opens.
 // This text is in the extension's own reach. Ember only does for a message what any extension may ask for.
 ((ask, role, hint) => {
   'use strict';
@@ -32,17 +32,28 @@
     for (const o of [C, globalThis.browser]) try { o.privacy ??= { network: any, services: any, websites: any, IPHandlingPolicy: {} } } catch {}
   }
 
-  // The pop-up is a page like any other to the engine, but is never the tab that is meant.
+  // Pop-ups and side panels tell the rest of the extension who they are, and panels which tab is in front, with locks: those can
+  // be seen from everywhere in it, and end with the page that holds them.
+  const PANEL = 'ember-panel ', POPUP = 'ember-popup ', FRONT = 'ember-front ', locks = globalThis.navigator?.locks;
+  const marks = async key => ((await locks?.query().catch(() => null))?.held ?? []).filter(l => l.name.startsWith(key)).map(l => l.name.slice(key.length).split(' ').map(Number));
+  const hold = name => new Promise(held => locks.request(name, { mode: 'shared' }, () => new Promise(free => held(free))));
+  const panels = async () => (await marks(PANEL)).map(m => m[0]);
+  /** The tab in front as Ember knows it: 0 if nobody said, -1 if it is a private one. */
+  const told = async () => (await marks(FRONT)).sort((x, y) => y[0] - x[0])[0]?.[1] ?? 0;
+
+  // The pop-up and the side panel are pages like any other to the engine, but are never the tab that is meant.
   let popup = 0;
-  const mine = role === 'popup' ? t.getCurrent().then(c => { popup = c?.id; return popup }).catch(() => 0) : null;
+  const mine = role === 'popup' || role === 'side' ? t.getCurrent().then(c => { popup = c?.id; return popup }).catch(() => 0) : null;
   const all = async (q = {}) => {
     await mine;
-    const found = await t.query(q), page = role === 'worker' && A ? await a.getPopup({}).catch(() => '') : '';
-    return found.filter(x => x.id !== popup && !(page && x.url === page));
+    const found = await t.query(q), sides = [...await panels(), ...(await marks(POPUP)).map(m => m[0])], page = role === 'worker' && A ? await a.getPopup({}).catch(() => '') : '';
+    return found.filter(x => x.id !== popup && !sides.includes(x.id) && !(page && x.url === page));
   };
   /** The tab the user looks at. */
   const current = async (url = hint) => {
     const tabs = (await all()).sort((x, y) => y.lastAccessed - x.lastAccessed);
+    const id = await told(), front = id > 0 && tabs.find(x => x.id === id);
+    if (front && (!url || (front.url || front.pendingUrl) === url)) return front;
     if (url) return tabs.find(x => (x.url || x.pendingUrl) === url) ?? tabs[0];
     const last = (await t.query({ active: true, lastFocusedWindow: true }))[0];
     return tabs.find(x => x.id === last?.id) ?? tabs[0];
@@ -53,14 +64,14 @@
   const query = async (q = {}) => {
     const { active, highlighted, currentWindow, lastFocusedWindow, windowId, windowType, index, ...rest } = q;
     if (currentWindow === false || lastFocusedWindow === false || windowType && windowType !== 'normal') return [];
-    const [list, now] = [await all(rest), await current()], on = active ?? highlighted;
+    const [list, now] = [await all(rest), await told() < 0 ? undefined : await current()], on = active ?? highlighted;
     list.forEach((x, i) => { mark(x, now); x.index = i });
     if (windowId > 0 && !(await all()).some(x => x.windowId === windowId)) return [];
     return list.filter(x => (on === undefined || x.active === on) && (index === undefined || x.index === index));
   };
   put(T, 'query', query);
   put(T, 'get', async id => mark(await t.get(id), await current()));
-  if (role === 'popup') put(T, 'getCurrent', async () => undefined);
+  if (mine) put(T, 'getCurrent', async () => undefined);
 
   // The engine gives no tab back for one that it leaves to Ember.
   let line = Promise.resolve();
@@ -101,7 +112,10 @@
     const f = typeof T[n] === 'function' && call(T, n);
     if (f) put(T, n, async (...x) => f(...(n.startsWith('set') ? x.length > 1 : typeof x[0] === 'number') ? x : [(await current())?.id, ...x.filter(v => v != null)]));
   }
-  put(T, 'captureVisibleTab', async (id, o) => t.captureVisibleTab((await current())?.windowId, (typeof id === 'object' ? id : o) ?? {}));
+  put(T, 'captureVisibleTab', async (id, o) => {
+    if (await told() < 0) throw Error('Extensions do not work in private tabs.');
+    return t.captureVisibleTab((await current())?.windowId, (typeof id === 'object' ? id : o) ?? {});
+  });
 
   const shape = async (x, o) => x && Object.assign(await w.get(x.windowId), { type: 'normal', focused: true }, o?.populate ? { tabs: await query() } : {});
   const front = async o => o?.windowTypes && !o.windowTypes.includes('normal') ? undefined : shape(await current(), o);
@@ -152,6 +166,45 @@
     ask({ do: 'permit', permissions: p?.permissions ?? [], origins: p?.origins ?? [] });
     return false;
   });
+
+  // The engine keeps what an extension says about its side panel, but has no place to show one.
+  const S = C.sidePanel, options = S?.getOptions && call(S, 'getOptions'), choose = S?.setOptions && call(S, 'setOptions'), behavior = S?.getPanelBehavior && call(S, 'getPanelBehavior');
+  /** What the panel shows with this tab in front, or nothing if it is off there. */
+  const panel = async id => {
+    if (!options) return R.getManifest().sidebar_action?.default_panel ?? '';
+    const o = await options(id > 0 ? { tabId: id } : {});
+    return o?.enabled === false ? '' : o?.path ?? '';
+  };
+  // A pop-up may close itself right after it asked for the panel, so it knows the answer before.
+  let known = '';
+  const learn = async () => { known = ''; if (role === 'popup') known = await panel((await current())?.id) };
+  if (S) learn().catch(() => {});
+  put(S, 'open', async o => {
+    const path = known || await panel(o?.tabId ?? (await current())?.id);
+    if (!path) throw Error('No active side panel for this tab.');
+    ask({ do: 'panel', path });
+    for (let n = 0; n < 60; n++) {
+      if ((await panels()).length) return;
+      await sleep(50);
+    }
+    throw Error('`sidePanel.open()` may only be called in response to a user gesture.');
+  });
+  put(S, 'close', async () => ask({ do: 'panel', path: '', kept: true }));
+  put(S, 'setOptions', async o => {
+    await choose(o);
+    learn().catch(() => {});
+    if (!(await panels()).length) return;
+    const id = (await current())?.id;
+    if (!o?.tabId || o.tabId === id) ask({ do: 'panel', path: await panel(id), kept: true });
+  });
+  if (S && R.getContexts) {
+    const contexts = call(R, 'getContexts');
+    put(R, 'getContexts', async ({ contextTypes, ...rest } = {}) => {
+      const [list, sides] = [await contexts(rest), await panels()];
+      list.forEach(c => { if (sides.includes(c.tabId)) Object.assign(c, { contextType: 'SIDE_PANEL', tabId: -1, frameId: -1 }) });
+      return list.filter(c => !contextTypes || contextTypes.includes(c.contextType));
+    });
+  }
 
   // What the button shows, a moment later and only if it is something new.
   if (A) {
@@ -206,12 +259,15 @@
         return true;
       },
       async taken() { await waiting; waiting = given = null; await new Promise(r => M.remove(ITEM, () => { void R.lastError; r() })) },
-      /** The button was clicked: gives the pop-up to open, or tells the extension. */
+      /** The button was clicked: gives the pop-up or the side panel to open, or tells the extension. */
       async click(url) {
         const x = await current(url), p = await a.getPopup?.(x ? { tabId: x.id } : {});
+        const side = !p && behavior && (await behavior())?.openPanelOnActionClick && await panel(x?.id);
+        if (side) return { panel: side };
         if (!p) A?.onClicked.dispatch(mark(x, x));
         return p ?? '';
       },
+      async panel(url) { return { panel: await panel((await current(url))?.id) } },
       async key(name, url) {
         const x = await current(url);
         C.commands?.onCommand.dispatch(name, mark(x, x));
@@ -222,7 +278,29 @@
   }
 
   // Text that isn't saved yet must not be lost when Ember frees memory.
-  if (role === 'page') return addEventListener('input', () => ask({ do: 'typed' }), { capture: true, once: true, passive: true });
+  if (role !== 'popup') addEventListener('input', () => ask({ do: 'typed' }), { capture: true, once: true, passive: true });
+  if (mine && top === self) mine.then(id => id && hold((role === 'side' ? PANEL : POPUP) + id));
+  if (role === 'side' && top === self) {
+    let n = 0, free = null, line = Promise.resolve();
+    // Ember only says which of the engine's pages is in front, in the order they were made.
+    C.webview.addEventListener('message', ({ data: m }) => {
+      if (m?.ember !== 'front') return;
+      const turn = ++n;
+      line = line.then(async () => {
+        let id = m.at < 0 ? -1 : 0;
+        for (let k = 0; m.at >= 0 && !id && k < 20 && turn === n; k++) {
+          const list = (await t.query({})).sort((x, y) => x.id - y.id);
+          if (list.length === m.of) id = list[m.at].id; else await sleep(50);
+        }
+        if (turn !== n) return;
+        const old = free;
+        free = await hold(FRONT + turn + ' ' + id);
+        old?.();
+      }).catch(() => {});
+    });
+    ask({ do: 'front' });
+  }
+  if (role !== 'popup') return;
 
   // A pop-up is as large as what is in it, within limits. Measured as the engine does in a browser: as narrow as it can be, then as high as it is.
   if (top !== self) return;

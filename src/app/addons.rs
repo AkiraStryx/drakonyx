@@ -391,6 +391,9 @@ impl App {
         if e.on && !held && (e.popup.is_some() || e.clickable) && !self.tabs[self.active].private {
             item(menu, "Open", Cmd::UseAddon(i), false);
         }
+        if e.on && !held && self.has_side(&e.id) && !self.tabs[self.active].private {
+            item(menu, if self.side_of(&e.id).is_some() { "Close side panel" } else { "Open side panel" }, Cmd::AddonPanel(i), false);
+        }
         item(menu, "On", Cmd::SwitchAddon(i), e.on);
         item(menu, "Pin to toolbar", Cmd::PinAddon(i), e.pinned);
         if e.on && !held && e.options.is_some() {
@@ -402,7 +405,7 @@ impl App {
     }
 
     pub(super) fn addon_command(&mut self, c: Cmd) {
-        let (Cmd::UseAddon(i) | Cmd::SwitchAddon(i) | Cmd::PinAddon(i) | Cmd::AddonSettings(i) | Cmd::AddonRights(i) | Cmd::RemoveAddon(i) | Cmd::UpdateAddon(i)) = c else {
+        let (Cmd::UseAddon(i) | Cmd::AddonPanel(i) | Cmd::SwitchAddon(i) | Cmd::PinAddon(i) | Cmd::AddonSettings(i) | Cmd::AddonRights(i) | Cmd::RemoveAddon(i) | Cmd::UpdateAddon(i)) = c else {
             return match c {
                 Cmd::ChromeStore => self.open_store("https://chromewebstore.google.com/"),
                 Cmd::OperaStore => self.open_store("https://addons.opera.com/extensions/"),
@@ -419,6 +422,7 @@ impl App {
                 let (x, y) = VIEW.with_borrow(|v| v.as_ref().map(|v| v.corner(own.filter(|h| { let r = v.hit_rect(*h); r.right > r.left }).unwrap_or(Hit::Addons)))).unwrap_or_default();
                 self.use_extension(&id, x, y);
             }
+            Cmd::AddonPanel(_) => self.use_side(&id),
             Cmd::SwitchAddon(_) => {
                 e.on = !e.on;
                 self.addons_changed();
@@ -545,8 +549,8 @@ mod tests {
         assert!(question(&one("1", &["Read and change your data on every site"])).contains("passwords"));
         assert!(!question(&one("1", &["See and change a.com", "Show notifications"])).contains("passwords"));
         assert!(question(&one("1", &[])).contains("nothing special"));
-        let later = question(&one("1", &["May ask later to: read and change everything on all websites", "Won't work in Ember: a side panel"]));
-        assert!(later.contains("nothing special") && later.ends_with("websites\n\nWon't work in Ember: a side panel"), "{later}");
+        let later = question(&one("1", &["May ask later to: read and change everything on all websites", "Won't work in Ember: a reading list"]));
+        assert!(later.contains("nothing special") && later.ends_with("websites\n\nWon't work in Ember: a reading list"), "{later}");
         // The words that the store's side uses.
         assert!(question(&one("1", &["Read and change everything on all websites"])).contains("passwords"));
         assert!(question(&one("1", &["Take full control of every page, and of files"])).contains("passwords"));

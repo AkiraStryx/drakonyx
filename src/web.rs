@@ -80,6 +80,8 @@ pub struct Shared {
     pub quiet: Cell<Option<Instant>>,
     /// The engine's pages in the order they were made.
     pub born: Cell<u32>,
+    /// This is the side panel of that extension, and shows nothing else.
+    pub panel: RefCell<Option<String>>,
     /// The hosts of the frames in this page, each with the early script that was added for it.
     frames: RefCell<BTreeMap<String, String>>,
 }
@@ -269,6 +271,16 @@ pub fn attach(
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let Some(args) = args {
+                    if let Some(own) = &*shared.panel.borrow() {
+                        let url = string(|p| args.Uri(p));
+                        if address::extension(&url) != Some(own) {
+                            args.SetCancel(true)?;
+                            if address::host(&url).is_some() {
+                                post(Ev::OpenTab { url, private: false, background: false });
+                            }
+                            return Ok(());
+                        }
+                    }
                     if ad_in_blank_window(&args, &shared, &shields)? {
                         return Ok(());
                     }
@@ -384,7 +396,7 @@ pub fn attach(
                     // Scripts registered during a navigation can miss the page they were meant for,
                     // so these run again here. They do nothing if they are already in place.
                     if address::is_extension(&page) {
-                        extension_script(&page, &guard).iter().for_each(|js| run(&view, js));
+                        extension_script(&page, &shared, &guard).iter().for_each(|js| run(&view, js));
                         return Ok(());
                     }
                     run(&view, &watch);
@@ -639,6 +651,7 @@ pub fn attach(
 /// Installs blocking, then opens the tab's page. A page that asked for this window gets it first,
 /// because the engine forgets request handlers that were added before that.
 pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared>, shields: Rc<Shields>, guard: &Guard, pop_up: Option<PopUp>, url: &str) -> Result<()> {
+    let script = extension_script(url, &shared, guard);
     let view = &live.view;
     let mut token = 0i64;
     let t = &mut token;
@@ -730,7 +743,7 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
         // Its first scripts already use what Ember adds, so that has to be there before.
         None if address::is_extension(url) => unsafe {
             let (view, url) = (view.clone(), HSTRING::from(url));
-            let js = extension_script(&url.to_string_lossy(), guard).unwrap_or_default();
+            let js = script.unwrap_or_default();
             view.clone().AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| view.Navigate(&url))))?;
         },
         None => live.navigate(url),
@@ -989,8 +1002,8 @@ fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) 
 }
 
 /// What the pages of extensions get, in place of everything that is for websites.
-fn extension_script(page: &str, guard: &Guard) -> Option<String> {
-    address::extension(page).filter(|id| guard.extensions.borrow().contains(*id)).map(|id| webext::page_script(id, None))
+fn extension_script(page: &str, shared: &Shared, guard: &Guard) -> Option<String> {
+    address::extension(page).filter(|id| guard.extensions.borrow().contains(*id)).map(|id| webext::page_script(id, if shared.panel.borrow().is_some() { "side" } else { "page" }, ""))
 }
 
 fn from_main_frame(args: &ICoreWebView2NewWindowRequestedEventArgs) -> bool {
@@ -1032,7 +1045,7 @@ fn set_early_script(view: &ICoreWebView2, shared: &Rc<Shared>, shields: &Rc<Shie
     }
     let page = shared.page.borrow();
     if address::is_extension(&page) {
-        return extension_script(&page, guard).iter().for_each(|js| register(view, shared, js, |shared, script| *shared.early_script.borrow_mut() = script));
+        return extension_script(&page, shared, guard).iter().for_each(|js| register(view, shared, js, |shared, script| *shared.early_script.borrow_mut() = script));
     }
     let js = [early_script(&page, shields, guard).map(|js| once(shared, &js)), autoplay_script(shared, guard), shields.policy(&page, &page)].into_iter().flatten().collect::<Vec<_>>().join(";");
     if js.is_empty() {
@@ -1096,7 +1109,7 @@ fn names_in(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<String> {
 /// Has the ad-disarming script for a frame from another host ready before the frame's own scripts run.
 /// It stays until the tab goes to another page.
 fn set_frame_script(view: &ICoreWebView2, url: &str, shared: &Rc<Shared>, shields: &Shields, guard: &Guard) {
-    if let Some((id, js)) = address::extension(url).zip(extension_script(url, guard)) {
+    if let Some((id, js)) = address::extension(url).zip(extension_script(url, shared, guard)) {
         // Part of an extension's page within a website.
         let name = format!("extension {id}");
         if shared.frames.borrow_mut().insert(name.clone(), String::new()).is_none() {
@@ -1145,7 +1158,7 @@ fn dress_frame(frame: &ICoreWebView2Frame, shared: &Rc<Shared>, shields: &Rc<Shi
             move |frame, _| {
                 let (Some(frame), url) = (frame, url.borrow()) else { return Ok(()) };
                 if address::is_extension(&url) {
-                    if let Some(js) = extension_script(&url, &guard) {
+                    if let Some(js) = extension_script(&url, &shared, &guard) {
                         run_in_frame(&frame.cast()?, &js); // in case it was too late before
                     }
                     return Ok(());
