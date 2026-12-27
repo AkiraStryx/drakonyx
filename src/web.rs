@@ -39,6 +39,8 @@ pub struct Shared {
     clicks: Cell<u32>,
     /// When the current document or a frame directly in it was last clicked.
     clicked: Cell<Option<Instant>>,
+    /// When a click or key last reached it, there or in such a frame.
+    acted: Cell<Option<Instant>>,
     /// The click that last opened a window, and when: one click is good for one window.
     spent: Cell<Option<(u32, Instant)>>,
     /// Counts documents, so that a refused window isn't noted for the next page.
@@ -203,9 +205,11 @@ pub fn create_environment(dir: &Path, proxy: Option<(u16, bool)>) -> Result<()> 
     // Tabs on the same site share a process; different sites stay isolated.
     // The engine would also look up the Windows user's Microsoft account by itself, outside the proxy and so outside the VPN.
     // Ember has no use for that. The switch isn't documented: check for outside connections after engine updates.
+    // Sites could also ask the engine for a sign-in with Google (FedCM). It has no window for that here, so they would wait for ever.
+    // Without it they open Google's own page.
     // The addresses that signing in for extensions ends with are of no real site. The engine would still look for one, with the user's code
     // in the request, even if Ember stops it from going there.
-    let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM --host-resolver-rules=\"MAP *.chromiumapp.org ~NOTFOUND\"");
+    let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM,FedCm --host-resolver-rules=\"MAP *.chromiumapp.org ~NOTFOUND\"");
     if let Some((port, strict)) = proxy {
         // Devices on the home network are reached directly.
         arguments += &format!(" --proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;<local>;*.local");
@@ -390,6 +394,7 @@ pub fn attach(
                 }
                 shared.touched.set(false);
                 shared.clicked.set(None);
+                shared.acted.set(None);
                 shared.typed.set(false);
                 shared.document.set(shared.document.get().wrapping_add(1));
                 shared.uploads.borrow_mut().clear();
@@ -539,9 +544,11 @@ pub fn attach(
             let (Some(view), Some(args)) = (view, args) else { return Ok(()) };
             let sized = args.WindowFeatures().is_ok_and(|f| flag(|b| f.HasSize(b)));
             // Clicks inside an embedded frame (such as a sign-in button) are reported correctly.
-            let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || !from_main_frame(&args));
-            args.SetHandled(true)?;
+            // Google's own button is such a frame too, but has the page around it open the window. Only for signing in: otherwise
+            // a click on a video in a frame would do for an ad.
             let url = string(|p| args.Uri(p));
+            let asked = flag(|b| args.IsUserInitiated(b)) && (opener.touched.get() || opener.acted_within(5) && security::sign_in(&url) || !from_main_frame(&args));
+            args.SetHandled(true)?;
             if webext::heard_worker(&url, &guard, &view) {
                 return Ok(());
             }
@@ -808,6 +815,10 @@ impl Shared {
         self.clicked.get().is_some_and(|t| t.elapsed().as_secs() < seconds)
     }
 
+    fn acted_within(&self, seconds: u64) -> bool {
+        self.acted.get().is_some_and(|t| t.elapsed().as_secs() < seconds)
+    }
+
     /// Whether a site has a frame in this page.
     pub fn has_frame_of(&self, host: &str) -> bool {
         self.frames.borrow().contains_key(host)
@@ -1010,6 +1021,7 @@ fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) 
         Some("typed") => shared.typed.set(true),
         Some(what @ ("click" | "key")) => {
             shared.clicks.set(shared.clicks.get().wrapping_add(1));
+            shared.acted.set(Some(Instant::now()));
             if what == "click" {
                 shared.clicked.set(Some(Instant::now()));
             }

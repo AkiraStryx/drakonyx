@@ -1339,9 +1339,11 @@ impl App {
                 if address::is_own_page(&url) {
                     return; // not for websites to open
                 }
+                // The page that waits for a sign-in stays awake, also if that is in a tab of the usual size.
+                let tied = sized || security::sign_in(&url);
                 let at = self.add_tab(if url.is_empty() { "about:blank".into() } else { url }, String::new(), private);
                 self.tabs[at].pop_up = Some(pop_up);
-                self.tabs[at].opener = Some(opener).filter(|_| sized);
+                self.tabs[at].opener = Some(opener).filter(|_| tied);
                 self.tabs[at].from = Some(opener);
                 let id = self.tabs[at].id;
                 // Links stay with the tabs they came from.

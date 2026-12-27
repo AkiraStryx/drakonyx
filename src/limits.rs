@@ -337,7 +337,7 @@ mod tests {
     fn measures_memory() {
         let me = [std::process::id()];
         let before = memory(&me);
-        let block = vec![1u8; 200 << 20];
+        let block = std::hint::black_box(vec![1u8; 200 << 20]); // or an optimised build leaves it out
         let after = memory(&me);
         assert!(after > before + (150 << 20), "{before} and {after}");
         drop(block);
