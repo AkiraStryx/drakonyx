@@ -4,7 +4,7 @@ use super::*;
 use ui::Control;
 
 const START: &str = "Get started";
-const BLOCKER: &str = "Ember Shield";
+const BLOCKER: &str = "Drakonyx Shield";
 const PRIVACY: &str = "Privacy and security";
 const PASSWORDS: &str = "Passwords";
 const SEARCH: &str = "Search engine";
@@ -14,7 +14,7 @@ const SPEED: &str = "Performance";
 pub(super) const EXTENSIONS: &str = "Extensions";
 const DOWNLOADS: &str = "Downloads";
 pub(super) const UPDATES: &str = "Updates";
-const ABOUT: &str = "About Ember";
+const ABOUT: &str = "About Drakonyx";
 
 /// The list at the left: (glyph, heading of the rows it stands for).
 pub(super) const SECTIONS: &[(&str, &str)] = &[
@@ -48,7 +48,7 @@ fn values(s: &State, c: Choice) -> Vec<(String, Cmd, bool)> {
         Choice::NewTab => {
             let its = s.extensions.iter().enumerate().filter(|(_, e)| e.new_tab_page().is_some());
             let its: Vec<_> = its.map(|(i, e)| (format!("{}{}", e.name, if e.on { "" } else { " (off)" }), Cmd::NewTabPage(Some(i)), s.new_tab.as_ref() == Some(&e.id))).collect();
-            std::iter::once(("Ember's own".to_string(), Cmd::NewTabPage(None), !its.iter().any(|v| v.2))).chain(its).collect()
+            std::iter::once(("Drakonyx's own".to_string(), Cmd::NewTabPage(None), !its.iter().any(|v| v.2))).chain(its).collect()
         }
         Choice::Memory => {
             let all = limits::total_memory() >> 20;
@@ -76,10 +76,10 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     let some = |n: usize, what: &str| Control::Choice(if n == 0 { "None".into() } else { count(n, what) });
     let now = |c| Control::Choice(values(s, c).into_iter().find(|v| v.2).map_or("Other".into(), |v| v.0));
 
-    add(START, ui::GLOBE, "Default browser", if is_default { "Links from other programs open in Ember." }
-        else { "Ember is not your default browser. This opens Windows Settings, where you press \"Set default\"." },
+    add(START, ui::GLOBE, "Default browser", if is_default { "Links from other programs open in Drakonyx." }
+        else { "Drakonyx is not your default browser. This opens Windows Settings, where you press \"Set default\"." },
         button(if is_default { "Change" } else { "Make default" }), Item::Do(Cmd::Default));
-    add(START, ui::CLOCK, "Open the tabs from last time", "When Ember starts, your tabs come back. If this is off you start with a new tab, and only pinned tabs come back.",
+    add(START, ui::CLOCK, "Open the tabs from last time", "When Drakonyx starts, your tabs come back. If this is off you start with a new tab, and only pinned tabs come back.",
         on(s.restore_tabs), Item::Do(Cmd::RestoreTabs));
     add(START, "\u{E8B5}", "Import from another browser", "Bookmarks and history straight from most other browsers, and passwords from a file that another browser made.",
         button("Import"), Item::Choose(Choice::Import));
@@ -99,7 +99,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         some(s.lists.len(), "list"), Item::Choose(Choice::Lists));
     add(BLOCKER, "\u{E70F}", "My own rules", "For experts: a text file with rules of your own, written as for uBlock Origin.", button("Open"), Item::Do(Cmd::OwnRules));
 
-    add(PRIVACY, "\u{E72E}", "Always use secure connections (HTTPS)", "Nobody in between can read or change what you see. Ember asks before it opens a site that has no secure connection.",
+    add(PRIVACY, "\u{E72E}", "Always use secure connections (HTTPS)", "Nobody in between can read or change what you see. Drakonyx asks before it opens a site that has no secure connection.",
         on(s.https), Item::Do(Cmd::Https));
     add(PRIVACY, "\u{E928}", "Hide this PC from fingerprinting", "Sites get slightly changed answers about your graphics, sound and hardware. You are harder to recognise, but not invisible.",
         on(s.disguise), Item::Do(Cmd::Disguise));
@@ -108,7 +108,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     let free = match s.autoplay_sites.len() { 0 => "The shield menu can leave a site out.".into(), n => format!("They always may on {}, as you chose.", count(n, "site")) };
     add(PRIVACY, "\u{E768}", "Videos that start by themselves", &format!("Whether videos and music may play before you click. {free}"),
         now(Choice::Autoplay), Item::Choose(Choice::Autoplay));
-    add(PRIVACY, "\u{E7E8}", "Clear browsing data on exit", "Deletes history, cookies and stored files each time you close Ember. You have to sign in to websites again.",
+    add(PRIVACY, "\u{E7E8}", "Clear browsing data on exit", "Deletes history, cookies and stored files each time you close Drakonyx. You have to sign in to websites again.",
         on(s.clear_on_exit), Item::Do(Cmd::ClearOnExit));
     add(PRIVACY, "\u{E74D}", "Delete browsing data", "Deletes history, cookies and stored files now, and signs you out of websites. Bookmarks and passwords stay.",
         button("Delete…"), Item::Do(Cmd::ClearData));
@@ -116,11 +116,11 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     let refused: Vec<&str> = PERMISSIONS.iter().filter(|p| s.refused.contains(&p.0)).map(|p| p.1).collect();
     add(PRIVACY, "\u{E8F8}", "Refuse on every site", "What no site gets, without asking you: camera, microphone, location, notifications or reading the clipboard.",
         match refused[..] { [one] => Control::Choice(one.into()), _ => some(refused.len(), "thing") }, Item::Choose(Choice::Refuse));
-    add(PRIVACY, "\u{E705}", "NordVPN", "Hides your location and address from websites. Only for Ember, not for other programs, and you need a NordVPN subscription.",
+    add(PRIVACY, "\u{E705}", "NordVPN", "Hides your location and address from websites. Only for Drakonyx, not for other programs, and you need a NordVPN subscription.",
         Control::Choice(vpn.into()), Item::Choose(Choice::Vpn));
 
     add(PASSWORDS, "\u{E8D7}", "Saved passwords", "See, copy or remove them. Windows encrypts them for your account on this PC.", button("Open"), Item::Do(Cmd::Passwords));
-    add(PASSWORDS, "\u{E74E}", "Offer to save passwords", "Ember asks when you sign in somewhere. A change counts for tabs you open from now on.",
+    add(PASSWORDS, "\u{E74E}", "Offer to save passwords", "Drakonyx asks when you sign in somewhere. A change counts for tabs you open from now on.",
         on(s.offer_passwords), Item::Do(Cmd::OfferPasswords));
     add(PASSWORDS, "\u{E8E5}", "Import passwords from a file", "Takes the CSV file that other browsers can export. Anyone can read that file, so delete it afterwards.",
         button("Import…"), Item::Do(Cmd::ImportPasswords));
@@ -128,13 +128,13 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     for (i, (name, detail, on)) in addons::described(&s.extensions).enumerate() {
         add(EXTENSIONS, addons::PUZZLE, name, &detail, Control::More(on), Item::Do(Cmd::SwitchAddon(i)));
     }
-    add(EXTENSIONS, "\u{E710}", "Get more extensions", "Opens the Chrome Web Store. On an extension's page, press \"Add to Ember\" in the address bar.",
+    add(EXTENSIONS, "\u{E710}", "Get more extensions", "Opens the Chrome Web Store. On an extension's page, press \"Add to Drakonyx\" in the address bar.",
         button("Open"), Item::Do(Cmd::ChromeStore));
     add(EXTENSIONS, "\u{E710}", "Opera add-ons", "Another store, which works the same way. Extensions aren't used in private tabs.", button("Open"), Item::Do(Cmd::OperaStore));
 
     add(SEARCH, ui::SEARCH, "Search with", "Where words you type in the address bar are looked up.", now(Choice::Engine), Item::Choose(Choice::Engine));
 
-    add(LOOK, "\u{E790}", "Theme", "The colours of Ember's own window. Choosing one replaces your own colour.", now(Choice::Theme), Item::Choose(Choice::Theme));
+    add(LOOK, "\u{E790}", "Theme", "The colours of Drakonyx's own window. Choosing one replaces your own colour.", now(Choice::Theme), Item::Choose(Choice::Theme));
     add(LOOK, "\u{EF3C}", "My own colour", &s.accent.map_or("Use a colour you like in place of the theme's bright one.".into(), |c| format!("Now #{c:06x}. Leave it empty to go back to the theme's.")),
         button("Choose…"), Item::Do(Cmd::Accent));
     add(LOOK, ui::STAR, "Bookmarks bar", "A row of your bookmarks under the address bar. It shows once you have a bookmark.", on(s.bookmarks_bar), Item::Do(Cmd::BookmarksBar));
@@ -145,7 +145,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
     add(LOOK, "\u{E708}", "Make all sites dark", &format!("Turns bright pages dark. Some may look odd: you can leave a site out in the menu under More tools.{light}"),
         on(s.dark_pages), Item::Do(Cmd::DarkPages));
     if s.extensions.iter().any(|e| e.new_tab_page().is_some()) {
-        add(LOOK, "\u{E7C3}", "New tab page", "Ember's own needs almost no memory. An extension's loads like a website. Private tabs keep Ember's.",
+        add(LOOK, "\u{E7C3}", "New tab page", "Drakonyx's own needs almost no memory. An extension's loads like a website. Private tabs keep Drakonyx's.",
             now(Choice::NewTab), Item::Choose(Choice::NewTab));
     }
     add(LOOK, "\u{E80A}", "Speed dial on new tabs", "Big buttons for your favourite sites on every new tab.", on(s.speed_dial), Item::Do(Cmd::SpeedDial));
@@ -160,10 +160,10 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
 
     add(SPEED, "\u{E823}", "Free memory from idle tabs", "A tab you haven't used for this long is emptied, and loads again when you open it. Tabs with sound or typed text are left alone. If Windows runs low on memory, this happens sooner, even with Never.",
         now(Choice::Unload), Item::Choose(Choice::Unload));
-    add(SPEED, "\u{E964}", "Memory limit", "Over the limit, the tabs you left longest ago are emptied. Tabs in use are not, so Ember can still go over it.",
+    add(SPEED, "\u{E964}", "Memory limit", "Over the limit, the tabs you left longest ago are emptied. Tabs in use are not, so Drakonyx can still go over it.",
         now(Choice::Memory), Item::Choose(Choice::Memory));
     add(SPEED, "\u{E950}", "CPU limit", "Leaves computing power for games. With a low limit, videos and heavy pages can stutter.", now(Choice::Cpu), Item::Choose(Choice::Cpu));
-    add(SPEED, "\u{E968}", "Network limit", "The most that all pages and downloads in Ember may use together. Other programs are not limited.",
+    add(SPEED, "\u{E968}", "Network limit", "The most that all pages and downloads in Drakonyx may use together. Other programs are not limited.",
         now(Choice::Network), Item::Choose(Choice::Network));
     add(SPEED, "\u{E9D9}", "Memory and CPU by tab", "Shows what each page uses right now. At least one page has to be open.", button("Open"), Item::Do(Cmd::TaskManager));
 
@@ -171,20 +171,20 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
 
     let (told, does) = match update {
         Update::NotSetUp => ("Updates aren't set up in this version yet.".into(), ("Check", Cmd::CheckUpdate)),
-        Update::Idle => ("Ember has not looked for a newer version yet.".into(), ("Check now", Cmd::CheckUpdate)),
+        Update::Idle => ("Drakonyx has not looked for a newer version yet.".into(), ("Check now", Cmd::CheckUpdate)),
         Update::UpToDate(_) => ("You have the newest version.".into(), ("Check again", Cmd::CheckUpdate)),
         Update::Checking => ("Looking for a newer version…".into(), ("Check now", Cmd::CheckUpdate)),
         Update::Downloading(p) => (format!("Downloading the newer version: {p}%"), ("Check now", Cmd::CheckUpdate)),
-        Update::Ready { version, .. } => (format!("Ember {version} is ready. Ember closes, updates and opens again with your tabs. Private tabs are lost."), ("Update now", Cmd::InstallUpdate)),
+        Update::Ready { version, .. } => (format!("Drakonyx {version} is ready. Drakonyx closes, updates and opens again with your tabs. Private tabs are lost."), ("Update now", Cmd::InstallUpdate)),
         Update::Failed(text) => (text.clone(), ("Try again", Cmd::CheckUpdate)),
     };
-    add(UPDATES, "\u{E895}", "Update Ember", &told, button(does.0), Item::Do(does.1));
-    add(UPDATES, "\u{E777}", "Update by itself", "Installs a downloaded update when you next start Ember. Only updates signed by the maker of Ember are accepted.",
+    add(UPDATES, "\u{E895}", "Update Drakonyx", &told, button(does.0), Item::Do(does.1));
+    add(UPDATES, "\u{E777}", "Update by itself", "Installs a downloaded update when you next start Drakonyx. Only updates signed by the maker of Drakonyx are accepted.",
         on(s.auto_update), Item::Do(Cmd::AutoUpdate));
 
-    add(ABOUT, "\u{E946}", concat!("Ember ", env!("CARGO_PKG_VERSION")), "The version you have, and what Ember is made of.", button("Details"), Item::Do(Cmd::About));
-    add(ABOUT, "\u{E76E}", "Show the welcome page", "The first choices once more, as when you started Ember for the first time.", button("Open"), Item::Do(Cmd::Welcome));
-    add(ABOUT, "\u{E8A5}", "Source code and licences", "Ember is free software under the GNU GPL, version 3, and comes without any warranty. Opens its page on GitHub.", button("Open"), Item::Do(Cmd::Source));
+    add(ABOUT, "\u{E946}", concat!("Drakonyx ", env!("CARGO_PKG_VERSION")), "The version you have, and what Drakonyx is made of.", button("Details"), Item::Do(Cmd::About));
+    add(ABOUT, "\u{E76E}", "Show the welcome page", "The first choices once more, as when you started Drakonyx for the first time.", button("Open"), Item::Do(Cmd::Welcome));
+    add(ABOUT, "\u{E8A5}", "Source code and licences", "Drakonyx is free software under the GNU GPL, version 3, and comes without any warranty. Opens its page on GitHub.", button("Open"), Item::Do(Cmd::Source));
     all
 }
 
@@ -197,8 +197,8 @@ fn found(mut all: Vec<(String, Row, Item)>, query: &str) -> Vec<(String, Row, It
 /// The welcome page: some of the settings, described for someone new, and the button that ends it.
 fn welcome(all: Vec<(String, Row, Item)>) -> Vec<(Row, Item)> {
     const PICKED: [(&str, &str); 6] = [
-        ("Search with", "Where Ember looks up the words you type."),
-        ("Theme", "The colours of Ember's own window."),
+        ("Search with", "Where Drakonyx looks up the words you type."),
+        ("Theme", "The colours of Drakonyx's own window."),
         ("Tabs on the left", "On: a column at the side. Off: a row along the top."),
         ("Block ads and trackers", "Removes most ads, and hidden code that follows you from site to site."),
         ("Import from another browser", "Brings your bookmarks, history and passwords with you."),
@@ -400,12 +400,12 @@ mod tests {
         let row = |s: &State| rows(s, true, "Off", &Update::Idle).into_iter().find(|r| r.1.title == "New tab page").map(|r| r.1.control);
         assert!(row(&s).is_none());
         s.extensions.push(one("b", "new.html"));
-        assert!(row(&s) == Some(Control::Choice("Ember's own".into())));
+        assert!(row(&s) == Some(Control::Choice("Drakonyx's own".into())));
         s.new_tab = Some("b".repeat(32));
         assert!(row(&s) == Some(Control::Choice("b".into())));
-        assert_eq!(values(&s, Choice::NewTab), [("Ember's own".to_string(), Cmd::NewTabPage(None), false), ("b".into(), Cmd::NewTabPage(Some(1)), true)]);
+        assert_eq!(values(&s, Choice::NewTab), [("Drakonyx's own".to_string(), Cmd::NewTabPage(None), false), ("b".into(), Cmd::NewTabPage(Some(1)), true)]);
         s.new_tab = Some("c".repeat(32)); // it is gone
-        assert!(row(&s) == Some(Control::Choice("Ember's own".into())));
+        assert!(row(&s) == Some(Control::Choice("Drakonyx's own".into())));
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub struct Shared {
     trying_id: Cell<u64>,
     /// The last HTTPS address that worked in place of an HTTP one, and when.
     worked: RefCell<Option<(String, Instant)>>,
-    /// Ember stopped the attempt because it took too long.
+    /// Drakonyx stopped the attempt because it took too long.
     pub gave_up: Cell<bool>,
     /// The last address that tracking codes were removed from, so a site that insists isn't asked forever.
     cleaned: RefCell<String>,
@@ -77,7 +77,7 @@ pub struct Shared {
     replaced_at: Cell<Option<Instant>>,
     /// An address the page changed to by itself, too soon after the last to go in the history at once.
     pub passed: RefCell<Option<String>>,
-    /// The name of an item in the page's menu that Ember picks itself, and until when clicks aren't the user's.
+    /// The name of an item in the page's menu that Drakonyx picks itself, and until when clicks aren't the user's.
     pub offered: RefCell<Option<String>>,
     pub quiet: Cell<Option<Instant>>,
     /// The user signs in here for an extension.
@@ -204,11 +204,11 @@ fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
 pub fn create_environment(dir: &Path, proxy: Option<(u16, bool)>) -> Result<()> {
     // Tabs on the same site share a process; different sites stay isolated.
     // The engine would also look up the Windows user's Microsoft account by itself, outside the proxy and so outside the VPN.
-    // Ember has no use for that. The switch isn't documented: check for outside connections after engine updates.
+    // Drakonyx has no use for that. The switch isn't documented: check for outside connections after engine updates.
     // Sites could also ask the engine for a sign-in with Google (FedCM). It has no window for that here, so they would wait for ever.
     // Without it they open Google's own page.
     // The addresses that signing in for extensions ends with are of no real site. The engine would still look for one, with the user's code
-    // in the request, even if Ember stops it from going there.
+    // in the request, even if Drakonyx stops it from going there.
     let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM,FedCm --host-resolver-rules=\"MAP *.chromiumapp.org ~NOTFOUND\"");
     if let Some((port, strict)) = proxy {
         // Devices on the home network are reached directly.
@@ -757,7 +757,7 @@ pub fn open_first(env: &ICoreWebView2Environment, live: &Live, shared: Rc<Shared
     }
     match waiting {
         Some(p) => drop(p), // its page starts loading now
-        // Its first scripts already use what Ember adds, so that has to be there before.
+        // Its first scripts already use what Drakonyx adds, so that has to be there before.
         None if address::is_extension(url) => unsafe {
             let (view, url) = (view.clone(), HSTRING::from(url));
             let js = script.unwrap_or_default();
@@ -869,7 +869,7 @@ fn stopped_page(url: &str) -> String {
     let text = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
     format!("<!doctype html><meta charset=utf-8><meta name=color-scheme content=\"light dark\"><title>Blocked</title>\
         <style>body{{font:16px/1.5 'Segoe UI',sans-serif;max-width:34em;margin:18vh auto;padding:0 1em;overflow-wrap:anywhere}}</style>\
-        <h1>Ember blocked this page</h1><p><b>{}</b> is on a list of advertising, tracking or dangerous sites.\
+        <h1>Drakonyx blocked this page</h1><p><b>{}</b> is on a list of advertising, tracking or dangerous sites.\
         <p>If you trust it, you can <a href=\"{}\">open it anyway</a>.", text(&address::host(url).unwrap_or_default()), text(address::without_fragment(url)))
 }
 
@@ -1014,7 +1014,7 @@ fn input_key() -> &'static str {
 /// Returns the user name and password if the message is about a sign-in.
 fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<(String, String)> {
     let text = string(|p| unsafe { args.TryGetWebMessageAsString(p) });
-    let own = shared.quiet.get().is_some_and(|t| Instant::now() < t); // Ember's click, not the user's
+    let own = shared.quiet.get().is_some_and(|t| Instant::now() < t); // Drakonyx's click, not the user's
     match text.strip_prefix(input_key()) {
         Some("click" | "touched") if own => {}
         Some(m) if own && m.starts_with(LINK) => {}

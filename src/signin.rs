@@ -1,4 +1,4 @@
-//! Keeps the user signed in while Ember frees memory.
+//! Keeps the user signed in while Drakonyx frees memory.
 //!
 //! Many sites use cookies that last "until the browser closes", and storage that lasts as long as the tab.
 //! The engine forgets the first when its last page goes, and the second whenever a tab is emptied,
@@ -63,7 +63,7 @@ pub fn put_back(l: &Live, cookies: Vec<Value>) {
     });
 }
 
-/// Keeps them until Ember starts again, encrypted for this Windows account.
+/// Keeps them until Drakonyx starts again, encrypted for this Windows account.
 pub fn save(dir: &Path, cookies: &[Value]) {
     let sealed = if cookies.is_empty() { None } else { serde_json::to_vec(cookies).ok().and_then(|j| nord::protect(&j)) };
     match sealed {

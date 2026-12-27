@@ -38,6 +38,6 @@ fn main() {
         std::process::exit(code);
     }
     if let Err(e) = app::run() {
-        app::alert(&format!("Ember could not start.\n\n{e}\n\nIt needs the Microsoft WebView2 Runtime, which is part of Windows 11."));
+        app::alert(&format!("Drakonyx could not start.\n\n{e}\n\nIt needs the Microsoft WebView2 Runtime, which is part of Windows 11."));
     }
 }

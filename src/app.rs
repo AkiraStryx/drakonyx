@@ -27,7 +27,7 @@ const WM_UPDATE: u32 = WM_APP + 40;
 const WM_ADDONS: u32 = WM_APP + 50;
 /// The timer for `App::parting`.
 const PARTING: usize = 77;
-/// How long the HTTPS form of an address gets before Ember asks about HTTP.
+/// How long the HTTPS form of an address gets before Drakonyx asks about HTTP.
 const HTTPS_WAIT: u64 = 12;
 const TICK: Duration = Duration::from_secs(5);
 const OPEN_URL: usize = 0x454d4252;
@@ -75,7 +75,7 @@ pub enum Cmd {
     /// Extensions: their menu, their settings, the stores, and what can be done with one of them.
     Addons, AddonsPage, ChromeStore, OperaStore,
     UseAddon(usize), AddonPanel(usize), SwitchAddon(usize), PinAddon(usize), AddonSettings(usize), AddonRights(usize), RemoveAddon(usize), UpdateAddon(usize),
-    /// The extension whose page new tabs show, or Ember's own.
+    /// The extension whose page new tabs show, or Drakonyx's own.
     NewTabPage(Option<usize>),
 }
 
@@ -319,12 +319,12 @@ struct Tab {
     reading: bool,
     /// Its video may be in a small window of its own, so the page has to stay awake.
     popped: bool,
-    /// The page of an extension that it opened with in place of Ember's own new tab page.
+    /// The page of an extension that it opened with in place of Drakonyx's own new tab page.
     new_tab: Option<String>,
 }
 
 impl Tab {
-    /// Whether it still is a new tab, with Ember's own page or an extension's.
+    /// Whether it still is a new tab, with Drakonyx's own page or an extension's.
     fn is_new(&self) -> bool {
         let bare = |url: &str| url.split(['?', '#']).next().map(String::from);
         self.url.is_empty() || self.new_tab.as_ref().is_some_and(|n| bare(n) == bare(&self.url))
@@ -418,7 +418,7 @@ struct App {
     partings: u32,
     /// Closed tabs that were only there for a download. Their pages stay until it ends, unseen, so that it isn't cut off.
     fetching: Vec<(Live, Rc<Shared>, bool)>,
-    /// Ember closes for an update, and will be back at once.
+    /// Drakonyx closes for an update, and will be back at once.
     updating: bool,
     /// Where `layout` last put things.
     placed: Option<[RECT; 4]>,
@@ -433,7 +433,7 @@ struct App {
     lists_at: Instant,
     /// Until then, pages wait for the first filters: the very first start has to fetch them.
     filters_by: Instant,
-    /// Ember closes once the cookies are kept.
+    /// Drakonyx closes once the cookies are kept.
     leaving: bool,
     guard: Rc<Guard>,
     /// Permissions may have changed until this time.
@@ -467,7 +467,7 @@ struct App {
     /// A password was put on the clipboard: its number, and when to take it away.
     copied: Option<(u32, Instant)>,
     cpu: Option<limits::CpuLimit>,
-    /// Set while site data is being deleted before Ember ends: how long to wait at most.
+    /// Set while site data is being deleted before Drakonyx ends: how long to wait at most.
     ending: Option<Instant>,
     /// The page that is being emptied before that.
     emptying: Option<u32>,
@@ -476,7 +476,7 @@ struct App {
     /// The number of the last sweep, so that the answer to an older one is not taken for it.
     sweep: u32,
     held: Vec<u32>,
-    /// Sites that are being forgotten right now, and whether Ember closes after that.
+    /// Sites that are being forgotten right now, and whether Drakonyx closes after that.
     going: Vec<forgetting::Going>,
     goings: u32,
     quitting: bool,
@@ -612,14 +612,16 @@ pub fn ctrl_down() -> bool {
 pub fn alert(text: &str) {
     // Owned by the window (if there is one yet), so it can't be lost behind it.
     let owner = Some(WINDOW.get()).filter(|w| !w.is_invalid());
-    unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("Ember"), MB_OK | MB_ICONINFORMATION) };
+    unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("Drakonyx"), MB_OK | MB_ICONINFORMATION) };
 }
 
 /// One window per profile: the name lets a second launch find the first.
 pub fn window_class(dir: &Path) -> HSTRING {
     let mut h = std::hash::DefaultHasher::new();
     dir.hash(&mut h);
-    HSTRING::from(format!("EmberWindow{:x}", h.finish()))
+    // An Ember that is still open must be found too: two of them on the same data would undo each other's changes.
+    let name = if dir.file_name().is_some_and(|n| n == "Ember") { "Ember" } else { "Drakonyx" };
+    HSTRING::from(format!("{name}Window{:x}", h.finish()))
 }
 
 pub fn run() -> Result<()> {
@@ -657,10 +659,10 @@ pub fn run() -> Result<()> {
         ui::start_gdiplus();
         dark_menus();
 
-        // All before there is a window: if a file can't be read, Ember only says so and ends.
+        // All before there is a window: if a file can't be read, Drakonyx only says so and ends.
         let new = store::is_new(&dir);
         let state = store::load(&dir);
-        // Before anything opens: a downloaded update is installed first, and then Ember is started again.
+        // Before anything opens: a downloaded update is installed first, and then Drakonyx is started again.
         let Some(urls) = update::at_start(&dir, state.auto_update, urls) else { return Ok(()) };
         let vault = Vault::load(&dir);
         ui::set_theme(state.theme, state.accent);
@@ -679,7 +681,7 @@ pub fn run() -> Result<()> {
         };
         RegisterClassW(&wc);
         let [x, y, width, height] = state.window.unwrap_or([CW_USEDEFAULT, CW_USEDEFAULT, 1280, 860]);
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), &class, w!("Ember"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), &class, w!("Drakonyx"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x, y, width, height, None, None, Some(instance), None)?;
         WINDOW.set(hwnd);
         let (dark, color) = (BOOL_TRUE, ui::colorref(ui::bg()));
@@ -703,12 +705,12 @@ pub fn run() -> Result<()> {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(drop_down_proc),
             hInstance: instance,
-            lpszClassName: w!("EmberSuggestions"),
+            lpszClassName: w!("DrakonyxSuggestions"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
         RegisterClassW(&popup);
-        let drop_down = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("EmberSuggestions"), PCWSTR::null(),
+        let drop_down = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DrakonyxSuggestions"), PCWSTR::null(),
             WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(instance), None)?;
         let corners = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(drop_down, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, 4);
@@ -784,7 +786,7 @@ pub fn run() -> Result<()> {
         }
         if std::mem::replace(&mut app.state.running, true) {
             if app.state.clear_on_exit {
-                app.history.clear(); // Ember was ended before it could do this
+                app.history.clear(); // Drakonyx was ended before it could do this
                 app.state.clear_pending = true;
             }
             app.forget_what_is_gone();
@@ -801,7 +803,7 @@ pub fn run() -> Result<()> {
             app.save(); // from now on, an end by force is noticed
         }
         if app.vault.damaged {
-            alert("Ember can't read your saved passwords any more, perhaps because Windows was reinstalled or the file came from another PC.\n\nThe old file was kept, and new passwords can be saved as usual.");
+            alert("Drakonyx can't read your saved passwords any more, perhaps because Windows was reinstalled or the file came from another PC.\n\nThe old file was kept, and new passwords can be saved as usual.");
         }
         APP.set(Some(app));
         SetTimer(Some(hwnd), 1, TICK.as_millis() as u32, None);
@@ -1059,7 +1061,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     post(Ev::ShowAddress);
                 }
             } else if what == EN_CHANGE && SendMessageW(from, EM_GETMODIFY, None, None).0 != 0 {
-                post(Ev::Typed); // not when Ember itself changes the text
+                post(Ev::Typed); // not when Drakonyx itself changes the text
             }
         }
         WM_CTLCOLOREDIT => {
@@ -1725,7 +1727,7 @@ impl App {
                 if let Some(h) = address::host(&self.tabs[self.active].url) {
                     let off = !self.shields.off.borrow().contains(&h);
                     if off { self.shields.off.borrow_mut().insert(h.clone()); } else { self.shields.off.borrow_mut().remove(&h); }
-                    // What is done in a private tab lasts only until Ember closes.
+                    // What is done in a private tab lasts only until Drakonyx closes.
                     if !self.tabs[self.active].private {
                         if off { self.state.shields_off.insert(h); } else { self.state.shields_off.remove(&h); }
                         self.changed = true;
@@ -1752,10 +1754,10 @@ impl App {
             },
             Cmd::ClearData => self.clear_data(),
             Cmd::Default => setup::choose_default(),
-            Cmd::About => alert(concat!("Ember ", env!("CARGO_PKG_VERSION"),
+            Cmd::About => alert(concat!("Drakonyx ", env!("CARGO_PKG_VERSION"),
                 "\n\nInterface, tabs and blocking: Rust\nAd blocking: EasyList and uBlock filters\nWeb engine: Microsoft WebView2 (Chromium)")),
             Cmd::Source => {
-                let at = self.add_tab("https://github.com/AkiraStryx/ember".into(), "Ember".into(), false);
+                let at = self.add_tab("https://github.com/AkiraStryx/drakonyx".into(), "Drakonyx".into(), false);
                 self.activate(at);
             },
             Cmd::Quit => post(Ev::Close),
@@ -1845,7 +1847,7 @@ impl App {
                 self.activate(at);
             }
             Cmd::UnlinkNord => if dialog::confirm(self.hwnd, "Unlink NordVPN",
-                "Unlink your NordVPN account?\n\nEmber will use your normal connection, open pages will reload and private tabs will lose their data.") {
+                "Unlink your NordVPN account?\n\nDrakonyx will use your normal connection, open pages will reload and private tabs will lose their data.") {
                 self.state.nord = None;
                 if let Some(v) = &self.vpn {
                     v.off();
@@ -2073,7 +2075,7 @@ impl App {
         self.place_all();
     }
 
-    /// The engine of an Ember that has just ended, such as the version before an update, may take a moment to go, and
+    /// The engine of a Drakonyx that has just ended, such as the version before an update, may take a moment to go, and
     /// lets nobody in who wants other options. Returns whether it is tried again, by `engine_gone`.
     fn engine_busy(&mut self, e: &windows::core::Error) -> bool {
         let again = e.code() == windows::Win32::Foundation::ERROR_INVALID_STATE.to_hresult() && self.engine_tries < 6;
@@ -2119,7 +2121,7 @@ impl App {
         }
         let Some(key) = n.key() else {
             v.hold(); // never fall back to the normal connection by itself
-            return alert("Ember can't read your NordVPN key any more, so pages are blocked.\n\nIn the menu, unlink NordVPN and link it again, or turn it off.");
+            return alert("Drakonyx can't read your NordVPN key any more, so pages are blocked.\n\nIn the menu, unlink NordVPN and link it again, or turn it off.");
         };
         let servers = n.servers();
         let known = !servers.is_empty();
@@ -2156,7 +2158,7 @@ impl App {
         if self.tell_linked && matches!(self.vpn_status(), Some(Status::On(_))) {
             self.tell_linked = false;
             self.refresh();
-            alert("NordVPN is linked, and Ember is connected through it.\n\nThe VPN button next to the address bar shows its state. \
+            alert("NordVPN is linked, and Drakonyx is connected through it.\n\nThe VPN button next to the address bar shows its state. \
                 While it is on, pages only load through NordVPN. Other programs are not affected.");
         }
         if matches!(self.vpn_status(), Some(Status::On(_) | Status::Off)) {
@@ -2712,7 +2714,7 @@ impl App {
                     post(Ev::Swept(n, true)); // or else the user is told, and tries again
                     if !ok { post(Ev::Tell("Some browsing data could not be deleted. Close other tabs and try again.")) }
                 }) {
-                    // Until it is done, nothing old is kept, and closing Ember doesn't undo it.
+                    // Until it is done, nothing old is kept, and closing Drakonyx doesn't undo it.
                     Ok(()) => {
                         self.sweep = n;
                         self.state.clear_pending = true;
@@ -2765,11 +2767,11 @@ impl App {
         };
         note(&match status {
             Status::On(server) => format!("Connected to {server}"),
-            Status::Off => "Off: Ember uses your normal connection".into(),
+            Status::Off => "Off: Drakonyx uses your normal connection".into(),
             Status::Connecting => "Connecting…".into(),
             Status::Failing => "Can't connect. Pages stay blocked until it does, or you turn it off".into(),
         });
-        item(menu, "Use NordVPN in Ember", Cmd::Vpn(!n.on), n.on);
+        item(menu, "Use NordVPN in Drakonyx", Cmd::Vpn(!n.on), n.on);
         if let Ok(places) = unsafe { CreatePopupMenu() } {
             item(places, "Fastest", Cmd::Country(None), n.country.is_none());
             for (id, name) in &n.countries {
@@ -2953,7 +2955,7 @@ impl App {
         self.icons.save(&self.dir, &self.kept_icons());
     }
 
-    /// Opens one of Ember's own pages: in this tab if it is blank, or the tab that already shows it.
+    /// Opens one of Drakonyx's own pages: in this tab if it is blank, or the tab that already shows it.
     fn open_own_page(&mut self, page: &str) {
         if let Some(i) = self.tabs.iter().position(|t| t.url == page && t.workspace == self.state.workspace) {
             return self.activate(i);
@@ -3063,7 +3065,7 @@ impl App {
             v.panel = Some(Panel {
                 title: if page == address::SETTINGS { "Settings" } else if page == address::WELCOME { ui::WELCOME } else if page == address::TABS { "Tabs" } else if page == address::PASSWORDS { "Passwords" } else if history { "History" } else if permissions { "Site permissions" } else { "Bookmarks" },
                 empty: if !query.is_empty() { "Nothing matches your search" } else if page == address::TABS { "No other tabs are open" }
-                    else if page == address::PASSWORDS { "No passwords yet. Ember offers to save them when you sign in, or import them in the menu" } else if history { "Pages you visit will be listed here. You can also import from another browser in the menu" }
+                    else if page == address::PASSWORDS { "No passwords yet. Drakonyx offers to save them when you sign in, or import them in the menu" } else if history { "Pages you visit will be listed here. You can also import from another browser in the menu" }
                     else if permissions { "No site has been allowed or refused anything yet" }
                     else { "Press Ctrl+D on a page to bookmark it, or import from another browser in the menu" },
                 rows,
@@ -3206,7 +3208,7 @@ impl App {
                     text += &format!("\n{} already here.", if o.repeated == 1 { "1 was".into() } else { format!("{} were", o.repeated) });
                 }
                 if o.unsupported > 0 {
-                    text += &format!("\n{} skipped: the other browser's own pages and scripts don't work in Ember.", o.unsupported);
+                    text += &format!("\n{} skipped: the other browser's own pages and scripts don't work in Drakonyx.", o.unsupported);
                 }
                 alert(&text);
             }
@@ -3228,7 +3230,7 @@ impl App {
                 if known > 0 {
                     text += &format!("\n{} already here.", if known == 1 { "1 was".into() } else { format!("{known} were") });
                 }
-                alert(&(text + "\n\nEmber keeps the last 90 days, up to 5,000 pages."));
+                alert(&(text + "\n\nDrakonyx keeps the last 90 days, up to 5,000 pages."));
             }
             Err(e) => alert(&format!("The history could not be imported.\n\n{e}")),
         }
@@ -3264,7 +3266,7 @@ impl App {
                 _ if t.crashed => Some((page::STOPPED.into(), "Press the button or F5 to load it again".into())),
                 Content::Creating => Some((String::new(), String::new())),
                 Content::Empty if t.private => Some(("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into())),
-                Content::Empty => Some(("Ember".into(), "Type a search or an address above".into())),
+                Content::Empty => Some(("Drakonyx".into(), "Type a search or an address above".into())),
             };
             v.again = t.crashed && !matches!(t.content, Content::Live(_));
             v.logo = (matches!(t.content, Content::Empty) && (t.url.is_empty() || t.url == address::WELCOME) && !t.crashed).then_some((t.id, t.private));
@@ -3273,7 +3275,7 @@ impl App {
         let logo = VIEW.with_borrow(|v| v.as_ref().and_then(|v| Some((v.logo_rect()?, v.logo?.1, v.logo?.0))));
         dust::show(self.hwnd, logo, t.url == address::WELCOME);
         unsafe {
-            let name = format!("{} - Ember", extras::title(t));
+            let name = format!("{} - Drakonyx", extras::title(t));
             if self.window_title != name {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(name.as_str()));
                 self.window_title = name;

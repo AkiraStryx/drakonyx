@@ -85,7 +85,7 @@ impl Icons {
         targets.into_iter().fold(false, |any, (url, exact)| self.put(url, exact, png.clone()) || any)
     }
 
-    /// Fills in icons from another browser. Those that Ember got from the page itself are kept.
+    /// Fills in icons from another browser. Those that Drakonyx got from the page itself are kept.
     pub fn import(&mut self, favicons: &Path, scratch: &Path, bookmarks: &[Bookmark]) -> Result<(), String> {
         let (mut pages, mut sites): (HashMap<&str, Vec<&str>>, HashMap<String, Vec<&str>>) = Default::default();
         for b in bookmarks.iter().filter(|b| !self.saved.get(&b.url).is_some_and(|s| s.exact)) {

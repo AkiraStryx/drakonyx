@@ -8,7 +8,7 @@ use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-/// The files that Ember adds to its copy of an extension, and the manifest as its maker wrote it.
+/// The files that Drakonyx adds to its copy of an extension, and the manifest as its maker wrote it.
 const WORKER: &str = "ember-worker.js";
 const SHIM: &str = "ember-shim.js";
 pub const ORIGINAL: &str = "ember-original.json";
@@ -18,14 +18,14 @@ const LOADED: &str = "loaded.json";
 /// What the user let extensions do beyond what they need to work.
 const GRANTED: &str = "granted.json";
 /// A service worker that has something to say asks for a window with this address and the extension's key.
-/// Websites can read the key if the extension lets them read all its files, so this only makes Ember ask the worker.
+/// Websites can read the key if the extension lets them read all its files, so this only makes Drakonyx ask the worker.
 const SAYS: &str = "about:blank#ember-";
 
 /// A shortcut of an extension.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Shortcut { pub key: u32, pub ctrl: bool, pub alt: bool, pub shift: bool, pub id: String, pub command: String }
 
-/// What Ember needs to know of one that is ready to be loaded.
+/// What Drakonyx needs to know of one that is ready to be loaded.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Ready {
     /// Only its own files know this, so a message with it is from its service worker.
@@ -59,7 +59,7 @@ pub fn page_script(id: &str, role: &str, hint: &str) -> String {
         ((w=>m=>w.postMessage(JSON.stringify(m)))(chrome.webview),'{role}',{})}}", shim(), Value::from(hint))
 }
 
-/// For everything of Ember's that pages get: extensions have a right to be left alone.
+/// For everything of Drakonyx's that pages get: extensions have a right to be left alone.
 pub fn not_in_extensions(js: &str) -> String {
     format!("if(location.protocol!=='chrome-extension:'){{{js}\n}}")
 }
@@ -77,7 +77,7 @@ fn parse(text: &[u8]) -> Option<Value> {
     serde_json::from_slice(text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text)).ok()
 }
 
-/// Gets an extension's folder ready for the engine: its service worker starts with Ember's script, which gives it tabs.
+/// Gets an extension's folder ready for the engine: its service worker starts with Drakonyx's script, which gives it tabs.
 /// Its own files stay as they are, except the manifest. `held`: the VPN is on, so it may not choose another way out.
 pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Result<Ready> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
@@ -174,7 +174,7 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
     if page {
         permissions.push("contextMenus".into()); // see `offer` in plugin.js
     }
-    // It would go before the way out that Ember has chosen.
+    // It would go before the way out that Drakonyx has chosen.
     let loose = |p: &str| REFUSED.contains(&p) || held && p == ROUTE;
     permissions.retain(|p| !loose(p));
     permissions.sort();
@@ -193,7 +193,7 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
         if !b.is_object() {
             *b = json!({});
         }
-        b["persistent"] = true.into(); // Ember couldn't wake it for a click
+        b["persistent"] = true.into(); // Drakonyx couldn't wake it for a click
         let (place, name) = match own {
             Some(p) => p.rsplit_once('/').map_or((String::new(), p.clone()), |(a, b)| (format!("{a}/"), b.into())),
             None => {
@@ -226,10 +226,10 @@ pub const ROUTE: &str = "proxy";
 
 /// Nobody gets these. What an extension sets with "privacy" stays set, and can show the real address in spite of the VPN
 /// (blockers ask for it, but do without). "debugger" and "pageCapture" would reach every file of this PC, as unpacked
-/// extensions may open them. "management" would switch others on that Ember has switched off.
+/// extensions may open them. "management" would switch others on that Drakonyx has switched off.
 const REFUSED: [&str; 4] = ["privacy", "debugger", "pageCapture", "management"];
 
-/// Names of files that only Ember may add to an extension.
+/// Names of files that only Drakonyx may add to an extension.
 pub fn is_reserved(name: &str) -> bool {
     let last = name.rsplit('/').next().unwrap_or(name).to_uppercase();
     [WORKER, SHIM, ORIGINAL, PAGE].iter().any(|n| n.to_uppercase() == last)
@@ -309,7 +309,7 @@ pub struct Found { pub id: String, pub on: bool, item: ICoreWebView2BrowserExten
 #[derive(PartialEq, Debug)]
 pub enum Step { Load(String), Turn(String, bool), Remove(String) }
 
-/// How to get from what the engine has, as (id, on), to what is wanted. `had`: the stamps of those that Ember loaded. `ready`: of those whose files are there.
+/// How to get from what the engine has, as (id, on), to what is wanted. `had`: the stamps of those that Drakonyx loaded. `ready`: of those whose files are there.
 pub fn plan(wanted: &[(String, bool)], has: &[(String, bool)], had: &BTreeMap<String, String>, ready: &BTreeMap<String, String>) -> Vec<Step> {
     let mut steps = vec![];
     for (id, _) in has {

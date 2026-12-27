@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Drakonyx</title>
+  <!-- tools/make-icon.py turns this into drakonyx.ico. It reads paths of M, Q and Z, circles, and the gradients.
+       "full" is for 32 pixels and up. "small" is for 16 to 24 pixels, where a rim and an iris would blur together. -->
+  <defs>
+    <radialGradient id="skin" gradientUnits="userSpaceOnUse" cx="122" cy="146" r="176">
+      <stop offset="0" stop-color="#5affaa"/>
+      <stop offset="0.36" stop-color="#22dca0"/>
+      <stop offset="0.62" stop-color="#14aebe"/>
+      <stop offset="1" stop-color="#7a4dff"/>
+    </radialGradient>
+    <radialGradient id="iris" gradientUnits="userSpaceOnUse" cx="122" cy="146" r="50">
+      <stop offset="0" stop-color="#f4ffd2"/>
+      <stop offset="0.45" stop-color="#c8ff8c"/>
+      <stop offset="1" stop-color="#3cf09a"/>
+    </radialGradient>
+  </defs>
+  <g id="full">
+    <path fill="url(#skin)" d="M2 150 Q56 68 140 64 Q206 62 254 14 Q254 84 238 140 Q212 230 116 230 Q46 230 2 150 Z"/>
+    <path fill="#0b0912" d="M32 150 Q74 92 134 91 Q190 91 214 137 Q172 203 116 203 Q64 203 32 150 Z"/>
+    <circle fill="url(#iris)" cx="122" cy="147" r="50"/>
+    <path fill="#0b0912" d="M122 97 Q152 147 122 197 Q92 147 122 97 Z"/>
+  </g>
+  <g id="small" display="none">
+    <path fill="url(#skin)" d="M0 152 Q50 66 140 62 Q206 60 256 8 Q258 88 242 144 Q216 238 118 238 Q40 238 0 152 Z"/>
+    <path fill="#0b0912" d="M120 76 Q168 150 120 224 Q72 150 120 76 Z"/>
+  </g>
+</svg>

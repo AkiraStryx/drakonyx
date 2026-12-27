@@ -67,7 +67,7 @@ const MY_RULES: &str = "\
 !   @@||example.com^                never block anything from example.com
 !   example.com##.newsletter        hide the parts of example.com that have the class \"newsletter\"
 !
-! Save this file, then have Ember load the block lists again.
+! Save this file, then have Drakonyx load the block lists again.
 
 ";
 
@@ -84,7 +84,7 @@ pub struct Shields {
     pub off: RefCell<BTreeSet<String>>,
     /// Off on every site.
     pub all_off: std::cell::Cell<bool>,
-    /// Sites on the block lists that the user opened anyway, until Ember closes.
+    /// Sites on the block lists that the user opened anyway, until Drakonyx closes.
     pub passed: RefCell<BTreeSet<String>>,
     /// The latest early scripts, by host. The engine puts their parts in a different order each time it is asked,
     /// and a page must get the very same one again to notice that it has it already.
@@ -288,7 +288,7 @@ pub fn collapse_script(url: &str) -> String {
     format!("window.{}?.([],{})", mark(), serde_json::to_string(url).unwrap_or_default())
 }
 
-/// Names what Ember adds to a page. It is random, so that websites can't block it by its name. A page that searches
+/// Names what Drakonyx adds to a page. It is random, so that websites can't block it by its name. A page that searches
 /// for something like it can find it.
 fn mark() -> &'static str {
     use std::hash::{BuildHasher, RandomState};
@@ -519,7 +519,7 @@ fn tidy(dir: &Path, lists: &[List]) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         let removed = name.starts_with("extra-") && name.ends_with(".txt") && lists.iter().all(|l| l.file != name);
-        // Recent ones may belong to another Ember that is running.
+        // Recent ones may belong to another Drakonyx that is running.
         let left = name.ends_with(".part") && age(&entry.path()).is_none_or(|a| a > Duration::from_secs(3600));
         if removed || left {
             let _ = fs::remove_file(entry.path());
@@ -637,7 +637,7 @@ fn for_this_browser(text: &str) -> String {
     out
 }
 
-/// Ember can do what uBlock Origin can in Chrome. As there, `&&` and `||` are taken from left to right,
+/// Drakonyx can do what uBlock Origin can in Chrome. As there, `&&` and `||` are taken from left to right,
 /// and a condition nobody knows holds.
 fn holds(condition: &str) -> bool {
     let condition = condition.trim();
@@ -922,7 +922,7 @@ mod tests {
     const PAGE: &str = "https://news.test/";
     const COOKIES: &str = "https://lists.test/cookies.txt";
 
-    /// A new empty folder, as Ember's data folder.
+    /// A new empty folder, as Drakonyx's data folder.
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ember-shields-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1017,10 +1017,10 @@ mod tests {
         let dir = folder("crash");
         let web = [(COOKIES, "||cookies.test^")];
         run(&dir, &[COOKIES], false, &web);
-        // The list was removed, but Ember ended before it could do anything about that.
+        // The list was removed, but Drakonyx ended before it could do anything about that.
         let (sent, _) = run(&dir, &[], false, &[]);
         assert!(!blocks(sent.last().unwrap(), "cookies.test"));
-        // The user's rules changed while Ember wasn't running.
+        // The user's rules changed while Drakonyx wasn't running.
         fs::write(rules_file(&dir), "||mine.test^").unwrap();
         assert!(blocks(run(&dir, &[], false, &[]).0.last().unwrap(), "mine.test"));
         assert_eq!(run(&dir, &[], false, &[]).0.len(), 1); // and now all is up to date
@@ -1034,7 +1034,7 @@ mod tests {
         assert!(sent.len() == 2 && blocks(&sent[1], "second.test") && !blocks(&sent[1], "mine.test"));
         fs::remove_file(&key).unwrap();
         assert_eq!(run(&dir, &[], false, &[]).0.len(), 2);
-        // A list was replaced, but Ember ended before compiling it.
+        // A list was replaced, but Drakonyx ended before compiling it.
         fs::write(dir.join("filters/easylist.txt"), "||replaced.test^").unwrap();
         assert!(blocks(run(&dir, &[], false, &[]).0.last().unwrap(), "replaced.test"));
         // Damaged.

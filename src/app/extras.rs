@@ -516,7 +516,7 @@ impl App {
         });
     }
 
-    /// Looks for a newer version. By itself, Ember asks at most every few hours.
+    /// Looks for a newer version. By itself, Drakonyx asks at most every few hours.
     fn check_update(&mut self, manual: bool) {
         self.update_at = Instant::now() + Duration::from_secs(3600);
         let target = self.hwnd.0 as isize;
@@ -534,7 +534,7 @@ impl App {
                 lost.push(what);
             }
         }
-        if !lost.is_empty() && !dialog::confirm(self.hwnd, "Update Ember", &format!("Ember will close and open again.\n\n{}\n\nUpdate now?", lost.join("\n"))) {
+        if !lost.is_empty() && !dialog::confirm(self.hwnd, "Update Drakonyx", &format!("Drakonyx will close and open again.\n\n{}\n\nUpdate now?", lost.join("\n"))) {
             return;
         }
         // Tabs that would not come back by themselves.
@@ -552,7 +552,7 @@ impl App {
 
     /// Small things that are checked now and then.
     pub(super) fn look_after(&mut self) {
-        // Ember may stay open for weeks, and YouTube's ads change within days.
+        // Drakonyx may stay open for weeks, and YouTube's ads change within days.
         if Instant::now() >= self.lists_at {
             self.lists_at = Instant::now() + Duration::from_secs(3600);
             if shields::outdated(&self.dir, &self.state.lists) {
@@ -752,7 +752,7 @@ impl App {
         true
     }
 
-    /// A page finished loading while Ember is ending.
+    /// A page finished loading while Drakonyx is ending.
     pub(super) fn emptied(&mut self, id: u32) {
         let Some(l) = self.index(id).filter(|_| self.emptying == Some(id)).and_then(|i| self.tabs[i].live()) else { return };
         if l.source() == "about:blank" {
@@ -884,7 +884,7 @@ impl App {
 
     fn import_passwords(&mut self) {
         if !dialog::confirm(self.hwnd, "Import passwords", "First export your passwords from the other browser. In Chrome: Passwords and autofill > Google Password Manager > Settings > Export passwords.\n\n\
-            That file can be read by anyone who opens it, so Ember offers to delete it afterwards.\n\nChoose the file now?") {
+            That file can be read by anyone who opens it, so Drakonyx offers to delete it afterwards.\n\nChoose the file now?") {
             return;
         }
         let mut name = [0u16; 1024];
@@ -1068,7 +1068,7 @@ impl App {
         let t = &self.tabs[self.active];
         if let Some(h) = self.site() {
             let (ads, pop_ups) = (t.shared.blocked.get() as usize, t.shared.popups.borrow().len());
-            note(menu, &format!("Ember Shield on {h}: {} and {} blocked", count(ads, "ad or tracker").replace("ad or trackers", "ads and trackers"), count(pop_ups, "pop-up")));
+            note(menu, &format!("Drakonyx Shield on {h}: {} and {} blocked", count(ads, "ad or tracker").replace("ad or trackers", "ads and trackers"), count(pop_ups, "pop-up")));
             line(menu);
             if self.state.block_ads {
                 item(menu, "Block ads and trackers on this site", Cmd::Shields, self.shields.enabled_for(&t.url));
@@ -1102,7 +1102,7 @@ impl App {
     }
 
     fn fill_pop_ups(&self, menu: HMENU, item: Items) {
-        note(menu, "Ember blocked these pop-ups");
+        note(menu, "Drakonyx blocked these pop-ups");
         self.fill_blocked(menu, item);
         line(menu);
         if let Some(h) = self.site() {
@@ -1122,7 +1122,7 @@ impl App {
         icon("\u{E90C}");
         sub(menu, "NordVPN", |m| self.fill_vpn(m, item));
         icon("\u{E72E}");
-        sub(menu, "Ember Shield", |m| self.fill_shield(m, item));
+        sub(menu, "Drakonyx Shield", |m| self.fill_shield(m, item));
         icon("\u{EA18}");
         sub(menu, "Extensions", |m| self.fill_addons(m, item));
         icon(addons::PUZZLE);
@@ -1209,13 +1209,13 @@ impl App {
         sub(menu, "Help", |m| {
             item(m, "Default browser…", Cmd::Default, setup::is_default());
             match &self.update {
-                Update::Ready { version, .. } => item(m, &format!("Update to Ember {version} now"), Cmd::InstallUpdate, false),
+                Update::Ready { version, .. } => item(m, &format!("Update to Drakonyx {version} now"), Cmd::InstallUpdate, false),
                 _ => item(m, "Check for updates", Cmd::UpdatePage, false),
             }
             if self.reportable().is_some() {
                 item(m, "Report a broken site…", Cmd::ReportSite, false);
             }
-            item(m, "About Ember", Cmd::About, false);
+            item(m, "About Drakonyx", Cmd::About, false);
         });
         icon("\u{E897}");
         item(menu, "Settings", Cmd::Settings, false);
@@ -1576,7 +1576,7 @@ impl App {
                 self.keep_site(&s);
             },
             Cmd::PopUpsHere => if let Some(h) = self.site() {
-                // For a private tab only until Ember closes, like its other exceptions.
+                // For a private tab only until Drakonyx closes, like its other exceptions.
                 let allow = !self.guard.popup_sites.borrow().contains(&h);
                 if allow { self.guard.popup_sites.borrow_mut().insert(h.clone()); } else { self.guard.popup_sites.borrow_mut().remove(&h); }
                 if !self.tabs[self.active].private {
@@ -1740,7 +1740,7 @@ impl App {
                 if let Some(text) = dialog::ask(self.hwnd, "My own colour", "A colour such as #ff7a3d, or nothing for the theme's own:", &now, false) {
                     let color = ui::parse_color(&text);
                     if color.is_none() && !text.is_empty() {
-                        return alert("That isn't a colour Ember knows. Use a form such as #ff7a3d.");
+                        return alert("That isn't a colour Drakonyx knows. Use a form such as #ff7a3d.");
                     }
                     self.state.accent = color;
                     self.apply_theme();
@@ -1779,7 +1779,7 @@ impl App {
                 let t = &self.tabs[self.active];
                 if let Some(l) = t.live() {
                     let id = t.id;
-                    tools::read(&l.view, true, move |ok| post(if ok { Ev::Reading(id) } else { Ev::Tell("Ember didn't find an article on this page.") }));
+                    tools::read(&l.view, true, move |ok| post(if ok { Ev::Reading(id) } else { Ev::Tell("Drakonyx didn't find an article on this page.") }));
                 }
             }
             Cmd::PopOut => if let Some(l) = self.tabs[self.active].live() {
@@ -1843,7 +1843,7 @@ impl App {
             }
             Cmd::ClearOnExit => {
                 if !self.state.clear_on_exit && !dialog::confirm(self.hwnd, "Clear browsing data on exit",
-                    "Every time you close Ember, delete cookies, site data, cached files and history?\n\nYou will have to sign in to websites again each time. Bookmarks, passwords and open tabs are kept.") {
+                    "Every time you close Drakonyx, delete cookies, site data, cached files and history?\n\nYou will have to sign in to websites again each time. Bookmarks, passwords and open tabs are kept.") {
                     return;
                 }
                 self.state.clear_on_exit = !self.state.clear_on_exit;

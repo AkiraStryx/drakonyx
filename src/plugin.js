@@ -1,7 +1,7 @@
 // What extensions expect of a browser, in a web engine without tabs: every page is alone in a "window" of its own there.
-// Runs before the extension's own code, in its service worker and in its pages. `ask` tells Ember what to do, `role` is
+// Runs before the extension's own code, in its service worker and in its pages. `ask` tells Drakonyx what to do, `role` is
 // "worker", "page" (in a tab), "popup" or "side" (in the side panel), `hint` the address of the tab in front when a pop-up opens.
-// This text is in the extension's own reach. Ember only does for a message what any extension may ask for.
+// This text is in the extension's own reach. Drakonyx only does for a message what any extension may ask for.
 ((ask, role, hint) => {
   'use strict';
   const C = globalThis.chrome, T = C?.tabs, W = C?.windows, A = C?.action ?? C?.browserAction ?? C?.pageAction, R = C?.runtime;
@@ -29,7 +29,7 @@
   };
   const put = (o, n, f) => { if (typeof o?.[n] === 'function') try { o[n] = both(f) } catch {} };
 
-  // Ember gives nobody "privacy", but blockers don't even start without it. This looks the same and changes nothing.
+  // Drakonyx gives nobody "privacy", but blockers don't even start without it. This looks the same and changes nothing.
   if (!C.privacy) {
     const event = { addListener() {}, removeListener() {}, hasListener: () => false };
     const setting = { get: both(() => ({ value: false, levelOfControl: 'not_controllable' })), set: both(() => {}), clear: both(() => {}), onChange: event };
@@ -44,7 +44,7 @@
   const marks = async key => ((await locks?.query().catch(() => null))?.held ?? []).filter(l => l.name.startsWith(key)).map(l => l.name.slice(key.length).split(' ').map(Number));
   const hold = name => new Promise(held => locks.request(name, { mode: 'shared' }, () => new Promise(free => held(free))));
   const panels = async () => (await marks(PANEL)).map(m => m[0]);
-  /** The tab in front as Ember knows it: 0 if nobody said, -1 if it is a private one. */
+  /** The tab in front as Drakonyx knows it: 0 if nobody said, -1 if it is a private one. */
   const told = async () => (await marks(FRONT)).sort((x, y) => y[0] - x[0])[0]?.[1] ?? 0;
 
   // The pop-up and the side panel are pages like any other to the engine, but are never the tab that is meant.
@@ -84,7 +84,7 @@
   put(T, 'get', async id => { await opened(); return mark(await t.get(id), await current()) });
   if (mine) put(T, 'getCurrent', async () => undefined);
 
-  // The engine gives no tab back for one that it leaves to Ember.
+  // The engine gives no tab back for one that it leaves to Drakonyx.
   let line = Promise.resolve();
   const open = (url, back) => line = line.catch(() => {}).then(async () => {
     const before = new Set((await t.query({})).map(x => x.id));
@@ -98,7 +98,7 @@
     return { id: -1, index: 0, windowId: -1, active: !back, highlighted: !back, pinned: false, incognito: false, url: '', pendingUrl: url };
   });
   const show = async id => {
-    // Ember doesn't know the engine's numbers, but they go up with every page.
+    // Drakonyx doesn't know the engine's numbers, but they go up with every page.
     const list = (await t.query({})).sort((x, y) => x.id - y.id), at = list.findIndex(x => x.id === id);
     if (at < 0) throw Error(`No tab with id: ${id}.`);
     if (id === (await current())?.id) return;
@@ -119,7 +119,7 @@
     if (x) await show(x.id);
     return front();
   });
-  // Ember unloads tabs itself. The engine would put another page in the tab's place, which Ember has no hold on.
+  // Drakonyx unloads tabs itself. The engine would put another page in the tab's place, which Drakonyx has no hold on.
   put(T, 'discard', async id => typeof id === 'number' ? T.get(id) : undefined);
   // Without a tab these mean the one in front, not the pop-up.
   for (const n of ['reload', 'goBack', 'goForward', 'getZoom', 'getZoomSettings', 'detectLanguage', 'setZoom', 'setZoomSettings', 'executeScript', 'insertCSS', 'removeCSS']) {
@@ -131,7 +131,7 @@
     return t.captureVisibleTab((await current())?.windowId, (typeof id === 'object' ? id : o) ?? {});
   });
 
-  /** One of the extension's own windows, or else Ember's. */
+  /** One of the extension's own windows, or else Drakonyx's. */
   const shape = async (id, o) => {
     await opened();
     const now = await current(), own = windows.has(id), x = own ? { windowId: id } : now;
@@ -173,11 +173,11 @@
       let its = (await t.query({})).filter(x => x.windowId === id && (windows.has(id) || (x.url || x.pendingUrl || '').startsWith(R.getURL(''))));
       // A page that closes "its window".
       if (!its.length && role === 'page' && !windows.has(id)) its = [await t.getCurrent()].filter(Boolean);
-      if (!its.length) throw Error(windows.has(id) ? `No window with id: ${id}.` : 'Ember only closes windows that the extension opened.');
+      if (!its.length) throw Error(windows.has(id) ? `No window with id: ${id}.` : 'Drakonyx only closes windows that the extension opened.');
       await Promise.all(its.map(x => close(x.id)));
     });
   }
-  // Its size and place are Ember's business.
+  // Its size and place are Drakonyx's business.
   put(W, 'update', async (id, o) => {
     if (!(id > 0)) return front();
     await opened();
@@ -200,7 +200,7 @@
     add(f);
   };
 
-  // Would open a page when the extension is removed, in a window outside Ember.
+  // Would open a page when the extension is removed, in a window outside Drakonyx.
   put(R, 'setUninstallURL', async () => undefined);
   put(R, 'openOptionsPage', async () => ask({ do: 'options' }));
   put(A, 'openPopup', async () => ask({ do: 'popup' }));
@@ -254,7 +254,7 @@
     });
   }
 
-  // Signing in at a website: in a tab of Ember's, where the user sees which one it is. The answer comes to the worker, which
+  // Signing in at a website: in a tab of Drakonyx's, where the user sees which one it is. The answer comes to the worker, which
   // hands it on to a page that asked. If nothing is to be shown, the engine tries on its own, and it only knows this extension's address.
   const I = C.identity, signing = new Map();
   if (typeof I?.launchWebAuthFlow === 'function') {
@@ -274,7 +274,7 @@
         });
       } finally { clearInterval(awake); heard?.close(); signing.delete(n) }
     });
-    // Ember has no Google account, and so nothing of one to forget.
+    // Drakonyx has no Google account, and so nothing of one to forget.
     put(I, 'getAuthToken', async () => { throw Error('This API is not supported: the browser has no Google account. Use launchWebAuthFlow instead.') });
     put(I, 'removeCachedAuthToken', async () => undefined);
     put(I, 'clearAllCachedAuthTokens', async () => undefined);
@@ -311,7 +311,7 @@
   }
 
   if (role === 'worker') {
-    // An item in the menu of a page is the engine's only way to give an extension that page (`activeTab`). Ember picks it itself.
+    // An item in the menu of a page is the engine's only way to give an extension that page (`activeTab`). Drakonyx picks it itself.
     const M = C.contextMenus, clicked = M?.onClicked, ITEM = 'ember-this-page';
     let given = null;
     if (clicked) {
@@ -361,17 +361,17 @@
     return;
   }
 
-  // Text that isn't saved yet must not be lost when Ember frees memory.
+  // Text that isn't saved yet must not be lost when Drakonyx frees memory.
   if (role !== 'popup') addEventListener('input', () => ask({ do: 'typed' }), { capture: true, once: true, passive: true });
   if (mine && top === self) mine.then(id => id && hold((role === 'side' ? PANEL : POPUP) + id));
   if (role === 'side' && top === self) {
     let n = 0, free = null, line = Promise.resolve();
-    // Ember only says which of the engine's pages is in front, in the order they were made.
+    // Drakonyx only says which of the engine's pages is in front, in the order they were made.
     C.webview.addEventListener('message', ({ data: m }) => {
       if (m?.ember !== 'front') return;
       const turn = ++n;
       line = line.then(async () => {
-        // No number: a page that the engine doesn't know, such as Ember's own.
+        // No number: a page that the engine doesn't know, such as Drakonyx's own.
         const at = m.at ?? -2;
         let id = at === -1 ? -1 : 0;
         for (let k = 0; at >= 0 && !id && k < 20 && turn === n; k++) {

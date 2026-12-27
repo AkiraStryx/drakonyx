@@ -1,11 +1,11 @@
 fn main() {
-    println!("cargo:rerun-if-changed=assets/ember.ico");
-    println!("cargo:rerun-if-changed=assets/ember.manifest");
+    println!("cargo:rerun-if-changed=assets/drakonyx.ico");
+    println!("cargo:rerun-if-changed=assets/drakonyx.manifest");
     winresource::WindowsResource::new()
-        .set("FileDescription", "Ember")
-        .set("ProductName", "Ember")
-        .set_icon_with_id("assets/ember.ico", "1")
-        .set_manifest_file("assets/ember.manifest")
+        .set("FileDescription", "Drakonyx")
+        .set("ProductName", "Drakonyx")
+        .set_icon_with_id("assets/drakonyx.ico", "1")
+        .set_manifest_file("assets/drakonyx.manifest")
         .compile()
         .expect("embedding the icon");
 }

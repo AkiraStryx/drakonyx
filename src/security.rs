@@ -7,11 +7,11 @@ use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet}, net:
 #[derive(Default)]
 pub struct Guard {
     pub https: Cell<bool>,
-    /// Sites the user agreed to open without HTTPS, until Ember closes.
+    /// Sites the user agreed to open without HTTPS, until Drakonyx closes.
     pub plain: RefCell<HashSet<String>>,
     /// Kinds of permission that are refused everywhere.
     pub refused: RefCell<BTreeSet<i32>>,
-    /// Pages report sign-ins, so that Ember can offer to save them.
+    /// Pages report sign-ins, so that Drakonyx can offer to save them.
     pub logins: Cell<bool>,
     /// Pages may open windows only after a click, except on the sites that may always.
     pub block_popups: Cell<bool>,
@@ -43,7 +43,7 @@ impl Guard {
 /// What is known about a window that a page wants to open.
 #[derive(Clone, Copy, Default)]
 pub struct Window {
-    /// Ember's own pages are not for websites to open.
+    /// Drakonyx's own pages are not for websites to open.
     pub own: bool,
     /// Its address is on the block lists.
     pub ad: bool,
@@ -75,9 +75,9 @@ pub fn note_popup(list: &mut Vec<String>, url: String) -> bool {
     new
 }
 
-/// Ember's own scheme, however it is written.
+/// Drakonyx's own scheme, however it is written.
 pub fn own(url: &str) -> bool {
-    url.trim_start().get(..6).is_some_and(|s| s.eq_ignore_ascii_case("ember:"))
+    ["drakonyx:", "ember:"].iter().any(|own| url.trim_start().get(..own.len()).is_some_and(|s| s.eq_ignore_ascii_case(own)))
 }
 
 /// Where people sign in for other sites.
@@ -222,7 +222,7 @@ mod tests {
     fn notes_refused_windows() {
         let mut list = vec![];
         assert!(note_popup(&mut list, "https://a.com/".into()));
-        for no in ["https://a.com/", "", "about:blank", "ember:settings", "javascript:x()", "file:///C:/x", &format!("https://a.com/{}", "x".repeat(2000))] {
+        for no in ["https://a.com/", "", "about:blank", "drakonyx:settings", "javascript:x()", "file:///C:/x", &format!("https://a.com/{}", "x".repeat(2000))] {
             assert!(!note_popup(&mut list, no.into()), "{no}");
         }
         for n in 0..30 {
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn own_and_sign_in_addresses() {
-        assert!(own("ember:settings") && own(" EMBER:x") && !own("https://ember:1/") && !own("embér:x") && !own(""));
+        assert!(own("drakonyx:settings") && own(" DRAKONYX:x") && own("Ember:settings") && !own("https://drakonyx:1/") && !own("embér:x") && !own(""));
         for yes in ["https://www.facebook.com/two_step_verification/two_factor/?encrypted_context=x", "https://m.facebook.com/login.php", "https://www.facebook.com/checkpoint/?next",
             "https://facebook.com/login", "https://www.instagram.com/accounts/login/"] {
             assert!(signing_in(yes) && awaits_approval(yes), "{yes}");

@@ -1,7 +1,7 @@
-//! Keeps the installed Ember up to date. A small signed file on a web server names the newest version. Its
-//! package is downloaded while Ember runs, and installed when the user asks or before Ember next opens.
+//! Keeps the installed Drakonyx up to date. A small signed file on a web server names the newest version. Its
+//! package is downloaded while Drakonyx runs, and installed when the user asks or before Drakonyx next opens.
 //!
-//! What the server sends is only believed if it is signed with the key of whoever makes Ember, so neither
+//! What the server sends is only believed if it is signed with the key of whoever makes Drakonyx, so neither
 //! the server nor the connection has to be trusted. `tools/make-release.ps1` makes the signed file.
 
 use crate::{setup, shields, store::{self, write_atomic}};
@@ -18,33 +18,36 @@ use windows::Win32::{
     System::{Registry::*, SystemInformation::GetSystemDirectoryW, Threading::*},
 };
 
-/// Where the signed file is, such as "https://github.com/OWNER/REPO/releases/latest/download/ember.update".
+/// Where the signed file is, such as "https://github.com/OWNER/REPO/releases/latest/download/drakonyx.update".
 /// Empty: updates aren't set up yet.
-const ADDRESS: &str = "https://github.com/AkiraStryx/ember/releases/latest/download/ember.update";
+const ADDRESS: &str = "https://github.com/AkiraStryx/drakonyx/releases/latest/download/drakonyx.update";
 /// The public keys that updates may be signed with, one to a line. Empty: updates aren't set up yet.
 const KEYS: &str = include_str!("../assets/update.pub");
 /// Signed along with the file, so that a signature made for anything else is no good here.
+/// The browser's first name stays in here: the versions that still have it only accept this.
 const PURPOSE: &[u8] = b"Ember update 1\n";
 
 const MAX_INFO: u64 = 64 * 1024;
 const MAX_PACKAGE: u64 = 200 * 1024 * 1024;
 const EVERY: u64 = 6 * 3600;
-/// How often Ember tries to install a version by itself.
+/// How often Drakonyx tries to install a version by itself.
 const MAX_TRIES: u32 = 2;
-/// An installation that takes longer than this many seconds no longer keeps Ember from opening.
+/// An installation that takes longer than this many seconds no longer keeps Drakonyx from opening.
 const PATIENCE: u64 = 600;
 
-const INFO: &str = "ember.update";
-const PACKAGE: &str = "EmberSetup.msi";
-const HELPER: &str = "EmberUpdate.exe";
+const INFO: &str = "drakonyx.update";
+const PACKAGE: &str = "DrakonyxSetup.msi";
+const HELPER: &str = "DrakonyxUpdate.exe";
+/// What they were called when the browser was called Ember. The update that brought the new name leaves them.
+const OLD_FILES: [&str; 3] = ["ember.update", "EmberSetup.msi", "EmberUpdate.exe"];
 const LOCK: &str = "installing";
 const HELPER_ARG: &str = "--install-update";
-/// Ember is opened with this after an update that failed, so that it doesn't try again at once.
+/// Drakonyx is opened with this after an update that failed, so that it doesn't try again at once.
 const SKIP_ARG: &str = "--no-update";
 
-const NOT_INSTALLED: &str = "This copy of Ember wasn't installed, so it can't update itself. Install it with EmberSetup.msi.";
+const NOT_INSTALLED: &str = "This copy of Drakonyx wasn't installed, so it can't update itself. Install it with DrakonyxSetup.msi.";
 const OFFLINE: &str = "The update could not be downloaded. Check your internet connection and try again.";
-const UNTRUSTED: &str = "The update was ignored, because it isn't signed by the maker of Ember.";
+const UNTRUSTED: &str = "The update was ignored, because it isn't signed by the maker of Drakonyx.";
 const BAD_FILE: &str = "The downloaded update was incomplete or changed on the way, so it was deleted.";
 const DISK: &str = "The update could not be saved. Check that there is enough space on the disk.";
 
@@ -52,7 +55,7 @@ const DISK: &str = "The update could not be saved. Check that there is enough sp
 pub enum Status {
     NotSetUp,
     Idle,
-    /// When Ember last asked.
+    /// When Drakonyx last asked.
     UpToDate(SystemTime),
     Checking,
     /// Percent.
@@ -159,7 +162,7 @@ fn read_small(file: &Path) -> Option<Vec<u8>> {
     (data.len() as u64 <= MAX_INFO).then_some(data)
 }
 
-/// What Ember remembers about updating.
+/// What Drakonyx remembers about updating.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Record {
@@ -185,7 +188,7 @@ impl Record {
     fn failure(&self, version: &str) -> Option<String> {
         let given_up = self.tries(version) >= MAX_TRIES;
         let text = self.failed.as_deref().filter(|_| self.version == version).or(given_up.then_some("It didn't finish."))?;
-        Some(format!("Ember {version} could not be installed. {text}{}", if given_up { " Ember won't try again by itself." } else { "" }))
+        Some(format!("Drakonyx {version} could not be installed. {text}{}", if given_up { " Drakonyx won't try again by itself." } else { "" }))
     }
 }
 
@@ -199,7 +202,7 @@ fn folder(data: &Path) -> PathBuf {
 
 static TURN: AtomicU64 = AtomicU64::new(0);
 
-/// Ends downloads: they may not use the VPN yet that was switched on since, or Ember closes.
+/// Ends downloads: they may not use the VPN yet that was switched on since, or Drakonyx closes.
 pub fn stop() {
     TURN.fetch_add(1, SeqCst);
 }
@@ -212,7 +215,7 @@ pub fn turn() -> u64 {
 /// Held by whatever changes the files of an update.
 static BUSY: Mutex<()> = Mutex::new(());
 
-/// What to show before anything was asked. `data` is Ember's data folder, here and below.
+/// What to show before anything was asked. `data` is Drakonyx's data folder, here and below.
 pub fn status(data: &Path) -> Status {
     Source::get().map_or(Status::NotSetUp, |s| s.status(&folder(data)))
 }
@@ -363,19 +366,19 @@ fn open_package(dir: &Path, info: &Info) -> io::Result<File> {
     open_checked(&dir.join(PACKAGE), info)
 }
 
-/// Installs the downloaded version. After `Ok`, Ember has to close (as if the user closed it): a helper waits a
-/// minute for that, installs, and opens Ember again, which then gets `links` from `at_start`.
+/// Installs the downloaded version. After `Ok`, Drakonyx has to close (as if the user closed it): a helper waits a
+/// minute for that, installs, and opens Drakonyx again, which then gets `links` from `at_start`.
 pub fn install(data: &Path, links: &[String]) -> Result<(), String> {
     let source = Source::get().ok_or("Updates aren't set up yet.")?;
     if !can_install() {
         return Err(NOT_INSTALLED.into());
     }
-    let _busy = BUSY.try_lock().map_err(|_| "Ember is just looking for a newer version. Try again in a moment.")?;
+    let _busy = BUSY.try_lock().map_err(|_| "Drakonyx is just looking for a newer version. Try again in a moment.")?;
     launch(&folder(data), &source, links, &spawn_helper)
 }
 
-/// To be called with the links from the command line, once it is clear that no other Ember is open and before
-/// there is a window. Returns the links to open. None: an update is being installed, and Ember has to end now,
+/// To be called with the links from the command line, once it is clear that no other Drakonyx is open and before
+/// there is a window. Returns the links to open. None: an update is being installed, and Drakonyx has to end now,
 /// having changed nothing. It is opened again afterwards, with the links.
 pub fn at_start(data: &Path, automatic: bool, links: Vec<String>) -> Option<Vec<String>> {
     let dir = folder(data);
@@ -427,12 +430,12 @@ fn launch(dir: &Path, source: &Source, links: &[String], spawn: Spawn) -> Result
     })
 }
 
-/// The installer replaces ember.exe, which therefore can't be running: a copy of it does the work.
+/// The installer replaces drakonyx.exe, which therefore can't be running: a copy of it does the work.
 fn spawn_helper(dir: &Path) -> io::Result<()> {
     let helper = dir.join(HELPER);
     fs::copy(std::env::current_exe()?, &helper)?;
     let mut child = helper_command(&helper, std::process::id()).spawn()?;
-    // From then on, an Ember that is started meanwhile knows about it.
+    // From then on, a Drakonyx that is started meanwhile knows about it.
     let start = Instant::now();
     while !lock_held(dir) {
         if child.try_wait()?.is_some() || start.elapsed().as_secs() >= 10 {
@@ -450,7 +453,7 @@ fn helper_command(helper: &Path, parent: u32) -> Command {
     c
 }
 
-/// Shows only a progress bar. At this level the package also opens Ember when it is done.
+/// Shows only a progress bar. At this level the package also opens Drakonyx when it is done.
 fn installer_command(package: &Path) -> Command {
     let mut c = Command::new(system().join("msiexec.exe"));
     c.arg("/i").arg(package).args(["/passive", "/norestart"]).current_dir(system());
@@ -482,11 +485,11 @@ pub fn run() -> Option<i32> {
 
 #[derive(PartialEq, Debug)]
 enum Done {
-    /// The package opened Ember.
+    /// The package opened Drakonyx.
     Installed,
-    /// Ember was closed, and has to be opened again.
+    /// Drakonyx was closed, and has to be opened again.
     Failed,
-    /// Ember is still open, or another helper is at work.
+    /// Drakonyx is still open, or another helper is at work.
     Nothing,
 }
 
@@ -519,7 +522,7 @@ fn help(dir: &Path, source: &Source, closed: &dyn Fn() -> bool, run: &dyn Fn(Com
             }
             // Stays open, and so unchanged, until Windows Installer has ended.
             Ok(_package) => match run(installer_command(&dir.join(PACKAGE))) {
-                // The others: Windows wants to restart to finish. The package has opened Ember by then.
+                // The others: Windows wants to restart to finish. The package has opened Drakonyx by then.
                 Ok(0 | 3010 | 1641) => return Done::Installed,
                 Ok(n) => {
                     code = Some(n);
@@ -556,7 +559,7 @@ fn lock_held(dir: &Path) -> bool {
     OpenOptions::new().write(true).share_mode(0).open(dir.join(LOCK)).is_err_and(|e| e.raw_os_error() == Some(32))
 }
 
-/// If Windows Installer never ends, Ember still has to open some time.
+/// If Windows Installer never ends, Drakonyx still has to open some time.
 fn is_installing(dir: &Path) -> bool {
     lock_held(dir) && now().abs_diff(Record::load(dir).started) < PATIENCE
 }
@@ -580,7 +583,7 @@ fn add_links(dir: &Path, links: &[String]) -> io::Result<()> {
     write_atomic(&file, &serde_json::to_vec(&all)?)
 }
 
-/// The links that were left for this Ember, and then the given ones.
+/// The links that were left for this Drakonyx, and then the given ones.
 fn take_links(dir: &Path, links: Vec<String>) -> Vec<String> {
     let file = dir.join("links.json");
     let left: Vec<String> = fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
@@ -595,9 +598,9 @@ fn tidy(dir: &Path, source: &Source) {
     if files.len() > 1 {
         let _ = Record { checked: Record::load(dir).checked, ..Default::default() }.save(dir);
     }
-    // The helper ends a moment after the new Ember has started.
+    // The helper ends a moment after the new Drakonyx has started.
     for _ in 0..40 {
-        let left = files.iter().filter(|f| fs::remove_file(dir.join(f)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)).count();
+        let left = files.iter().chain(&OLD_FILES).filter(|f| fs::remove_file(dir.join(f)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)).count();
         if left == 0 {
             break;
         }
@@ -605,12 +608,12 @@ fn tidy(dir: &Path, source: &Source) {
     }
 }
 
-/// The ember.exe that the package installed.
+/// The drakonyx.exe that the package installed.
 fn installed() -> Option<PathBuf> {
     let mut path = [0u16; 1024];
     let mut size = size_of_val(&path) as u32;
     unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\ember.exe"), None, RRF_RT_REG_SZ, None,
+        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\drakonyx.exe"), None, RRF_RT_REG_SZ, None,
             Some(path.as_mut_ptr() as _), Some(&mut size)).ok().ok()?
     };
     let n = path.iter().position(|c| *c == 0)?;
@@ -621,7 +624,7 @@ fn same(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether this is the installed Ember with the user's own data: the package closes, replaces and opens only that one.
+/// Whether this is the installed Drakonyx with the user's own data: the package closes, replaces and opens only that one.
 fn can_install() -> bool {
     std::env::var_os("EMBER_DATA_DIR").is_none() && matches!((std::env::current_exe(), installed()), (Ok(e), Some(i)) if same(&e, &i))
 }
@@ -632,7 +635,7 @@ mod tests {
     use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair}};
     use std::{cell::{Cell, RefCell}, io::{BufRead, BufReader}, net::TcpListener, sync::Arc};
 
-    /// Each test makes its own key pair. The keys that Ember is built with play no part: `Source` is told which to accept.
+    /// Each test makes its own key pair. The keys that Drakonyx is built with play no part: `Source` is told which to accept.
     struct Maker(Ed25519KeyPair);
 
     impl Maker {
@@ -687,7 +690,7 @@ mod tests {
                 let _ = stream.write_all(format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").as_bytes()).and_then(|_| stream.write_all(&content));
             }
         });
-        (format!("{base}ember.update"), asked)
+        (format!("{base}drakonyx.update"), asked)
     }
 
     fn checked(dir: &Path, source: &Source, manual: bool) -> Vec<Status> {
@@ -719,7 +722,7 @@ mod tests {
     #[test]
     fn only_the_makers_signature_counts() {
         let maker = Maker::new();
-        let source = maker.source("https://a.test/x/ember.update");
+        let source = maker.source("https://a.test/x/drakonyx.update");
         let good = maker.info("2.0.0", "a.msi", b"package");
         assert_eq!(source.open(&good).unwrap().notes, "Better\ntabs");
         assert!(Maker::new().source("").open(&good).is_none());
@@ -742,8 +745,8 @@ mod tests {
 
     #[test]
     fn addresses() {
-        let source = Maker::new().source("https://a.test/me/releases/latest/download/ember.update");
-        assert_eq!(source.package("Ember-2.0.0.msi").as_deref(), Some("https://a.test/me/releases/latest/download/Ember-2.0.0.msi"));
+        let source = Maker::new().source("https://a.test/me/releases/latest/download/drakonyx.update");
+        assert_eq!(source.package("Drakonyx-2.0.0.msi").as_deref(), Some("https://a.test/me/releases/latest/download/Drakonyx-2.0.0.msi"));
         assert_eq!(source.package("https://a.test/me/v2/a.msi").as_deref(), Some("https://a.test/me/v2/a.msi"));
         for bad in ["http://a.test/a.msi", "https://b.test/a.msi", "https://a.test.b.test/a.msi", "https://a.test@b.test/a.msi", "https://a.test:8/a.msi", "//b.test/a.msi",
             "../a.msi", "", "https://a.test/", "https://a.test/a b", "https://a.test/a\"b", "file:///C:/a.msi", "-o"] {
@@ -769,13 +772,13 @@ mod tests {
     fn round_trip() {
         let (dir, maker) = (temp("trip"), Maker::new());
         let package = vec![7u8; 300_000];
-        let (address, asked) = serve(|base| vec![page("/ember.update", &maker.info("1.3.0", &format!("{base}files/E.msi"), &package)), page("/files/E.msi", &package)]);
+        let (address, asked) = serve(|base| vec![page("/drakonyx.update", &maker.info("1.3.0", &format!("{base}files/E.msi"), &package)), page("/files/E.msi", &package)]);
         let source = maker.source(&address);
         assert_eq!(source.status(&dir), Status::Idle);
         let ready = Status::Ready { version: "1.3.0".into(), notes: "Better\ntabs".into() };
         let all = checked(&dir, &source, false);
         assert!(all.starts_with(&[Status::Checking, Status::Downloading(0)]) && all.last() == Some(&ready), "{all:?}");
-        assert_eq!(*asked.lock().unwrap(), ["/ember.update", "/files/E.msi"]);
+        assert_eq!(*asked.lock().unwrap(), ["/drakonyx.update", "/files/E.msi"]);
         // Not again so soon, and what is there isn't fetched twice.
         assert_eq!(checked(&dir, &source, false), []);
         assert_eq!(checked(&dir, &source, true), [Status::Checking, ready.clone()]);
@@ -796,7 +799,7 @@ mod tests {
             // Nobody can put another file there now.
             assert!(fs::write(dir.join(PACKAGE), "x").is_err() && fs::remove_file(dir.join(PACKAGE)).is_err() && fs::rename(dir.join(PACKAGE), dir.join("x")).is_err());
             assert_eq!(fs::read(dir.join(PACKAGE)).unwrap(), package);
-            // A link that is clicked meanwhile waits for the new Ember.
+            // A link that is clicked meanwhile waits for the new Drakonyx.
             assert_eq!(start(&dir, &source, true, false, vec!["https://b.test/".into()], &|_| panic!()), None);
             Ok(0)
         });
@@ -815,13 +818,13 @@ mod tests {
     fn older_versions_are_not_taken() {
         let (dir, maker) = (temp("older"), Maker::new());
         for v in ["1.2.3", "1.2.2", "0.9.9"] {
-            let (address, asked) = serve(|_| vec![page("/ember.update", &maker.info(v, "E.msi", b"package")), page("/E.msi", b"package")]);
+            let (address, asked) = serve(|_| vec![page("/drakonyx.update", &maker.info(v, "E.msi", b"package")), page("/E.msi", b"package")]);
             assert!(matches!(checked(&dir, &maker.source(&address), true)[..], [Status::Checking, Status::UpToDate(_)]), "{v}");
             assert_eq!(asked.lock().unwrap().len(), 1);
         }
-        // Newer than this Ember, but older than what is already here.
+        // Newer than this Drakonyx, but older than what is already here.
         maker.place(&dir, "2.0.0");
-        let (address, _) = serve(|_| vec![page("/ember.update", &maker.info("1.5.0", "E.msi", b"other")), page("/E.msi", b"other")]);
+        let (address, _) = serve(|_| vec![page("/drakonyx.update", &maker.info("1.5.0", "E.msi", b"other")), page("/E.msi", b"other")]);
         assert!(matches!(checked(&dir, &maker.source(&address), true).last(), Some(Status::Ready { version, .. }) if version == "2.0.0"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -833,17 +836,17 @@ mod tests {
         let sized = |n: usize| format!("200 OK\r\nContent-Length: {n}");
         let cases: Vec<(&str, Vec<Page>, &str)> = vec![
             ("not there", vec![], "The update isn't on the server right now. Try again later."),
-            ("other signature", vec![page("/ember.update", &Maker::new().info("2.0.0", "E.msi", b"package"))], UNTRUSTED),
-            ("Wi-Fi sign-in page", vec![page("/ember.update", b"<html>\n</html>")], UNTRUSTED),
-            ("endless file", vec![("/ember.update", "200 OK".into(), vec![b'a'; 3_000_000])], BAD_FILE),
-            ("no package", vec![page("/ember.update", &info)], "The update isn't on the server right now. Try again later."),
-            ("changed", vec![page("/ember.update", &info), page("/E.msi", b"pbckage")], BAD_FILE),
-            ("shorter", vec![page("/ember.update", &info), page("/E.msi", b"pack")], BAD_FILE),
-            ("longer", vec![page("/ember.update", &info), page("/E.msi", b"package and more")], BAD_FILE),
-            ("longer, unannounced", vec![page("/ember.update", &info), ("/E.msi", "200 OK".into(), vec![1; 3_000_000])], BAD_FILE),
-            ("interrupted", vec![page("/ember.update", &info), ("/E.msi", sized(7), b"pack".into())], OFFLINE),
-            ("elsewhere", vec![page("/ember.update", &maker.info("2.0.0", "https://b.test/E.msi", b"package"))], "The update was ignored, because it is on another server."),
-            ("redirected", vec![page("/ember.update", &info), ("/E.msi", "302 Found\r\nLocation: /F.msi\r\nContent-Length: 0".into(), vec![]), page("/F.msi", b"package")], BAD_FILE),
+            ("other signature", vec![page("/drakonyx.update", &Maker::new().info("2.0.0", "E.msi", b"package"))], UNTRUSTED),
+            ("Wi-Fi sign-in page", vec![page("/drakonyx.update", b"<html>\n</html>")], UNTRUSTED),
+            ("endless file", vec![("/drakonyx.update", "200 OK".into(), vec![b'a'; 3_000_000])], BAD_FILE),
+            ("no package", vec![page("/drakonyx.update", &info)], "The update isn't on the server right now. Try again later."),
+            ("changed", vec![page("/drakonyx.update", &info), page("/E.msi", b"pbckage")], BAD_FILE),
+            ("shorter", vec![page("/drakonyx.update", &info), page("/E.msi", b"pack")], BAD_FILE),
+            ("longer", vec![page("/drakonyx.update", &info), page("/E.msi", b"package and more")], BAD_FILE),
+            ("longer, unannounced", vec![page("/drakonyx.update", &info), ("/E.msi", "200 OK".into(), vec![1; 3_000_000])], BAD_FILE),
+            ("interrupted", vec![page("/drakonyx.update", &info), ("/E.msi", sized(7), b"pack".into())], OFFLINE),
+            ("elsewhere", vec![page("/drakonyx.update", &maker.info("2.0.0", "https://b.test/E.msi", b"package"))], "The update was ignored, because it is on another server."),
+            ("redirected", vec![page("/drakonyx.update", &info), ("/E.msi", "302 Found\r\nLocation: /F.msi\r\nContent-Length: 0".into(), vec![]), page("/F.msi", b"package")], BAD_FILE),
         ];
         for (name, pages, text) in cases {
             let (address, asked) = serve(|_| pages);
@@ -853,7 +856,7 @@ mod tests {
         }
         // One that arrived before is kept, and stays ready.
         maker.place(&dir, "1.9.0");
-        let (address, _) = serve(|_| vec![page("/ember.update", &info), page("/E.msi", b"pbckage")]);
+        let (address, _) = serve(|_| vec![page("/drakonyx.update", &info), page("/E.msi", b"pbckage")]);
         assert!(matches!(checked(&dir, &maker.source(&address), true).last(), Some(Status::Ready { version, .. }) if version == "1.9.0"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -861,7 +864,7 @@ mod tests {
     #[test]
     fn nothing_goes_around_the_proxy() {
         let (dir, maker) = (temp("proxy"), Maker::new());
-        let (address, asked) = serve(|_| vec![page("/ember.update", &maker.info("2.0.0", "E.msi", b"package"))]);
+        let (address, asked) = serve(|_| vec![page("/drakonyx.update", &maker.info("2.0.0", "E.msi", b"package"))]);
         let last = RefCell::new(None);
         // Nothing listens there.
         check(&dir, &maker.source(&address), Some(1), true, &|s| *last.borrow_mut() = Some(s));
@@ -873,7 +876,7 @@ mod tests {
     #[test]
     fn changed_after_the_download() {
         let (dir, maker) = (temp("changed"), Maker::new());
-        let source = maker.source("https://a.test/ember.update");
+        let source = maker.source("https://a.test/drakonyx.update");
         maker.place(&dir, "2.0.0");
         fs::write(dir.join(PACKAGE), "pbckage").unwrap();
         launch(&dir, &source, &[], &|_| Ok(())).unwrap();
@@ -890,13 +893,13 @@ mod tests {
     #[test]
     fn gives_up_after_two_tries() {
         let (dir, maker) = (temp("tries"), Maker::new());
-        let source = maker.source("https://a.test/ember.update");
+        let source = maker.source("https://a.test/drakonyx.update");
         maker.place(&dir, "2.0.0");
         let link = vec!["https://a.test/".to_string()];
         for n in 1..=2 {
             assert_eq!(start(&dir, &source, true, false, link.clone(), &|_| Ok(())), None);
             assert_eq!(help(&dir, &source, &|| true, &|_| Ok(1603)), Done::Failed);
-            // Ember is opened again right after, and doesn't try then.
+            // Drakonyx is opened again right after, and doesn't try then.
             assert_eq!(start(&dir, &source, true, true, vec![], &|_| panic!()), Some(link.clone()));
             assert!(matches!(source.status(&dir), Status::Failed(t) if t.contains("error 1603") && t.contains("won't try again") == (n == 2)));
         }
@@ -910,7 +913,7 @@ mod tests {
         assert_eq!(start(&dir, &source, true, false, vec![], &|_| Ok(())), None);
         assert_eq!(start(&dir, &source, true, false, link.clone(), &|_| panic!()), Some(link.clone()));
         assert!(matches!(source.status(&dir), Status::Failed(_)));
-        // If the helper can't be started, Ember just opens.
+        // If the helper can't be started, Drakonyx just opens.
         maker.place(&dir, "2.0.2");
         assert_eq!(start(&dir, &source, true, false, link.clone(), &|_| Err(io::Error::other("x"))), Some(link));
         fs::remove_dir_all(dir).unwrap();
@@ -919,19 +922,19 @@ mod tests {
     #[test]
     fn waits_for_ember_to_close() {
         let (dir, maker) = (temp("close"), Maker::new());
-        let source = maker.source("https://a.test/ember.update");
+        let source = maker.source("https://a.test/drakonyx.update");
         maker.place(&dir, "2.0.0");
         launch(&dir, &source, &[], &|_| Ok(())).unwrap();
         assert_eq!(help(&dir, &source, &|| false, &|_| panic!("it must not run")), Done::Nothing);
         assert_eq!(Record::load(&dir).tries, 0);
         let held = lock(&dir).unwrap();
         assert!(lock_held(&dir) && help(&dir, &source, &|| panic!(), &|_| panic!()) == Done::Nothing);
-        // An installer that hangs doesn't keep Ember from opening.
+        // An installer that hangs doesn't keep Drakonyx from opening.
         Record { started: now() - PATIENCE - 1, ..Default::default() }.save(&dir).unwrap();
         assert_eq!(start(&dir, &source, true, false, vec![], &|_| panic!()), Some(vec![]));
         drop(held);
         assert!(!lock_held(&dir));
-        // Tests are not the installed Ember, so nothing here can start an installation.
+        // Tests are not the installed Drakonyx, so nothing here can start an installation.
         assert!(!can_install() && run().is_none() && wait_for(u32::MAX));
         let c = helper_command(&dir.join(HELPER), 42);
         assert!(c.get_program() == dir.join(HELPER) && c.get_args().eq([HELPER_ARG, "42"]));
@@ -954,7 +957,7 @@ mod tests {
     #[ignore]
     fn accepts_what_the_tool_makes() {
         let dir = PathBuf::from(std::env::var_os("EMBER_TEST_RELEASE").unwrap());
-        let source = Source { address: "https://a.test/ember.update".into(), keys: keys(&fs::read_to_string(dir.join("update.pub")).unwrap()), current: (0, 0, 1), turn: 0 };
+        let source = Source { address: "https://a.test/drakonyx.update".into(), keys: keys(&fs::read_to_string(dir.join("update.pub")).unwrap()), current: (0, 0, 1), turn: 0 };
         let info = source.open(&fs::read(dir.join(INFO)).unwrap()).unwrap();
         open_package(&dir, &info).unwrap();
         println!("{} {} {:?}", info.version, source.package(&info.url).unwrap(), info.notes);

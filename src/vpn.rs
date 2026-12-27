@@ -1,4 +1,4 @@
-//! A WireGuard tunnel for Ember alone. The web engine is pointed at a small SOCKS proxy on this PC,
+//! A WireGuard tunnel for Drakonyx alone. The web engine is pointed at a small SOCKS proxy on this PC,
 //! and this sends its traffic through the tunnel. While the VPN is on, nothing goes around it: if the
 //! tunnel is down, connections wait and then fail. No driver or administrator rights are needed.
 

@@ -70,14 +70,14 @@ pub struct State {
     pub forget_pending: crate::forget::Due,
     /// Open the tabs from last time. Pinned ones always come back.
     pub restore_tabs: bool,
-    /// Install a downloaded update before Ember opens.
+    /// Install a downloaded update before Drakonyx opens.
     pub auto_update: bool,
     pub bookmarks: Vec<Bookmark>,
     /// The strip under the address bar, which shows only when there are bookmarks.
     pub bookmarks_bar: bool,
     /// Site data is to be deleted as soon as the web engine next starts.
     pub clear_pending: bool,
-    /// Still true at the start if Ember didn't end properly last time.
+    /// Still true at the start if Drakonyx didn't end properly last time.
     pub running: bool,
     /// Open sites with HTTPS, and ask before opening one that doesn't have it.
     pub https: bool,
@@ -108,7 +108,7 @@ pub struct State {
     pub net_limit: u64,
     #[serde(deserialize_with = "whole_ones")]
     pub extensions: Vec<crate::extensions::Extension>,
-    /// The extension whose page new tabs show in place of Ember's own.
+    /// The extension whose page new tabs show in place of Drakonyx's own.
     pub new_tab: Option<String>,
     /// When updates for them were last looked for, in seconds since 1970.
     pub extensions_checked: u64,
@@ -183,7 +183,7 @@ impl Default for State {
     }
 }
 
-/// The extensions that make sense. One that doesn't, perhaps from another version of Ember, must not cost the user the rest of the file.
+/// The extensions that make sense. One that doesn't, perhaps from another version of Drakonyx, must not cost the user the rest of the file.
 fn whole_ones<'a, D: serde::Deserializer<'a>>(d: D) -> Result<Vec<crate::extensions::Extension>, D::Error> {
     use crate::extensions::Extension;
     let whole = |e: &Extension| e.id.len() == 32 && e.id.bytes().all(|b| (b'a'..=b'p').contains(&b)) && e.folder.starts_with(&e.id) && !e.folder.contains(['/', '\\', ':']);
@@ -204,11 +204,31 @@ pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("EMBER_DATA_DIR") {
         return d.into();
     }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Ember")
+    data_dir_in(&PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())))
 }
 
-/// Reads one of Ember's own files. `None` if there is none yet.
-/// If it exists but can't be read, Ember stops: it would soon replace what is in it with nothing.
+/// The browser was called Ember until 0.12. What it kept stays where it is: the web engine knows its extensions by their full
+/// path, and moving everything while something still has a file open could cost the user their sign-ins.
+fn data_dir_in(local: &Path) -> PathBuf {
+    let (new, old) = (local.join("Drakonyx"), local.join("Ember"));
+    // Passwords stay when someone deletes the rest, and a damaged file is set aside until the next one is written.
+    let kept = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().any(|f| {
+        f.file_name().to_str().is_some_and(|n| ["state.json", "logins.dat"].contains(&n) || n.starts_with("state.damaged"))
+    });
+    if !kept(&new) && kept(&old) { old } else { new }
+}
+
+/// The browser's own pages, as they were written when it was called Ember.
+fn with_new_name(text: &[u8]) -> Vec<u8> {
+    let Ok(mut text) = String::from_utf8(text.to_vec()) else { return text.to_vec() };
+    for page in crate::address::OWN {
+        text = text.replace(&format!("\"{}\"", page.replacen("drakonyx:", "ember:", 1)), &format!("\"{page}\""));
+    }
+    text.into_bytes()
+}
+
+/// Reads one of Drakonyx's own files. `None` if there is none yet.
+/// If it exists but can't be read, Drakonyx stops: it would soon replace what is in it with nothing.
 pub fn read(file: &Path) -> Option<Vec<u8>> {
     let mut tries = 0;
     loop {
@@ -220,7 +240,7 @@ pub fn read(file: &Path) -> Option<Vec<u8>> {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Err(e) => stop(&format!("Ember can't read one of its files, so it didn't start.\n\n{e}\n\n{}", file.display())),
+            Err(e) => stop(&format!("Drakonyx can't read one of its files, so it didn't start.\n\n{e}\n\n{}", file.display())),
         }
     }
 }
@@ -230,7 +250,7 @@ fn stop(text: &str) -> ! {
     std::process::exit(1)
 }
 
-/// Ember has never been used with this folder. To be asked before `load`, which can set a damaged file aside.
+/// Drakonyx has never been used with this folder. To be asked before `load`, which can set a damaged file aside.
 pub fn is_new(dir: &Path) -> bool {
     matches!(dir.join("state.json").try_exists(), Ok(false))
 }
@@ -238,7 +258,7 @@ pub fn is_new(dir: &Path) -> bool {
 pub fn load(dir: &Path) -> State {
     let file = dir.join("state.json");
     let Some(text) = read(&file) else { return State::default() };
-    let state = serde_json::from_slice(&text).map(|mut s: State| {
+    let state = serde_json::from_slice(&with_new_name(&text)).map(|mut s: State| {
         // The defaults of the first version, which kept far more tabs in memory.
         if (s.sleep_secs, s.discard_secs) == (60, 900) {
             (s.sleep_secs, s.discard_secs) = (30, 300);
@@ -259,7 +279,7 @@ pub fn load(dir: &Path) -> State {
         // Keep the unreadable file, so bookmarks can be recovered by hand.
         let kept = (1..100).map(|n| dir.join(if n == 1 { "state.damaged.json".into() } else { format!("state.damaged{n}.json") })).find(|p| !p.exists());
         if kept.is_none_or(|p| fs::rename(&file, p).is_err()) {
-            stop(&format!("Ember's settings file is damaged and could not be set aside, so it didn't start.\n\n{}", file.display()));
+            stop(&format!("Drakonyx's settings file is damaged and could not be set aside, so it didn't start.\n\n{}", file.display()));
         }
         State::default()
     })
@@ -294,6 +314,29 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_ember_kept_is_still_used() {
+        let local = std::env::temp_dir().join(format!("drakonyx-name-{}", std::process::id()));
+        assert_eq!(data_dir_in(&local), local.join("Drakonyx"));
+        fs::create_dir_all(local.join("Ember")).unwrap();
+        assert_eq!(data_dir_in(&local), local.join("Drakonyx"), "nothing of ours in it");
+        fs::write(local.join("Ember/state.json"), r#"{"tabs":[{"url":"ember:settings","title":"Settings"},{"url":"https://a.test/?q=ember:settings","title":"ember:x"}]}"#).unwrap();
+        assert_eq!(data_dir_in(&local), local.join("Ember"));
+        let tabs: Vec<String> = load(&local.join("Ember")).tabs.into_iter().map(|t| t.url).collect();
+        assert_eq!(tabs, ["drakonyx:settings", "https://a.test/?q=ember:settings"]);
+        for other in ["logins.dat", "state.damaged.json"] {
+            fs::rename(local.join("Ember/state.json"), local.join("Ember").join(other)).unwrap();
+            assert_eq!(data_dir_in(&local), local.join("Ember"), "{other}");
+            fs::rename(local.join("Ember").join(other), local.join("Ember/state.json")).unwrap();
+        }
+        assert!(crate::app::window_class(&local.join("Ember")).to_string_lossy().starts_with("EmberWindow"));
+        assert!(crate::app::window_class(&local.join("Drakonyx")).to_string_lossy().starts_with("DrakonyxWindow"));
+        fs::create_dir_all(local.join("Drakonyx")).unwrap();
+        fs::write(local.join("Drakonyx/state.json"), "{}").unwrap();
+        assert_eq!(data_dir_in(&local), local.join("Drakonyx"));
+        fs::remove_dir_all(local).unwrap();
+    }
 
     #[test]
     fn an_old_file_skips_detours_and_forgets_nothing() {

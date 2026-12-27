@@ -1,4 +1,4 @@
-# Builds ember.exe for giving to others. A plain "cargo build --release" leaves the folders of this PC, and so your
+# Builds drakonyx.exe for giving to others. A plain "cargo build --release" leaves the folders of this PC, and so your
 # Windows user name, in the program's error messages; this replaces them.
 #   powershell -ExecutionPolicy Bypass -File tools\build-release.ps1
 $root = (Resolve-Path "$PSScriptRoot\..").Path

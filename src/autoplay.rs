@@ -47,7 +47,7 @@ const may=e=>{if(fine.has(e))return true;if(now()-last<5000||ever&&call(e)){fine
 const go=e=>{held.delete(e);apply(catches,apply(start,e,[]),[()=>{}])};
 
 // A click on a picture of a video often puts a frame with the real one in its place, or tells the one in a frame to play.
-// The frame doesn't know of that click, but Ember does.
+// The frame doesn't know of that click, but Drakonyx does.
 let asking=null;
 const ask=(yes,no)=>{if(!post)return no();if(asking){asking[asking.length]=[yes,no];return}
 const all=asking=[[yes,no]],n=random(new Uint32Array(4)),name=`${n[0]}_${n[1]}_${n[2]}_${n[3]}`;

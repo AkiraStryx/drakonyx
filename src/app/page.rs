@@ -1,11 +1,11 @@
-//! What Ember says about the page in front: its connection, that it stopped working, or that it is broken.
+//! What Drakonyx says about the page in front: its connection, that it stopped working, or that it is broken.
 
 use super::*;
 use serde_json::{json, Value};
 use webview2_com::DevToolsProtocolEventReceivedEventHandler;
 
 pub const STOPPED: &str = "This page stopped working";
-const NEW_ISSUE: &str = "https://github.com/AkiraStryx/ember/issues/new";
+const NEW_ISSUE: &str = "https://github.com/AkiraStryx/drakonyx/issues/new";
 
 /// Who a certificate is for and who issued it, until when it holds (seconds since 1970), and what is wrong with it.
 #[derive(Debug, PartialEq)]
@@ -42,7 +42,7 @@ fn describe(host: &str, c: &Certificate, offset: i64) -> String {
 
 /// What a report about a broken site holds: (name, value).
 fn report(host: &str, engine: &str, shield: bool) -> [(&'static str, String); 4] {
-    [("Website", host.into()), ("Ember", env!("CARGO_PKG_VERSION").into()), ("WebView2", engine.into()), ("Ad and tracker blocking on this site", if shield { "on" } else { "off" }.into())]
+    [("Website", host.into()), ("Drakonyx", env!("CARGO_PKG_VERSION").into()), ("WebView2", engine.into()), ("Ad and tracker blocking on this site", if shield { "on" } else { "off" }.into())]
 }
 
 fn lines(report: &[(&str, String)]) -> String {
@@ -106,7 +106,7 @@ impl App {
         let Some(host) = self.reportable() else { return };
         let engine = self.env.as_ref().map(|e| web::string(|p| unsafe { e.BrowserVersionString(p) })).filter(|v| !v.is_empty()).unwrap_or("not known".into());
         let report = report(&host, &engine, self.shields.enabled_for(&self.tabs[self.active].url));
-        let text = format!("This opens a new tab on GitHub with a report for the makers of Ember. Only this is filled in:\n\n{}\n\n\
+        let text = format!("This opens a new tab on GitHub with a report for the makers of Drakonyx. Only this is filled in:\n\n{}\n\n\
             GitHub gets these details when the tab opens. The report is only made if you submit it there, for which you need a GitHub account. \
             It will then be public: anyone can read it, so don't add anything private.\n\nOpen it?", lines(&report));
         if dialog::confirm(self.hwnd, "Report a broken site", &text) {
@@ -115,7 +115,7 @@ impl App {
         }
     }
 
-    /// Pages went away under the user: leaves their full screen, and lets the keys reach Ember.
+    /// Pages went away under the user: leaves their full screen, and lets the keys reach Drakonyx.
     pub(super) fn after_crash(&mut self, gone: &[u32]) {
         let active = self.tabs[self.active].id;
         if self.restore_to.is_some() && gone.contains(&self.full.unwrap_or(active)) {
@@ -155,8 +155,8 @@ mod tests {
     #[test]
     fn reports_hold_nothing_else() {
         let r = report("shop.test", "149.0.1", false);
-        assert_eq!(lines(&r), format!("Website: shop.test\nEmber: {}\nWebView2: 149.0.1\nAd and tracker blocking on this site: off", env!("CARGO_PKG_VERSION")));
-        assert_eq!(issue_url(&r), format!("https://github.com/AkiraStryx/ember/issues/new?title=Broken+site%3A+shop.test&body=Website%3A+shop.test%0AEmber%3A+{}\
+        assert_eq!(lines(&r), format!("Website: shop.test\nDrakonyx: {}\nWebView2: 149.0.1\nAd and tracker blocking on this site: off", env!("CARGO_PKG_VERSION")));
+        assert_eq!(issue_url(&r), format!("https://github.com/AkiraStryx/drakonyx/issues/new?title=Broken+site%3A+shop.test&body=Website%3A+shop.test%0ADrakonyx%3A+{}\
             %0AWebView2%3A+149.0.1%0AAd+and+tracker+blocking+on+this+site%3A+off%0A%0AWhat+goes+wrong%3A%0A", env!("CARGO_PKG_VERSION")));
     }
 }

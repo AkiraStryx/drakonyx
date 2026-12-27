@@ -147,7 +147,7 @@ pub fn save_picture(png: &[u8], title: &str) -> Result<PathBuf, String> {
     };
     let t = unsafe { GetLocalTime() };
     let when = format!("{}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-    save_in(&pictures.join("Ember screenshots"), &when, png, title)
+    save_in(&pictures.join("Drakonyx screenshots"), &when, png, title)
 }
 
 fn save_in(dir: &Path, when: &str, png: &[u8], title: &str) -> Result<PathBuf, String> {
@@ -286,7 +286,7 @@ fn dib(png: &[u8]) -> Option<Vec<u8>> {
 /// Shows the page's main video in a small window above everything else, or puts it back. Tells whether it is
 /// out there now, or None if there is no such video.
 pub fn pop_out(view: &ICoreWebView2, done: impl Fn(Option<bool>) + 'static) {
-    // Pages may only do this right after a click, which the user's click in Ember stands in for.
+    // Pages may only do this right after a click, which the user's click in Drakonyx stands in for.
     ask(view, "Runtime.evaluate", json!({ "expression": POP_OUT, "userGesture": true, "awaitPromise": true, "returnByValue": true }),
         move |a| done(a.ok().and_then(|v| match &v["result"]["value"] {
             v if v == true => Some(true),
@@ -579,7 +579,7 @@ top.append(facts2);
 const column=make('div','column');column.append(top,page);
 column.lang=D.documentElement.lang||'';column.dir=getComputedStyle(from).direction;
 
-const colours=d=>d?{back:'#17181c',ink:'#dcdde1',strong:'#f3f3f5',dim:'#9a9ea8',line:'#33363e',box:'#202228',accent:'#ff7a3d',mark:'#5a3520',scheme:'only dark'}
+const colours=d=>d?{back:'#17181c',ink:'#dcdde1',strong:'#f3f3f5',dim:'#9a9ea8',line:'#33363e',box:'#202228',accent:'#2fe39b',mark:'#1d4a3a',scheme:'only dark'}
   :{back:'#f7f1e5',ink:'#35302a',strong:'#1f1b17',dim:'#786e61',line:'#ddd2bf',box:'#eee5d4',accent:'#b0440f',mark:'#fbd9a5',scheme:'only light'};
 const outer=c=>`:root:root:root:root{all:initial!important;display:block!important;background:${c.back}!important;color-scheme:${c.scheme}!important;scrollbar-gutter:auto!important}
 :root:root:root:root>body{all:initial!important;display:block!important;background:${c.back}!important}

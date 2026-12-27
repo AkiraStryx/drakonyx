@@ -50,7 +50,7 @@ impl App {
         let shared = security::signs_in_elsewhere(&s);
         if self.state.forget_sites.is_empty() || shared {
             let more = if shared { format!("\n\nMany people sign in to other websites and apps with {s}. You may be signed out of those too.") } else { String::new() };
-            if !dialog::confirm(self.hwnd, "Forget this site", &format!("When you close the last tab of {s}, or close Ember, its cookies, stored data and history are deleted. \
+            if !dialog::confirm(self.hwnd, "Forget this site", &format!("When you close the last tab of {s}, or close Drakonyx, its cookies, stored data and history are deleted. \
                 You will be signed out there.\n\nThis counts for every address that ends in {s}. Other sites keep their data. Saved copies of its pictures and files stay until you clear all browsing data.{more}")) {
                 return;
             }
@@ -93,11 +93,11 @@ impl App {
         self.mark(&sites, been(t));
         let due = self.state.forget_pending.iter().filter(|p| sites.contains(p.0)).map(|p| (p.0.clone(), p.1.clone())).collect();
         self.history.save(&self.dir);
-        self.save(); // so that it is done even if Ember is ended now
+        self.save(); // so that it is done even if Drakonyx is ended now
         self.delete(due, if let Content::Live(l) = content { Some((t.id, l)) } else { None });
     }
 
-    /// Forgets what Ember itself knows about these sites, and notes that the engine still has to.
+    /// Forgets what Drakonyx itself knows about these sites, and notes that the engine still has to.
     fn mark(&mut self, sites: &BTreeSet<String>, origins: BTreeSet<String>) {
         let of = |url: &str| detour::site_of(url).filter(|s| sites.contains(s));
         for s in sites {
@@ -204,7 +204,7 @@ impl App {
         (forget::shown(&self.state.forget_sites, &all), all.into_iter().flatten().collect())
     }
 
-    /// Closing Ember closes every site, except when it comes back at once after an update.
+    /// Closing Drakonyx closes every site, except when it comes back at once after an update.
     /// Returns whether to wait for `Ev::Forgotten`.
     pub(super) fn forget_before_exit(&mut self) -> bool {
         if self.updating || self.leaving || self.state.forget_sites.is_empty() && self.state.forget_pending.is_empty() {
@@ -230,7 +230,7 @@ impl App {
         true
     }
 
-    /// Goes on closing Ember, with the page that is left.
+    /// Goes on closing Drakonyx, with the page that is left.
     fn quit(&mut self, page: Option<(u32, Live)>) {
         if let Some((i, l)) = page.and_then(|(id, l)| Some((self.index(id)?, l))) {
             self.tabs[i].content = Content::Live(l);
@@ -240,7 +240,7 @@ impl App {
         }
     }
 
-    /// Windows is shutting down, so it is done at the next start. Not if only Ember is closed for its update (1).
+    /// Windows is shutting down, so it is done at the next start. Not if only Drakonyx is closed for its update (1).
     pub(super) fn forget_later(&mut self, why: LPARAM) {
         if !self.updating && why.0 & 1 == 0 && !self.state.forget_sites.is_empty() {
             let (sites, origins) = self.open_now();
@@ -248,7 +248,7 @@ impl App {
         }
     }
 
-    /// Ember ended without closing its tabs properly. Those that didn't come back are closed now.
+    /// Drakonyx ended without closing its tabs properly. Those that didn't come back are closed now.
     pub(super) fn forget_what_is_gone(&mut self) {
         let open = self.open_now().0;
         let gone = self.state.forget_sites.iter().filter(|s| !open.contains(*s)).cloned().collect::<BTreeSet<_>>();

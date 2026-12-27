@@ -71,7 +71,7 @@ fn warning(may: &[&String]) -> &'static str {
 }
 
 const HELD: &str = "Off while the VPN is on";
-const BROKEN: &str = "It doesn't work in Ember: the web engine refused it";
+const BROKEN: &str = "It doesn't work in Drakonyx: the web engine refused it";
 
 /// Whether this is a PNG of a sensible size. Its maker could have put anything there, so little of it reaches Windows' decoders.
 fn is_picture(data: &[u8]) -> bool {
@@ -84,7 +84,7 @@ fn question(e: &Extension) -> String {
     let all: Vec<_> = e.may.iter().collect();
     let what = Some(plain(&e.description, 200)).filter(|d| !d.is_empty()).map(|d| format!("Its maker says: “{d}”\n\n")).unwrap_or_default();
     let may = if all.iter().all(|m| is_remark(m)) { "It asks for nothing special.\n\n" } else { "What it may do:\n" };
-    let signed = if e.store == Store::Opera { " Ember checked that its maker signed it. Opera, unlike Chrome's store, doesn't sign its files as well." } else { "" };
+    let signed = if e.store == Store::Opera { " Drakonyx checked that its maker signed it. Opera, unlike Chrome's store, doesn't sign its files as well." } else { "" };
     format!("{what}Version {} from {}.{signed}\n\n{}{}", e.version, shop(e.store), format!("{may}{}", list(&all)).trim_end(), warning(&all))
 }
 
@@ -242,7 +242,7 @@ impl App {
     fn ask_to_add(&mut self, mut e: Extension, offer: Offer) {
         e.name = plain(&e.name, 60);
         (e.store, e.slug, e.on, e.pinned, e.waiting) = (offer.store, offer.slug, true, true, None);
-        if !dialog::agree(self.hwnd, "Add an extension", &format!("Add “{}” to Ember?", e.name), &question(&e), "Add") {
+        if !dialog::agree(self.hwnd, "Add an extension", &format!("Add “{}” to Drakonyx?", e.name), &question(&e), "Add") {
             return self.discard(&e);
         }
         match self.state.extensions.iter_mut().find(|o| o.id == e.id) {
@@ -250,8 +250,8 @@ impl App {
             None => self.state.extensions.push(e.clone()),
         }
         if e.new_tab_page().is_some() && self.state.new_tab.as_ref() != Some(&e.id) {
-            let text = "It has a page of its own to show whenever you open a new tab. That page needs more memory than Ember's, which is drawn without the web engine.\n\nYou can change this later in the extension's menu, or in the settings under Appearance.";
-            if dialog::either(self.hwnd, "New tab page", &format!("Use the new tab page of “{}”?", e.name), text, "Use it", "Keep Ember's") {
+            let text = "It has a page of its own to show whenever you open a new tab. That page needs more memory than Drakonyx's, which is drawn without the web engine.\n\nYou can change this later in the extension's menu, or in the settings under Appearance.";
+            if dialog::either(self.hwnd, "New tab page", &format!("Use the new tab page of “{}”?", e.name), text, "Use it", "Keep Drakonyx's") {
                 self.state.new_tab = Some(e.id);
             }
         }
@@ -450,7 +450,7 @@ impl App {
             Cmd::AddonSettings(_) => self.extension_options(&id),
             Cmd::AddonRights(_) => alert(&format!("{}\n\n{}", e.name, question(e))),
             Cmd::RemoveAddon(_) => {
-                if dialog::agree(self.hwnd, "Remove an extension", &format!("Remove “{}” from Ember?", e.name), "What it has saved, such as its settings, is deleted too.", "Remove") {
+                if dialog::agree(self.hwnd, "Remove an extension", &format!("Remove “{}” from Drakonyx?", e.name), "What it has saved, such as its settings, is deleted too.", "Remove") {
                     self.state.extensions.remove(i);
                     self.state.new_tab.take_if(|n| *n == id);
                     // Added again, it starts with what it asks for then.
@@ -566,8 +566,8 @@ mod tests {
         assert!(question(&one("1", &["Read and change your data on every site"])).contains("passwords"));
         assert!(!question(&one("1", &["See and change a.com", "Show notifications"])).contains("passwords"));
         assert!(question(&one("1", &[])).contains("nothing special"));
-        let later = question(&one("1", &["May ask later to: read and change everything on all websites", "Won't work in Ember: a reading list"]));
-        assert!(later.contains("nothing special") && later.ends_with("websites\n\nWon't work in Ember: a reading list"), "{later}");
+        let later = question(&one("1", &["May ask later to: read and change everything on all websites", "Won't work in Drakonyx: a reading list"]));
+        assert!(later.contains("nothing special") && later.ends_with("websites\n\nWon't work in Drakonyx: a reading list"), "{later}");
         // The words that the store's side uses.
         assert!(question(&one("1", &["Read and change everything on all websites"])).contains("passwords"));
         assert!(question(&one("1", &["Take full control of every page, and of files"])).contains("passwords"));

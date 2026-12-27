@@ -58,7 +58,7 @@ struct Bubble {
     hwnd: HWND,
     at: (i32, i32),
     live: Option<Live>,
-    /// Ember's script is in place; the extension has been given the page; its own page is opening.
+    /// Drakonyx's script is in place; the extension has been given the page; its own page is opening.
     dressed: bool,
     granted: bool,
     went: bool,
@@ -212,7 +212,7 @@ impl App {
 
     // New tabs
 
-    /// The page that new tabs show in place of Ember's own, if the user chose one and it can be shown.
+    /// The page that new tabs show in place of Drakonyx's own, if the user chose one and it can be shown.
     pub(super) fn new_tab_page(&self) -> Option<String> {
         let e = self.extension(self.state.new_tab.as_ref()?)?;
         // Before the engine starts, nothing is ready yet. `ready_extensions` looks again then.
@@ -220,7 +220,7 @@ impl App {
         e.new_tab_page().filter(|_| there && !self.extension_broken(&e.id)).map(|p| page_of(&e.id, p))
     }
 
-    /// New tabs whose page can't be shown any more, or isn't wanted, get Ember's own.
+    /// New tabs whose page can't be shown any more, or isn't wanted, get Drakonyx's own.
     pub(super) fn settle_new_tabs(&mut self) {
         let page = self.new_tab_page();
         for i in 0..self.tabs.len() {
@@ -292,7 +292,7 @@ impl App {
             let held = self.held_for_vpn(e);
             let done = webext::prepare(&extensions::folder(&self.dir, e), &e.id, self.plugins.granted.get(&e.id).unwrap_or(&Granted::default()), held);
             if held {
-                // The engine may read that before Ember can switch it off, and has to load it anew afterwards.
+                // The engine may read that before Drakonyx can switch it off, and has to load it anew afterwards.
                 let mut loaded = webext::loaded(&self.dir);
                 if loaded.get(&e.id).is_some_and(|s| !s.is_empty()) {
                     loaded.insert(e.id.clone(), String::new());
@@ -582,7 +582,7 @@ impl App {
         }
     }
 
-    /// Whether the user is in Ember's window, or the pop-up over it. No window is in front for a moment when that closes.
+    /// Whether the user is in Drakonyx's window, or the pop-up over it. No window is in front for a moment when that closes.
     fn in_front(&self) -> bool {
         let front = unsafe { GetForegroundWindow() };
         front.is_invalid() || front == self.hwnd || self.plugins.bubble.as_ref().is_some_and(|b| b.hwnd == front)
@@ -771,7 +771,7 @@ impl App {
                 return Some(i);
             }
         }
-        // There are more than Ember knows of, so only the address can tell, if no other has the same.
+        // There are more than Drakonyx knows of, so only the address can tell, if no other has the same.
         let mut same = (0..self.tabs.len()).filter(|i| !url.is_empty() && usable(i) && fits(i));
         same.next().filter(|_| same.next().is_none())
     }
@@ -833,7 +833,7 @@ impl App {
         if !worker || shows && !asks {
             return;
         }
-        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, asked: Instant::now(), since: Instant::now(), item: format!("Ember {}", webext::new_key()), over });
+        self.plugins.press = Some(Press { n, id: id.into(), command, stage: Stage::Offer, js: String::new(), tries: 0, waits: false, asked: Instant::now(), since: Instant::now(), item: format!("Drakonyx {}", webext::new_key()), over });
         self.tick_soon();
         if self.plugins.bubble.as_ref().is_some_and(|b| b.path.is_none()) {
             return; // `open_bubble` continues
@@ -1074,9 +1074,9 @@ fn within((x, y): (i32, i32), (w, h): (i32, i32), screen: RECT) -> RECT {
 fn bubble_window(owner: HWND, n: u32) -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(bubble_proc), hInstance: instance, lpszClassName: w!("EmberExtension"), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
+        let class = WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(bubble_proc), hInstance: instance, lpszClassName: w!("DrakonyxExtension"), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
         RegisterClassW(&class); // fails if it is there already
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EmberExtension"), PCWSTR::null(), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 25, 25, Some(owner), None, Some(instance), None)?;
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("DrakonyxExtension"), PCWSTR::null(), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 25, 25, Some(owner), None, Some(instance), None)?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, n as isize);
         Ok(hwnd)
     }

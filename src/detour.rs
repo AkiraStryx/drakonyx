@@ -213,14 +213,14 @@ mod tests {
             format!("https://www.google.com.example.com/url?q={to}"), format!("https://www.google.github.io/url?q={to}"), format!("https://www.google.evil/url?q={to}"), format!("https://l.facebook.com@example.com/l.php?u={to}"),
             format!("https://example.com\\@l.facebook.com/l.php?u={to}"), format!("https://l.facebook.com/other?u={to}"), format!("https://l.facebook.com/l.php#?u={to}"), format!("https://www.youtube.com/watch?q={to}"),
             format!("https://steamcommunity.com/openid/login?u={to}"), format!("ftp://l.facebook.com/l.php?u={to}"), "https://www.google.com/url".into(), "https://www.google.com/url?q=".into(),
-            "https://www.google.com/url?q=weather".into(), "https://www.google.com/url?q=%".into(), "https://www.google.com/url?q=%zz%20".into(), "https://www.google.com/url?q=%c3%28http".into(), "https://l.facebook.com/l.php?u=%F0".into(), String::new(), "ember:settings".into()] {
+            "https://www.google.com/url?q=weather".into(), "https://www.google.com/url?q=%".into(), "https://www.google.com/url?q=%zz%20".into(), "https://www.google.com/url?q=%c3%28http".into(), "https://l.facebook.com/l.php?u=%F0".into(), String::new(), "drakonyx:settings".into()] {
             assert_eq!(end(&same), None, "{same}");
         }
     }
 
     #[test]
     fn never_to_anything_but_a_page_on_the_internet() {
-        for bad in ["javascript:alert(1)", "JavaScript:alert(1)//http://a.example.com", "data:text/html,<script>1</script>", "file:///C:/Windows/win.ini", "ember:settings", "//a.example.com/", "/x", "about:blank", "blob:https://a.example.com/1",
+        for bad in ["javascript:alert(1)", "JavaScript:alert(1)//http://a.example.com", "data:text/html,<script>1</script>", "file:///C:/Windows/win.ini", "drakonyx:settings", "//a.example.com/", "/x", "about:blank", "blob:https://a.example.com/1",
             "view-source:https://a.example.com/", "ftp://a.example.com/", "ms-settings://x", "httpx://a.example.com", "http:a.example.com", "http:/a.example.com", "https://", "http:///x", "https://?x", "https://.", "https://a..example.com/",
             "http://localhost/", "http://localhost:3000/", "http://x.localhost/", "http://router/", "http://nas.local/", "http://printer.lan/", "http://a.internal/", "http://x.home/", "http://x.home.arpa/", "http://localhost./", "http://nas.local./",
             "http://127.0.0.1/", "http://127.1/", "http://2130706433/", "http://0x7f.0.0.1/", "http://0x7f000001/", "http://0177.0.0.1/", "http://192.168.1.1/admin", "http://10.0.0.1/", "http://169.254.169.254/", "http://0.0.0.0/", "http://8.8.8.8/",
@@ -295,6 +295,6 @@ mod tests {
         }
         assert_ne!(site("notexample.com"), site("example.com"));
         assert_eq!(site_of("https://U:p@www.Example.com:8443/x").as_deref(), Some("example.com"));
-        assert_eq!(site_of("ember:settings"), None);
+        assert_eq!(site_of("drakonyx:settings"), None);
     }
 }

@@ -1,4 +1,4 @@
-//! The parts of installing that need Ember itself. Windows Installer copies, registers and removes
+//! The parts of installing that need Drakonyx itself. Windows Installer copies, registers and removes
 //! the files: `tools/make-installer.ps1` builds the package that calls the commands below.
 
 use crate::{app, store};
@@ -15,7 +15,7 @@ const PAGE_TYPES: [&str; 3] = [".htm", ".html", ".xhtml"];
 /// Handles the commands the installer uses. Returns the exit code if this was one of them.
 pub fn run() -> Option<i32> {
     let arg = std::env::args_os().nth(1)?;
-    let command = arg.to_str().filter(|c| ["--close", "--removing", "--welcome"].contains(c))?;
+    let command = arg.to_str().filter(|c| ["--close", "--removing", "--welcome", "--renamed"].contains(c))?;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -24,21 +24,26 @@ pub fn run() -> Option<i32> {
         "--welcome" => {
             if !is_default() {
                 let answers = [(11, "Start browsing"),
-                    (12, "Choose Ember as your default browser\nOpens Windows Settings, where you press \"Set default\"")];
-                if let Ok(12) = dialog("Ember is installed", "You can find it in the Start menu.", &answers) {
+                    (12, "Choose Drakonyx as your default browser\nOpens Windows Settings, where you press \"Set default\"")];
+                if let Ok(12) = dialog("Drakonyx is installed", "You can find it in the Start menu.", &answers) {
                     open_default_settings();
                 }
             }
             return None; // carry on and open the browser
         }
+        "--renamed" => {
+            let _ = dialog("Ember is now Drakonyx", "It is the same browser, with a new name and logo. Your tabs, bookmarks, passwords and sign-ins are all here.\n\n\
+                If you had pinned Ember to the taskbar, pin Drakonyx in its place.", &[(11, "Open Drakonyx")]);
+            return None;
+        }
         "--removing" => {
             let _ = close_running();
             let dir = store::data_dir();
             if dir.exists() {
-                let answers = [(11, "Keep them\nThey will be here if you install Ember again"), (12, "Delete them\nThis can't be undone")];
-                let picked = dialog("Keep your bookmarks, history and sign-ins?", "Ember is being removed from this computer.", &answers);
+                let answers = [(11, "Keep them\nThey will be here if you install Drakonyx again"), (12, "Delete them\nThis can't be undone")];
+                let picked = dialog("Keep your bookmarks, history and sign-ins?", "Drakonyx is being removed from this computer.", &answers);
                 if matches!(picked, Ok(12)) && close_running().is_err() { // it may have been opened again meanwhile
-                    app::alert(&format!("Ember is still open, so your data was kept.\n\nClose Ember, then delete this folder yourself:\n{}", dir.display()));
+                    app::alert(&format!("Drakonyx is still open, so your data was kept.\n\nClose Drakonyx, then delete this folder yourself:\n{}", dir.display()));
                 } else if let Ok(12) = picked {
                     if let Err(e) = delete_browsing_data(&dir) {
                         app::alert(&format!("Some of the data could not be deleted.\n\n{e}\n\nIt is in {}", dir.display()));
@@ -53,7 +58,7 @@ pub fn run() -> Option<i32> {
     Some(0)
 }
 
-/// Deletes what Ember itself puts in its data folder, and nothing else that may be there.
+/// Deletes what Drakonyx itself puts in its data folder, and nothing else that may be there.
 /// Goes on if something can't be deleted, and then returns the first problem.
 fn delete_browsing_data(dir: &Path) -> io::Result<()> {
     let own = |name: &str| {
@@ -78,13 +83,13 @@ fn delete_browsing_data(dir: &Path) -> io::Result<()> {
     result
 }
 
-/// Whether web links open in Ember.
+/// Whether web links open in Drakonyx.
 pub fn is_default() -> bool {
     unsafe {
         let Ok(reg) = CoCreateInstance::<_, IApplicationAssociationRegistration>(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER)
         else { return false };
         reg.QueryCurrentDefault(w!("https"), AT_URLPROTOCOL, AL_EFFECTIVE).is_ok_and(|p| {
-            let ours = p.to_string().is_ok_and(|s| s == "EmberHTML");
+            let ours = p.to_string().is_ok_and(|s| s == "DrakonyxHTML" || s == "EmberHTML");
             CoTaskMemFree(Some(p.0 as _));
             ours
         })
@@ -95,17 +100,17 @@ pub fn is_default() -> bool {
 pub fn choose_default() {
     let installed = unsafe {
         let mut size = 0;
-        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), w!("Ember"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok()
+        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\RegisteredApplications"), w!("Drakonyx"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok()
     };
     if installed {
         open_default_settings();
     } else {
-        app::alert("Windows only offers installed browsers as the default.\n\nInstall Ember with EmberSetup.msi first, then choose this again.");
+        app::alert("Windows only offers installed browsers as the default.\n\nInstall Drakonyx with DrakonyxSetup.msi first, then choose this again.");
     }
 }
 
 fn open_default_settings() {
-    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Ember"), None, None, SW_SHOWNORMAL) };
+    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:defaultapps?registeredAppUser=Drakonyx"), None, None, SW_SHOWNORMAL) };
 }
 
 /// The address for something passed on the command line: a web link, or a page saved on disk.
@@ -147,7 +152,7 @@ fn window() -> Option<HWND> {
     unsafe { FindWindowW(&app::window_class(&store::data_dir()), PCWSTR::null()).ok() }
 }
 
-/// Asks an open Ember to close, which saves its tabs, and waits until it has.
+/// Asks an open Drakonyx to close, which saves its tabs, and waits until it has.
 fn close_running() -> io::Result<()> {
     let Some(w) = window() else { return Ok(()) };
     unsafe {
@@ -157,7 +162,7 @@ fn close_running() -> io::Result<()> {
         let _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0));
         let gone = WaitForSingleObject(process, 15_000) == WAIT_OBJECT_0;
         let _ = CloseHandle(process);
-        if gone { Ok(()) } else { Err(io::Error::other("Ember is still open. Close it and try again.")) }
+        if gone { Ok(()) } else { Err(io::Error::other("Drakonyx is still open. Close it and try again.")) }
     }
 }
 
@@ -173,7 +178,7 @@ fn dialog(title: &str, text: &str, answers: &[(i32, &str)]) -> windows::core::Re
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into(),
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS,
-            pszWindowTitle: w!("Ember"),
+            pszWindowTitle: w!("Drakonyx"),
             Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: PCWSTR(1 as _) }, // the program's icon
             pszMainInstruction: PCWSTR(title.as_ptr()),
             pszContent: PCWSTR(text.as_ptr()),

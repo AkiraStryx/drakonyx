@@ -6,26 +6,28 @@ pub const ENGINES: &[(&str, &str)] = &[
     ("Bing", "https://www.bing.com/search?q="),
 ];
 
-/// Ember's own pages. They are drawn natively and never reach the web engine.
-pub const HISTORY: &str = "ember:history";
-pub const BOOKMARKS: &str = "ember:bookmarks";
-pub const PERMISSIONS: &str = "ember:permissions";
-pub const TABS: &str = "ember:tabs";
-pub const PASSWORDS: &str = "ember:passwords";
-pub const SETTINGS: &str = "ember:settings";
-pub const WELCOME: &str = "ember:welcome";
+/// Drakonyx's own pages. They are drawn natively and never reach the web engine.
+pub const HISTORY: &str = "drakonyx:history";
+pub const BOOKMARKS: &str = "drakonyx:bookmarks";
+pub const PERMISSIONS: &str = "drakonyx:permissions";
+pub const TABS: &str = "drakonyx:tabs";
+pub const PASSWORDS: &str = "drakonyx:passwords";
+pub const SETTINGS: &str = "drakonyx:settings";
+pub const WELCOME: &str = "drakonyx:welcome";
+
+pub const OWN: [&str; 7] = [HISTORY, BOOKMARKS, PERMISSIONS, TABS, PASSWORDS, SETTINGS, WELCOME];
 
 pub fn is_own_page(url: &str) -> bool {
-    [HISTORY, BOOKMARKS, PERMISSIONS, TABS, PASSWORDS, SETTINGS, WELCOME].contains(&url)
+    OWN.contains(&url)
 }
 
 pub fn to_url(input: &str, search: &str) -> String {
     let text = input.trim();
     let lower = text.to_ascii_lowercase();
-    // Habits from other browsers.
-    let own = ["chrome://", "opera://", "edge://"].iter().find_map(|p| lower.strip_prefix(p)).map(|page| match page.trim_end_matches('/') {
+    // Habits from other browsers, and from when this one was called Ember.
+    let own = ["chrome://", "opera://", "edge://", "ember:"].iter().find_map(|p| lower.strip_prefix(p)).map(|page| match page.trim_end_matches('/') {
         "extensions" | "flags" | "version" => SETTINGS.into(),
-        page => format!("ember:{}", page.split('/').next().unwrap_or("")),
+        page => format!("drakonyx:{}", page.split('/').next().unwrap_or("")),
     });
     let lower = own.unwrap_or(lower);
     if is_own_page(&lower) {
@@ -190,10 +192,10 @@ mod tests {
 
     #[test]
     fn settings_open_by_the_names_of_other_browsers() {
-        for typed in ["ember:settings", "Chrome://Settings/privacy", "opera://settings/"] {
+        for typed in ["drakonyx:settings", "Ember:settings", "Chrome://Settings/privacy", "opera://settings/"] {
             assert_eq!(to_url(typed, "s:"), SETTINGS, "{typed}");
         }
         assert_eq!(to_url("chrome://history", "s:"), HISTORY);
-        assert_eq!(to_url(" Ember:Welcome ", "s:"), WELCOME);
+        assert_eq!(to_url(" Drakonyx:Welcome ", "s:"), WELCOME);
     }
 }

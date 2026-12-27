@@ -32,7 +32,7 @@ pub struct Extension {
     pub popup: Option<String>,
     pub options: Option<String>,
     pub icon: Option<String>,
-    /// The page it offers for new tabs, empty if it has none. `None`: added by an Ember that didn't look, see `complete`.
+    /// The page it offers for new tabs, empty if it has none. `None`: added by a Drakonyx that didn't look, see `complete`.
     pub new_tab: Option<String>,
     /// Its button does something without a pop-up.
     pub clickable: bool,
@@ -101,7 +101,7 @@ impl Workshop {
         let path = dir.join("extensions").join(format!("new.{}.{}", std::process::id(), COUNT.fetch_add(1, SeqCst)));
         let shop = Self(path);
         new().push(shop.0.clone());
-        let _ = fs::remove_dir_all(&shop.0); // an earlier Ember may have had the same number
+        let _ = fs::remove_dir_all(&shop.0); // an earlier Drakonyx may have had the same number
         fs::create_dir_all(shop.0.join("files")).map_err(|_| DISK)?;
         Ok(shop)
     }
@@ -248,7 +248,7 @@ fn read(files: &Path, key: &[u8], engine: u32, languages: &[String]) -> Result<E
     let file = files.join("manifest.json");
     let mut m = fs::read(&file).ok().and_then(|d| json(&d)).ok_or(BROKEN)?;
     if m.contains_key("theme") {
-        return Err("This is a theme, not an extension. Ember has themes of its own, in the settings.".into());
+        return Err("This is a theme, not an extension. Drakonyx has themes of its own, in the settings.".into());
     }
     if m.contains_key("app") {
         return Err("This is a Chrome app, not an extension. Browsers no longer run those.".into());
@@ -301,7 +301,7 @@ fn new_tab_in(m: &Map<String, Value>, files: &Path) -> String {
     m.get("chrome_url_overrides").and_then(|o| o.get("newtab")?.as_str()).and_then(|p| page_in(files, p)).unwrap_or_default()
 }
 
-/// Looks up what an earlier Ember didn't note of the extensions it added.
+/// Looks up what an earlier Drakonyx didn't note of the extensions it added.
 pub fn complete(dir: &Path, all: &mut [Extension]) {
     let look = |e: &mut Extension| {
         let files = folder(dir, e);
@@ -450,10 +450,10 @@ const MEANINGS: &[(&str, &str)] = &[
     ("scripting", ""), ("sidePanel", ""), ("storage", ""), ("tts", ""), ("unlimitedStorage", ""),
 ];
 
-/// What Ember has no place for, or keeps in lists of its own that the engine doesn't know: by permission or entry of the manifest.
+/// What Drakonyx has no place for, or keeps in lists of its own that the engine doesn't know: by permission or entry of the manifest.
 const MISSING: &[(&str, &str)] = &[
     ("privacy", "changing privacy settings"), ("debugger", "controlling pages with the developer tools"), ("pageCapture", "saving whole pages"),
-    ("management", "managing other extensions"), ("bookmarks", "Ember's bookmarks"), ("readingList", "a reading list"), ("sessions", "Ember's closed tabs"), ("tabGroups", "groups of tabs"),
+    ("management", "managing other extensions"), ("bookmarks", "Drakonyx's bookmarks"), ("readingList", "a reading list"), ("sessions", "Drakonyx's closed tabs"), ("tabGroups", "groups of tabs"),
     ("oauth2", "signing in with a Google account"),
     ("gcm", "messages from its maker"), ("userScripts", "adding scripts of your own"), ("chrome_url_overrides.history", "a history page of its own"), ("chrome_url_overrides.bookmarks", "a bookmarks page of its own"),
     ("chrome_settings_overrides", "changing your search engine or start page"),
@@ -487,7 +487,7 @@ fn permissions(m: &Map<String, Value>) -> (Vec<String>, Vec<String>) {
     let mut missing: Vec<&str> = MISSING.iter().filter(|(n, _)| has(n) || asks.iter().any(|a| a == n)).map(|(_, t)| *t).collect();
     missing.dedup();
     if !missing.is_empty() {
-        may.push(format!("Won't work in Ember: {}", missing.join(", ")));
+        may.push(format!("Won't work in Drakonyx: {}", missing.join(", ")));
     }
     (may, asks)
 }
@@ -536,7 +536,7 @@ pub fn meanings(asks: &[String]) -> Vec<String> {
     }
     let unknown: Vec<&str> = asks.iter().filter(|a| !a.starts_with("site ") && !MEANINGS.iter().any(|(n, _)| n == a)).map(|a| a.as_str()).collect();
     if !unknown.is_empty() {
-        found.push(format!("Use what Ember doesn't know: {}", unknown.join(", ")));
+        found.push(format!("Use what Drakonyx doesn't know: {}", unknown.join(", ")));
     }
     found
 }
@@ -633,7 +633,7 @@ fn is_ours(name: &str) -> bool {
 }
 
 /// Deletes the folders that none of these uses any more. Those just fetched stay until they were in the list once, or
-/// Ember starts again.
+/// Drakonyx starts again.
 pub fn tidy(dir: &Path, installed: &[Extension]) {
     let used: Vec<PathBuf> = installed.iter().flat_map(|e| std::iter::once(e).chain(e.waiting.as_deref())).map(|e| folder(dir, e)).collect();
     let mut new = new();
@@ -696,7 +696,7 @@ mod tests {
         }
         assert_eq!(may(json!({ "devtools_page": "x.html" })), ["Read and change everything on all websites"]);
         assert_eq!(may(json!({ "host_permissions": ["https://a.test:8080/*"] })), ["Read and change what's on: a.test"]);
-        assert_eq!(may(json!({ "permissions": ["debugger", "management"] })), ["Won't work in Ember: controlling pages with the developer tools, managing other extensions"]);
+        assert_eq!(may(json!({ "permissions": ["debugger", "management"] })), ["Won't work in Drakonyx: controlling pages with the developer tools, managing other extensions"]);
     }
 
     #[test]
@@ -767,9 +767,9 @@ mod tests {
         for bad in [r#""../new.html""#, r#""tab/none.html""#, r#""https://a.test/""#, r#""tab""#, r#""""#, "1"] {
             assert_eq!(of(bad).new_tab_page(), None, "{bad}");
         }
-        // One that an earlier Ember added, and a newer version that waits.
+        // One that an earlier Drakonyx added, and a newer version that waits.
         let whole = good.clone();
-        (good.new_tab, good.may) = (None, vec!["Won't work in Ember: a new tab page of its own".into()]);
+        (good.new_tab, good.may) = (None, vec!["Won't work in Drakonyx: a new tab page of its own".into()]);
         good.waiting = Some(Box::new(good.clone()));
         let gone = Extension { folder: "x".into(), ..Default::default() };
         let mut all = [good, gone.clone()];
@@ -777,8 +777,8 @@ mod tests {
         assert_eq!(**all[0].waiting.as_ref().unwrap(), whole);
         assert_eq!((all[0].new_tab.clone(), all[0].may.len()), (whole.new_tab, 0));
         assert_eq!(all[1], gone);
-        assert_eq!(may(json!({"chrome_url_overrides": {"newtab": "a.html", "history": "b.html"}})), ["Won't work in Ember: a history page of its own"]);
-        assert_eq!(may(json!({"chrome_url_overrides": {"bookmarks": "b.html"}})), ["Won't work in Ember: a bookmarks page of its own"]);
+        assert_eq!(may(json!({"chrome_url_overrides": {"newtab": "a.html", "history": "b.html"}})), ["Won't work in Drakonyx: a history page of its own"]);
+        assert_eq!(may(json!({"chrome_url_overrides": {"bookmarks": "b.html"}})), ["Won't work in Drakonyx: a bookmarks page of its own"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -821,13 +821,13 @@ mod tests {
         let many: Vec<String> = (0..12).map(|n| format!("https://{n:02}.test/*")).collect();
         assert_eq!(may(json!({"host_permissions": many})), ["Read and change what's on: 00.test, 01.test, 02.test, 03.test, 04.test, 05.test, 06.test and 5 more"]);
         // What isn't known is shown, on one line whatever it is called.
-        assert_eq!(may(json!({"permissions": ["wallpaper", "a\nb", {"usbDevices": []}]})), ["Use what Ember doesn't know: a b, usbDevices, wallpaper"]);
+        assert_eq!(may(json!({"permissions": ["wallpaper", "a\nb", {"usbDevices": []}]})), ["Use what Drakonyx doesn't know: a b, usbDevices, wallpaper"]);
         assert_eq!(may(json!({"permissions": ["tabs"], "optional_permissions": ["tabs", "webNavigation", "clipboardRead", "downloads"], "optional_host_permissions": ["<all_urls>"]})), [
             "See the addresses of the pages you open", "May ask later to: read and change everything on all websites; read what you copy; manage downloads"]);
-        assert_eq!(may(json!({"permissions": ["bookmarks", "sidePanel"], "side_panel": {}})), ["Read and change bookmarks", "Won't work in Ember: Ember's bookmarks"]);
+        assert_eq!(may(json!({"permissions": ["bookmarks", "sidePanel"], "side_panel": {}})), ["Read and change bookmarks", "Won't work in Drakonyx: Drakonyx's bookmarks"]);
         // Signing in at a website works, only Google's own way through the browser's account doesn't.
         assert_eq!(may(json!({"permissions": ["identity"]})), ["Sign you in to other services"]);
-        assert_eq!(may(json!({"permissions": ["identity"], "oauth2": {}})), ["Sign you in to other services", "Won't work in Ember: signing in with a Google account"]);
+        assert_eq!(may(json!({"permissions": ["identity"], "oauth2": {}})), ["Sign you in to other services", "Won't work in Drakonyx: signing in with a Google account"]);
         assert_eq!(MEANINGS[0].0, "debugger");
     }
 

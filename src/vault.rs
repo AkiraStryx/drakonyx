@@ -438,7 +438,7 @@ mod tests {
         for other in ["http://a.com", "https://a.com:8443", "https://a.com.evil.com", "https://sub.a.com", "https://xa.com", "https://a.co", "https://a.com.",
             "https://evil.com/https://a.com", "https://evil.com\\@a.com", "https://evil.com#@a.com", "https://evil.com?@a.com", "https://a.com@evil.com", "https://a.com:443@evil.com",
             "https://a.com:x", "https://a.com:99999", "https://a.com%2eevil.com", "https://\u{430}.com", "blob:https://a.com/1", "view-source:https://a.com", "about:blank", "data:,https://a.com",
-            "file:///a.com", "android://x@a.com/", "ember:history", "a.com", "https://", "", "null"] {
+            "file:///a.com", "android://x@a.com/", "drakonyx:history", "a.com", "https://", "", "null"] {
             assert!(v.for_page(other).is_empty(), "{other}");
         }
         assert_eq!(site("HTTP://[::1]:080/x").as_deref(), Some("http://[::1]"));

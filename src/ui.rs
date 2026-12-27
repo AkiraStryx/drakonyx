@@ -35,7 +35,7 @@ const OFFER: (i32, i32) = (124, 34);
 pub struct Theme { pub name: &'static str, bg: u32, surface: u32, field: u32, hover: u32, text: u32, dim: u32, faint: u32, accent: u32 }
 
 pub const THEMES: &[Theme] = &[
-    Theme { name: "Ember", bg: 0x17181c, surface: 0x26282e, field: 0x17181c, hover: 0x363941, text: 0xe8e9ec, dim: 0x9a9ea8, faint: 0x5d616b, accent: 0xff7a3d },
+    Theme { name: "Drakonyx", bg: 0x17181c, surface: 0x26282e, field: 0x17181c, hover: 0x363941, text: 0xe8e9ec, dim: 0x9a9ea8, faint: 0x5d616b, accent: 0x2fe39b },
     Theme { name: "Crimson", bg: 0x170f12, surface: 0x291b20, field: 0x130b0e, hover: 0x3e2930, text: 0xf2e7ea, dim: 0xb09aa0, faint: 0x74595f, accent: 0xff3b5c },
     Theme { name: "Ultraviolet", bg: 0x13101f, surface: 0x221d35, field: 0x0f0c19, hover: 0x342d4f, text: 0xebe8f6, dim: 0xa29bbc, faint: 0x675f85, accent: 0xa872ff },
     Theme { name: "Ice", bg: 0x10161c, surface: 0x1c2731, field: 0x0c1116, hover: 0x2b3a47, text: 0xe6eff5, dim: 0x94a7b5, faint: 0x586c7c, accent: 0x6ad4ff },
@@ -448,7 +448,7 @@ const NAV: i32 = 220;
 const NAV_GAP: i32 = 24;
 const NAV_ROW: i32 = 40;
 /// The heading of the welcome page, which looks different from the other own pages, and the line under it.
-pub const WELCOME: &str = "Welcome to Ember";
+pub const WELCOME: &str = "Welcome to Drakonyx";
 const WELCOME_HINT: &str = "Pick what you like. You can change it later in Settings.";
 
 pub struct Fonts { pub text: HFONT, pub field: HFONT, pub icon: HFONT, pub small: HFONT, pub big: HFONT, pub title: HFONT, pub bold: HFONT, pub tiny: HFONT }
@@ -1020,9 +1020,9 @@ impl View {
             (Hit::Addons, _) if self.addons.private => "Extensions aren't used in private tabs".into(),
             (Hit::Addons, _) if self.addons.news => "Extensions: an update waits for your answer".into(),
             (Hit::Addons, _) => "Extensions (Ctrl+Shift+X)".into(),
-            (Hit::Offer, Some(Offering::Add)) => "Add this extension to Ember".into(),
+            (Hit::Offer, Some(Offering::Add)) => "Add this extension to Drakonyx".into(),
             (Hit::Offer, Some(Offering::Adding)) => "Fetching it. Click to stop".into(),
-            (Hit::Offer, Some(Offering::Added)) => "Remove this extension from Ember".into(),
+            (Hit::Offer, Some(Offering::Added)) => "Remove this extension from Drakonyx".into(),
             _ => return None,
         };
         Some((text, self.hit_rect(h)))
@@ -2189,7 +2189,7 @@ impl View {
         let (b, lit) = (self.button(Hit::Offer), self.hover == Hit::Offer);
         let Some(offer) = self.addons.offer.filter(|_| b.right > b.left) else { return };
         let (glyph, label, back, front) = match offer {
-            Offering::Add => ("\u{E710}", "Add to Ember", if lit { mix(accent(), text(), 15) } else { accent() }, ink(accent())),
+            Offering::Add => ("\u{E710}", "Add to Drakonyx", if lit { mix(accent(), text(), 15) } else { accent() }, ink(accent())),
             Offering::Adding if lit => ("\u{E711}", "Stop", hover(), text()),
             Offering::Adding => ("\u{E896}", "Adding…", surface(), text()),
             Offering::Added if lit => ("\u{E74D}", "Remove", hover(), text()),
@@ -2405,7 +2405,7 @@ mod tests {
         (v.engine, v.pop_ups) = ("DuckDuckGo".into(), 3);
         v.addons = AddonsView { any: true, news: true, private: false, badges: vec![("12".into(), 0xffd93025)], pinned: vec![("Page Tidier".into(), icon(0xff4080f0)), ("Notes".into(), None), ("Colours".into(), icon(0xffffc23d))], offer: Some(Offering::Add) };
         v.logo = Some((1, false));
-        v.blank = Some(("Ember".into(), "Type a search or an address above".into()));
+        v.blank = Some(("Drakonyx".into(), "Type a search or an address above".into()));
         v
     }
 
@@ -2462,7 +2462,7 @@ mod tests {
         for (name, width, height, private) in [("wide", 3440, 1390, false), ("small", 900, 620, true)] {
             let mut v = view(&[]);
             (v.width, v.height, v.logo) = (width, height, Some((1, private)));
-            v.blank = Some(if private { ("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into()) } else { ("Ember".into(), "Type a search or an address above".into()) });
+            v.blank = Some(if private { ("Private tab".into(), "Cookies and site data are forgotten when you close your private tabs".into()) } else { ("Drakonyx".into(), "Type a search or an address above".into()) });
             picture(&v, name);
         }
     }
@@ -2590,7 +2590,7 @@ mod tests {
         set_theme(3, Some(0x123456));
         assert_eq!((bg(), accent()), (THEMES[3].bg, 0x123456));
         set_theme(99, None);
-        assert_eq!((bg(), accent(), tint()), (0x17181c, 0xff7a3d, 0x222429));
+        assert_eq!((bg(), accent(), tint()), (0x17181c, 0x2fe39b, 0x222429));
         assert_eq!(["#ff7a3d", "ff7a3d", "#f73", " #F73 "].map(parse_color), [Some(0xff7a3d), Some(0xff7a3d), Some(0xff7733), Some(0xff7733)]);
         assert!(["", "#", "#ff", "+f7a3d", "#ff7a3d0", "red", "é#1"].iter().all(|s| parse_color(s).is_none()));
     }
@@ -2709,11 +2709,11 @@ mod tests {
             if v.width > 700 {
                 return;
             }
-            let blank = |on: bool| on.then(|| ("Ember".to_string(), "Hint".to_string()));
+            let blank = |on: bool| on.then(|| ("Drakonyx".to_string(), "Hint".to_string()));
             for live in 0..4 {
                 (v.blank, v.partner_blank, v.side_blank) = (blank(live != 0), blank(live == 2), (live == 3).then(|| "Loading…".into()));
                 let mut pages = vec![];
-                if live != 0 { pages.push(v.page_rect()); } // drawn by Ember
+                if live != 0 { pages.push(v.page_rect()); } // drawn by Drakonyx
                 if live == 2 { pages.push(v.partner_rect()); }
                 if live == 3 { pages.push(v.side_page_rect()); }
                 let all = [v.page_rect(), v.partner_rect(), v.side_page_rect()];

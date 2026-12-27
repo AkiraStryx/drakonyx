@@ -299,14 +299,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "either"
-version = "1.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
-
-[[package]]
-name = "ember"
-version = "0.12.1"
+name = "drakonyx"
+version = "0.13.0"
 dependencies = [
  "adblock",
  "base64 0.22.1",
@@ -323,6 +317,12 @@ dependencies = [
  "windows-core",
  "winresource",
 ]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "equivalent"
