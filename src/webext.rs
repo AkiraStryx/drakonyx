@@ -33,6 +33,8 @@ pub struct Ready {
     /// Changes whenever the engine has to load it anew.
     pub stamp: String,
     pub worker: bool,
+    /// It may let the user sign in at websites for it.
+    pub signs_in: bool,
     /// It gets the page in front only when the user clicks its button.
     pub asks_page: bool,
     /// It may have a side panel, and the page in it unless the extension says otherwise.
@@ -98,7 +100,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
             return Err(bad());
         }
     }
-    let mut ready = Ready { worker: worker.is_some(), asks_page: asks_page(&new), side: panel(&new).0, panel: panel(&new).1, shortcuts: shortcuts(&manifest, id), ..Default::default() };
+    let mut ready = Ready { worker: worker.is_some(), asks_page: asks_page(&new), signs_in: signs_in(&new), side: panel(&new).0, panel: panel(&new).1, shortcuts: shortcuts(&manifest, id), ..Default::default() };
     if let Some((place, theirs)) = &worker {
         let place = folder.join(place);
         let old = fs::read_to_string(place.join(SHIM)).ok().and_then(|s| s.strip_prefix("//").map(|s| s.chars().take(32).collect::<String>()));
@@ -152,6 +154,10 @@ fn panel(m: &Value) -> (bool, Option<String>) {
     (path.is_some() || list(m, "permissions").contains(&"sidePanel"), path.map(String::from))
 }
 
+fn signs_in(m: &Value) -> bool {
+    list(m, "permissions").contains(&"identity")
+}
+
 /// The manifest for the engine, with the folder of the service worker and the name of the extension's own.
 fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(String, Option<String>)>) {
     let mut m = manifest.clone();
@@ -176,10 +182,11 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
     let left: Vec<&str> = may.into_iter().filter(|p| !permissions.iter().any(|q| q == p) && !loose(p)).collect();
     m["optional_permissions"] = left.into();
     m["permissions"] = permissions.into();
+    let needed = page || signs_in(&m); // the worker hears how signing in ended
     if old {
         let own = manifest["background"]["page"].as_str().map(|s| s.trim_start_matches('/').to_string());
         let has = own.is_some() || manifest["background"]["scripts"].is_array();
-        if !has && !page {
+        if !has && !needed {
             return (m, None);
         }
         let b = &mut m["background"];
@@ -200,7 +207,7 @@ fn adapt(manifest: &Value, granted: &Granted, held: bool) -> (Value, Option<(Str
         return (m, Some((place, Some(name))));
     }
     let theirs = manifest["background"]["service_worker"].as_str().map(|s| s.trim_start_matches(['/', '.']).to_string()).filter(|s| !s.is_empty());
-    if theirs.is_none() && !page {
+    if theirs.is_none() && !needed {
         return (m, None);
     }
     let (place, name) = match &theirs {
@@ -596,6 +603,9 @@ mod tests {
         let (m, w) = adapt(&json!({ "permissions": ["activeTab"] }), &none, false);
         assert!(asks_page(&m) && w == Some((String::new(), None)) && m["permissions"] == json!(["activeTab", "contextMenus"]), "{m}");
         assert_eq!(adapt(&json!({ "permissions": ["activeTab"], "host_permissions": ["<all_urls>"] }), &none, false).1, None);
+        // So does signing in.
+        let (m, w) = adapt(&json!({ "permissions": ["identity"] }), &none, false);
+        assert!(signs_in(&m) && w == Some((String::new(), None)) && m["permissions"] == json!(["identity"]), "{m}");
         let more = Granted { permissions: ["tabs", "history"].map(String::from).into(), origins: ["https://a.test/*", "file:///*"].map(String::from).into() };
         let (m, _) = adapt(&json!({ "optional_permissions": ["tabs"], "optional_host_permissions": ["*://*/*"] }), &more, false);
         assert_eq!((&m["permissions"], &m["host_permissions"], &m["optional_permissions"]), (&json!(["tabs"]), &json!(["https://a.test/*"]), &json!([])));

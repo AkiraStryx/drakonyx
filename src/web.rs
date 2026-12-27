@@ -78,6 +78,8 @@ pub struct Shared {
     /// The name of an item in the page's menu that Ember picks itself, and until when clicks aren't the user's.
     pub offered: RefCell<Option<String>>,
     pub quiet: Cell<Option<Instant>>,
+    /// The user signs in here for an extension.
+    pub sign_in: RefCell<Option<SignIn>>,
     /// The engine's pages in the order they were made.
     pub born: Cell<u32>,
     /// This is the side panel of that extension, and shows nothing else.
@@ -85,6 +87,9 @@ pub struct Shared {
     /// The hosts of the frames in this page, each with the early script that was added for it.
     frames: RefCell<BTreeMap<String, String>>,
 }
+
+/// Who gets the address that signing in ends with, and the number they gave it. That is gone once they were answered.
+pub struct SignIn { pub id: String, pub ticket: Option<String> }
 
 /// The page that opened a window.
 #[derive(Clone)]
@@ -198,7 +203,9 @@ pub fn create_environment(dir: &Path, proxy: Option<(u16, bool)>) -> Result<()> 
     // Tabs on the same site share a process; different sites stay isolated.
     // The engine would also look up the Windows user's Microsoft account by itself, outside the proxy and so outside the VPN.
     // Ember has no use for that. The switch isn't documented: check for outside connections after engine updates.
-    let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM");
+    // The addresses that signing in for extensions ends with are of no real site. The engine would still look for one, with the user's code
+    // in the request, even if Ember stops it from going there.
+    let mut arguments = String::from("--process-per-site --disable-features=msOneAuthWAM,msForceOneAuthWAM --host-resolver-rules=\"MAP *.chromiumapp.org ~NOTFOUND\"");
     if let Some((port, strict)) = proxy {
         // Devices on the home network are reached directly.
         arguments += &format!(" --proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;<local>;*.local");
@@ -271,6 +278,9 @@ pub fn attach(
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let Some(args) = args {
+                    if signed_in(id, &args, &shared)? {
+                        return Ok(());
+                    }
                     if let Some(own) = &*shared.panel.borrow() {
                         let url = string(|p| args.Uri(p));
                         if address::extension(&url) != Some(own) {
@@ -807,6 +817,18 @@ impl Shared {
     pub fn uploading(&self) -> bool {
         self.uploads.borrow().iter().any(|u| u.1.elapsed().as_secs() < 1800) || self.uploaded.get().is_some_and(|t| t.elapsed().as_secs() < 15)
     }
+}
+
+/// The address that signing in ends with holds the key to the user's account there. It goes to the extension that asked, and nowhere else.
+fn signed_in(tab: u32, args: &ICoreWebView2NavigationStartingEventArgs, shared: &Shared) -> Result<bool> {
+    let url = string(|p| unsafe { args.Uri(p) });
+    let mut sign_in = shared.sign_in.borrow_mut();
+    let Some(s) = sign_in.as_mut().filter(|s| address::is_answer(&url, &s.id)) else { return Ok(false) };
+    unsafe { args.SetCancel(true)?; }
+    if let Some(ticket) = s.ticket.take() {
+        post(Ev::Plugins(News::Signed { tab, id: s.id.clone(), ticket, url }));
+    }
+    Ok(true)
 }
 
 /// Stops a window from going on to an ad, and closes it. That is looked at until its first page arrives, redirects included.

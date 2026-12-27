@@ -1007,7 +1007,8 @@ fn request(b: &[u8]) -> Result<Option<(Host, u16)>, ()> {
             let name = std::str::from_utf8(&rest[1..size]).map_err(|_| ())?.to_ascii_lowercase();
             match name.parse::<Ipv4Addr>() {
                 Ok(a) => Host::Address(SocketAddr::from((a, port))),
-                Err(_) if name.is_empty() => return Err(()),
+                // No real site, see `create_environment`.
+                Err(_) if name.is_empty() || name.ends_with(".chromiumapp.org") => return Err(()),
                 Err(_) => Host::Name(name),
             }
         }
@@ -1499,5 +1500,7 @@ mod tests {
         assert!(matches!(request(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 80]), Ok(Some((Host::Address(a), 80))) if a.to_string() == "1.2.3.4:80"));
         assert!(request(&[5, 2, 0, 1, 1, 2, 3, 4, 0, 80]).is_err());
         assert!(request(&[5, 1, 0, 3, 0, 0, 80]).is_err());
+        let name = |n: &str| request(&[&[5, 1, 0, 3, n.len() as u8], n.as_bytes(), &[1, 187]].concat()).is_err();
+        assert!(name("abc.chromiumapp.org") && !name("chromiumapp.org.test"));
     }
 }

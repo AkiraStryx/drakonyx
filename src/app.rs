@@ -1957,11 +1957,15 @@ impl App {
         if self.side_open == Some(t.id) {
             self.side_open = None;
         }
-        if !t.private && !t.is_new() && t.side.is_none() && !passing(&t.url) && t.lasting_url() != "about:blank" {
+        let sign_in = t.shared.sign_in.take();
+        if !t.private && !t.is_new() && t.side.is_none() && !passing(&t.url) && sign_in.is_none() && t.lasting_url() != "about:blank" {
             self.closed.push(Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned });
             if self.closed.len() > 25 {
                 self.closed.remove(0);
             }
+        }
+        if let Some(s) = sign_in {
+            self.sign_in_ended(s);
         }
         let id = t.id;
         let content = std::mem::replace(&mut t.content, Content::Empty);
@@ -1989,7 +1993,7 @@ impl App {
         if self.tabs[i].side.is_some() {
             return self.open_panel(self.tabs[i].id);
         }
-        self.close_popup();
+        self.leave_popup();
         if i != self.active && self.restore_to.is_some() {
             self.set_fullscreen(false);
         }
@@ -2385,6 +2389,7 @@ impl App {
                 t.crashed = true;
             }
         }
+        self.show_sign_in(id);
     }
 
     /// Closes the page of a tab, which stays.
@@ -2417,6 +2422,9 @@ impl App {
         t.shared.fresh_start();
         t.pop_up = None;
         self.declined = None;
+        if let Some(s) = t.shared.sign_in.take() {
+            self.sign_in_ended(s);
+        }
         let t = &mut self.tabs[i];
         (t.no_https, t.retry, t.refused, t.wanted) = (None, None, None, None);
         self.changed = true;
@@ -2928,7 +2936,7 @@ impl App {
                 self.state.maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             }
         }
-        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url);
+        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && t.shared.sign_in.borrow().is_none();
         self.state.active = self.tabs[..self.active].iter().filter(keep).count();
         self.state.tabs = self.tabs.iter().filter(keep).map(|t| {
             // A new tab comes back as one, whatever page those have by then.
