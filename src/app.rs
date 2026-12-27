@@ -834,7 +834,7 @@ pub fn run() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if !own_key(&msg, edit) {
+            if !own_key(&msg, edit) && !address_click(&msg, edit) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -851,6 +851,51 @@ const NOWHERE: u16 = 1;
 fn start_vpn(hwnd: HWND) -> Option<Vpn> {
     let target = hwnd.0 as isize;
     Vpn::start(move || unsafe { let _ = PostMessageW(Some(HWND(target as _)), WM_NORD, WPARAM(0), LPARAM(0)); }).ok()
+}
+
+/// Clicks in the address box. The one that brings the user there selects the whole address, unless a part of it was
+/// selected by dragging, and so does every double-click. Any other click puts the cursor there.
+fn address_click(msg: &MSG, edit: HWND) -> bool {
+    thread_local! {
+        /// Where and when the button went down, if its release is to select everything.
+        static PRESSED: Cell<Option<(i32, Instant)>> = const { Cell::new(None) };
+        static DOUBLE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    if msg.hwnd != edit {
+        return false;
+    }
+    let x = msg.lParam.0 as i16 as i32;
+    unsafe {
+        let all = || { SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); };
+        match msg.message {
+            WM_LBUTTONDOWN => {
+                // The third click in a row.
+                let again = DOUBLE.take().is_some_and(|t| t.elapsed().as_millis() < GetDoubleClickTime() as u128);
+                PRESSED.set((!again && GetFocus() != edit).then(|| (x, Instant::now())));
+                if again {
+                    all();
+                }
+                again
+            }
+            WM_LBUTTONDBLCLK => {
+                DOUBLE.set(Some(Instant::now()));
+                PRESSED.set(None);
+                all();
+                true
+            }
+            WM_LBUTTONUP => {
+                let Some((from, when)) = PRESSED.take() else { return false };
+                // The mouse often slips a little during a quick click.
+                if (x - from).abs() > 6 * GetDpiForWindow(edit) as i32 / 96 && when.elapsed().as_millis() > 200 {
+                    return false;
+                }
+                DispatchMessageW(msg);
+                all();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Keys pressed while the toolbar (not a page) has the focus.
