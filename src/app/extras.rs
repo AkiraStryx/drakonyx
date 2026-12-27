@@ -422,6 +422,25 @@ impl App {
         }
     }
 
+    /// Sets what is seen of a tab until its page has drawn itself: dark where pages are, or each new one would start with a white flash.
+    pub(super) fn apply_canvas(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        let Content::Live(l) = &t.content else { return };
+        let left_light = self.state.dark_pages && address::host(&t.url).is_some_and(|h| self.state.light_sites.contains(&h));
+        // The pages of extensions often have no background, and are there at once.
+        let site = t.url.is_empty() || ["http:", "https:", "about:", "file:", "data:", "blob:"].iter().any(|s| t.url.starts_with(s));
+        let canvas = t.shared.canvas.get().settle();
+        t.shared.canvas.set(canvas);
+        let color = if canvas.white || left_light || !site || !(self.state.dark_pages || windows_dark()) { 0xffffff } else { ui::bg() };
+        if !canvas.white {
+            unsafe { SetTimer(Some(self.hwnd), SETTLE, 1000, None); }
+        }
+        if t.canvas != Some(color) {
+            l.set_canvas(color);
+            t.canvas = Some(color);
+        }
+    }
+
     fn apply_theme(&mut self) {
         ui::set_theme(self.state.theme, self.state.accent);
         unsafe {
@@ -434,6 +453,7 @@ impl App {
                 let _ = InvalidateRect(Some(e), None, true);
             }
         }
+        (0..self.tabs.len()).for_each(|i| self.apply_canvas(i));
         dust::show(self.hwnd, None, false); // its background has the old colour
         self.changed = true;
     }
@@ -1764,13 +1784,13 @@ impl App {
                         tools::prefers_dark(&l.view, self.state.dark_pages);
                     }
                 }
-                (0..self.tabs.len()).for_each(|i| self.apply_dark(i));
+                (0..self.tabs.len()).for_each(|i| { self.apply_dark(i); self.apply_canvas(i); });
             }
             Cmd::DarkHere => if let Some(h) = address::host(&self.tabs[self.active].url) {
                 if !self.state.light_sites.remove(&h) {
                     self.state.light_sites.insert(h);
                 }
-                (0..self.tabs.len()).for_each(|i| self.apply_dark(i));
+                (0..self.tabs.len()).for_each(|i| { self.apply_dark(i); self.apply_canvas(i); });
             },
             Cmd::Reader if self.tabs[self.active].reading => if let Some(l) = self.tabs[self.active].live() {
                 unsafe { let _ = l.view.Reload(); }

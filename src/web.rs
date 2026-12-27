@@ -1,7 +1,7 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
 use crate::{address, autoplay, detour, disguise, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, app::News, Cmd, Ev};
-use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::Instant};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::{Duration, Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream};
@@ -56,6 +56,7 @@ pub struct Shared {
     stopped_shown: Cell<bool>,
     /// The user has typed in the current page or a frame in it, so it must not be unloaded.
     pub typed: Cell<bool>,
+    pub canvas: Cell<Canvas>,
     /// The HTTPS address being tried in place of an HTTP one, and since when.
     pub trying: RefCell<Option<(String, Instant)>>,
     trying_id: Cell<u64>,
@@ -307,6 +308,10 @@ pub fn attach(
                         return Ok(());
                     }
                     *shared.page.borrow_mut() = string(|p| args.Uri(p));
+                    if shared.canvas.get().full {
+                        shared.canvas.set(Canvas { full: true, ..Default::default() });
+                        post(Ev::Canvas(id));
+                    }
                     if !flag(|b| args.IsRedirected(b)) {
                         shared.blocked.set(0);
                     }
@@ -342,7 +347,12 @@ pub fn attach(
                         }
                         return Ok(());
                     }
-                    if let Some((user, pass)) = note_input(&shared, &args).filter(|_| !private) {
+                    let white = shared.canvas.get().white;
+                    let noted = note_input(&shared, &args);
+                    if shared.canvas.get().white != white {
+                        post(Ev::Canvas(id));
+                    }
+                    if let Some((user, pass)) = noted.filter(|_| !private) {
                         // The engine says which page sent it, so a page can't pass as another.
                         if let Some(origin) = address::origin(&string(|p| args.Source(p))) {
                             post(Ev::Login { id, login: vault::Login { origin, user, pass, used: 0 } });
@@ -392,6 +402,8 @@ pub fn attach(
                         }
                     }
                 }
+                shared.canvas.set(Canvas::new());
+                post(Ev::Canvas(id));
                 shared.touched.set(false);
                 shared.clicked.set(None);
                 shared.acted.set(None);
@@ -428,6 +440,8 @@ pub fn attach(
             move |view, args| {
                 if let Some(view) = view {
                     let ok = args.as_ref().is_some_and(|a| flag(|b| a.IsSuccess(b)));
+                    shared.canvas.set(Canvas { done: Some(Instant::now()), ..shared.canvas.get() });
+                    post(Ev::Canvas(id));
                     if let Some(args) = &args {
                         check_attempt(id, args, ok, &shared);
                     }
@@ -998,11 +1012,51 @@ fn watch_input(shared: &Shared, logins: bool) -> String {
         s=m=>{try{p('KEY'+m)}catch{}};addEventListener('input',()=>s('typed'),o);\
         for(const n of['pointerdown','keydown']){if(top===self)addEventListener(n,e=>{if(e.isTrusted)s('touched')},o);\
         addEventListener(n,e=>{if(e.isTrusted&&!(n==='keydown'&&apply(again,e,[])))s(n==='keydown'?'key':'click')},{capture:true,passive:true})}\
+        CANVAS\
         for(const n of['click','auxclick','contextmenu'])addEventListener(n,e=>{if(!e.isTrusted)return;const all=apply(path,e,[]);\
-        for(let i=0;i<all.length;i++){let a;try{a=apply(to,all[i],[])}catch{continue}if(a){if(a.length<8000)s('link '+a);return}}},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() } + "})()").replace("KEY", input_key()))
+        for(let i=0;i<all.length;i++){let a;try{a=apply(to,all[i],[])}catch{continue}if(a){if(a.length<8000)s('link '+a);return}}},{capture:true,passive:true})" + ";" + &if logins { vault::capture_script("s") } else { String::new() } + "})()").replace("CANVAS", CANVAS).replace("KEY", input_key()))
 }
 
 const LINK: &str = "link ";
+const BARE: &str = "bare";
+const FULL: &str = "full";
+
+/// What is behind a page. Dark while it loads, so that it doesn't start with a white flash, and white after that, which
+/// pages without a background count on.
+#[derive(Clone, Copy, Default)]
+pub struct Canvas {
+    pub white: bool,
+    /// The page covers it, so it can be dark again as soon as the next one is asked for.
+    full: bool,
+    /// When its content began to arrive, and when it had loaded.
+    began: Option<Instant>,
+    done: Option<Instant>,
+}
+impl Canvas {
+    pub fn new() -> Self {
+        Canvas { began: Some(Instant::now()), ..Default::default() }
+    }
+    /// Pages say themselves when they need white. This is for those that can't, or change later on. Apps get some time to appear.
+    pub fn settle(self) -> Self {
+        let past = |t: Option<Instant>, secs| t.is_some_and(|t| t.elapsed() >= Duration::from_secs(secs));
+        Canvas { white: self.white || past(self.done, 3) || past(self.began, 10), ..self }
+    }
+}
+
+/// Tells when the page has something to read but no background of its own, and once loaded, whether it has one.
+/// Uses nothing that a page could have replaced meanwhile to see what this does.
+const CANVAS: &str = "if(top===self)try{const css=getComputedStyle,frame=requestAnimationFrame,wait=setTimeout,at=Document.prototype.elementFromPoint,\
+    parts=c=>{const o=[];let n='';if(c[0]!=='r')return o;for(let i=0;i<=c.length;i++){const k=c[i];if(k>='0'&&k<='9'||k==='.')n+=k;else if(n){o[o.length]=+n;n=''}}return o},\
+    solid=e=>{const c=css(e).backgroundColor,p=parts(c);return p.length?p.length<4||p[3]===1:c!=='transparent'},\
+    clear=e=>!solid(e)&&css(e).backgroundImage==='none',\
+    bare=()=>{const h=document.documentElement,b=document.body;if(!h||!b||!clear(h)||!clear(b))return false;const p=parts(css(b).color);return!p.length||p[0]*.3+p[1]*.6+p[2]*.1<200},\
+    text=b=>{for(let n=b.firstChild;n;n=n.nextSibling)if(n.nodeType===3)for(let i=0;i<n.data.length&&i<200;i++)if(n.data[i]>' ')return true;return false},\
+    open=()=>{const b=document.body;for(let i=0;i<18;i++){const y=i/3|0;\
+    let e=apply(at,document,[i%3?innerWidth*(i%3*.3):20,y<2?20+y*25:innerHeight*(y*.22-.3)]);if(!e||e===b||e===document.documentElement)continue;\
+    for(;e&&e!==b;e=e.parentElement){const t=e.tagName;if(!clear(e)||t==='IMG'||t==='VIDEO'||t==='CANVAS'||t==='IFRAME')break}if(!e||e===b)return true}return text(b)};\
+    let told=false,n=0;const step=()=>{try{if(!told&&bare()&&open()){told=true;s('bare')}}catch{}if(!told&&++n<400)frame(step)};frame(step);\
+    const full=()=>{try{const b=document.body;if(solid(document.documentElement)||b&&solid(b))s('full');else if(bare()&&open())s('bare')}catch{}};\
+    addEventListener('load',()=>{wait(full,100);wait(full,1000)},{once:true});addEventListener('pageshow',e=>{if(e.persisted){told=false;n=0;step();full()}})}catch{}";
 
 /// Marks our own messages, so a website can't claim that the user clicked.
 fn input_key() -> &'static str {
@@ -1019,6 +1073,8 @@ fn note_input(shared: &Shared, args: &ICoreWebView2WebMessageReceivedEventArgs) 
         Some("click" | "touched") if own => {}
         Some(m) if own && m.starts_with(LINK) => {}
         Some("typed") => shared.typed.set(true),
+        Some(BARE) => shared.canvas.set(Canvas { white: true, ..shared.canvas.get() }),
+        Some(FULL) => shared.canvas.set(Canvas { full: true, ..shared.canvas.get() }),
         Some(what @ ("click" | "key")) => {
             shared.clicks.set(shared.clicks.get().wrapping_add(1));
             shared.acted.set(Some(Instant::now()));
@@ -1329,6 +1385,14 @@ impl Live {
         self.view.cast::<ICoreWebView2_8>().is_ok_and(|v| unsafe { flag(|b| v.IsDocumentPlayingAudio(b)) })
     }
 
+    /// What is behind the page: seen until it has drawn itself, and wherever it has no background.
+    pub fn set_canvas(&self, color: u32) {
+        let [_, r, g, b] = color.to_be_bytes();
+        unsafe {
+            let _ = self.controller.cast::<ICoreWebView2Controller2>().and_then(|c| c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b }));
+        }
+    }
+
     pub fn show(&self, visible: bool) {
         unsafe {
             let _ = self.controller.SetIsVisible(visible);
@@ -1347,20 +1411,21 @@ impl Live {
             document.addEventListener('resume',f,{once:true});setTimeout(()=>document.removeEventListener('resume',f),3000)}}catch{}";
         let view = self.view.clone();
         unsafe {
-            let _ = self.view.ExecuteScript(&HSTRING::from(format!("(()=>{{let o={{}};try{{const s={{...sessionStorage}};if(JSON.stringify(s).length<2e6)o=s}}catch{{}}{RESUME_MEDIA}return[Math.round(scrollY),o,location.origin,{}]}})()", crate::tools::STILL_OUT)),
+            let _ = self.view.ExecuteScript(&HSTRING::from(format!("(()=>{{let o={{}};try{{const s={{...sessionStorage}};if(JSON.stringify(s).length<2e6)o=s}}catch{{}}{RESUME_MEDIA}let on=false;try{{on=navigator.mediaSession.playbackState==='playing'||[...document.querySelectorAll('video,audio')].some(e=>!e.paused&&!e.ended&&!e.muted&&e.volume>0)}}catch{{}}return[Math.round(scrollY),o,location.origin,{},on]}})()", crate::tools::STILL_OUT)),
                 &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
                     let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
                     if answer[3] == true { // the page popped a video out by itself
                         post(Ev::PoppedOut(id, true));
                         return Ok(());
                     }
+                    let on = answer[4] == true;
                     let scroll = answer[0].as_i64().unwrap_or(0);
                     let stored = answer.get_mut(1).map(serde_json::Value::take).unwrap_or_default();
                     let packed = RefCell::new(crate::signin::pack(answer[2].as_str().unwrap_or_default(), stored));
                     view.CallDevToolsProtocolMethod(&HSTRING::from("Page.getNavigationHistory"), &HSTRING::from("{}"),
                         &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
                             let (past, future) = parse_history(&json);
-                            post(Ev::Sleep { id, scroll, past, future, packed: packed.take() });
+                            post(Ev::Sleep { id, scroll, past, future, packed: packed.take(), on });
                             Ok(())
                         })))
                 })));

@@ -16,7 +16,7 @@ use windows::Win32::System::Threading;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    System::{Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, SystemInformation::*, Time::SystemTimeToFileTime},
+    System::{Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Registry, SystemInformation::*, Time::SystemTimeToFileTime},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
@@ -27,9 +27,15 @@ const WM_UPDATE: u32 = WM_APP + 40;
 const WM_ADDONS: u32 = WM_APP + 50;
 /// The timer for `App::parting`.
 const PARTING: usize = 77;
+/// When some pages may have loaded for long enough to be white behind.
+const SETTLE: usize = 81;
 /// How long the HTTPS form of an address gets before Drakonyx asks about HTTP.
 const HTTPS_WAIT: u64 = 12;
 const TICK: Duration = Duration::from_secs(5);
+/// How long a tab that played something stays awake in silence: a player needs that to go on to the next song.
+const BETWEEN_SONGS: Duration = Duration::from_secs(120);
+/// How long after its last sound a page is believed that it is still playing. Some never take that back.
+const LONGEST_SILENCE: Duration = Duration::from_secs(600);
 const OPEN_URL: usize = 0x454d4252;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -211,7 +217,12 @@ pub enum Ev {
     /// The VPN's status changed, or NordVPN answered.
     Nord,
     Drop(usize, Place), Land(Held, Landing), Fold(u32),
-    Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: Option<signin::Packed> },
+    /// `on`: its player says that it is playing, though there may be no sound just now.
+    Sleep { id: u32, scroll: i64, past: Vec<String>, future: Vec<String>, packed: Option<signin::Packed>, on: bool },
+    /// What has to be behind a page has changed.
+    Canvas(u32),
+    /// Some pages may have loaded for long enough.
+    Settle,
     /// Cookies that would have gone with the engine; they are back in a new one; a tab's own storage is about to be.
     Update,
     /// An extension or updates for them were fetched.
@@ -281,6 +292,10 @@ struct Tab {
     past: Vec<String>,
     future: Vec<String>,
     left_at: Instant,
+    /// When it last made a sound that the user could hear.
+    heard: Option<Instant>,
+    /// When its page last said that it is playing, though it was silent.
+    claimed: Option<Instant>,
     /// When it was opened as the window of another page.
     opened: Instant,
     /// How often the engine refused to pause it since it was hidden, and when to ask again.
@@ -316,6 +331,8 @@ struct Tab {
     muted: bool,
     /// What the engine was last told: 0 nothing, 1 dark, 2 keep this one light.
     dark: u8,
+    /// The colour behind the page, if the engine was told one.
+    canvas: Option<u32>,
     reading: bool,
     /// Its video may be in a small window of its own, so the page has to stay awake.
     popped: bool,
@@ -372,6 +389,8 @@ impl Tab {
         self.loading = false;
         self.asleep = false;
         (self.shown, self.dark, self.reading, self.popped) = (false, 0, false, false);
+        (self.canvas, self.heard, self.claimed) = (None, None, None);
+        self.shared.canvas.take();
     }
 }
 
@@ -909,6 +928,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let _ = KillTimer(Some(hwnd), PARTING);
             post(Ev::Overdue);
         }
+        WM_TIMER if wp.0 == SETTLE => {
+            let _ = KillTimer(Some(hwnd), SETTLE); // set again if it is still needed
+            post(Ev::Settle);
+        }
         WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
         WM_TIMER if wp.0 == plugins::TIMER => post(Ev::Plugins(News::Time)),
         // Without the button, its release went elsewhere.
@@ -1154,6 +1177,16 @@ fn time_zone() -> i64 {
     (ticks(&local) - ticks(&utc) + 30).div_euclid(60) * 60
 }
 
+/// Whether Windows shows programs dark, which is also what websites are told.
+fn windows_dark() -> bool {
+    let (mut light, mut size) = (1u32, 4u32);
+    unsafe {
+        let _ = Registry::RegGetValueW(Registry::HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme"),
+            Registry::RRF_RT_REG_DWORD, None, Some(&mut light as *mut _ as _), Some(&mut size));
+    }
+    light == 0
+}
+
 /// Draws a menu that has just opened. Windows at times leaves one white, apart from the items the mouse has been over.
 unsafe fn draw_menu(w: HWND) {
     const MN_GETHMENU: u32 = 0x1e1;
@@ -1246,6 +1279,7 @@ impl App {
                     }
                 }
                 self.apply_dark(i);
+                self.apply_canvas(i);
                 if i == self.active && !self.composing() {
                     self.show_address();
                 }
@@ -1316,6 +1350,7 @@ impl App {
                 self.list_version += 1;
                 if let Some(i) = self.index(id) {
                     self.apply_dark(i);
+                    self.apply_canvas(i);
                 }
                 if self.tabs[self.active].id == id && !self.composing() {
                     self.show_address();
@@ -1461,7 +1496,11 @@ impl App {
             Ev::Drop(from, place) => self.drop_mark(from, place),
             // The page may have started something since it was asked.
             Ev::Sleep { id, .. } if !self.index(id).is_some_and(|i| self.may_rest(i)) => {}
-            Ev::Sleep { id, scroll, past, future, packed } => {
+            // Between two songs, or while the next one loads.
+            Ev::Sleep { id, on: true, .. } if self.index(id).is_some_and(|i| self.tabs[i].heard.is_some_and(|h| h.elapsed() < LONGEST_SILENCE) && (!self.tabs[i].muted || self.may_call(&self.tabs[i]))) => self.with(id, |t| t.claimed = Some(Instant::now())),
+            Ev::Canvas(id) => if let Some(i) = self.index(id) { self.apply_canvas(i) },
+            Ev::Settle => (0..self.tabs.len()).for_each(|i| self.apply_canvas(i)),
+            Ev::Sleep { id, scroll, past, future, packed, .. } => {
                 self.with(id, |t| {
                     if let Content::Live(l) = &t.content {
                         l.suspend(id);
@@ -1953,9 +1992,9 @@ impl App {
         self.next_id += 1;
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
-            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
+            crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, past: vec![], future: vec![], left_at: Instant::now(), heard: None, claimed: None, opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
             been: BTreeSet::new(), pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
-            group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, reading: false, popped: false, new_tab,
+            group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, canvas: None, reading: false, popped: false, new_tab,
         });
         self.changed = true;
         self.tabs.len() - 1
@@ -2392,6 +2431,8 @@ impl App {
                     self.forget_first(i);
                 }
                 self.send_permissions();
+                self.tabs[i].shared.canvas.set(web::Canvas::new());
+                self.apply_canvas(i); // before anybody sees it
                 self.place_all();
                 if !self.tabs[i].private && !others {
                     self.sync_extensions(); // the engine may have only just started
@@ -2561,7 +2602,7 @@ impl App {
     fn may_rest(&self, i: usize) -> bool {
         let t = &self.tabs[i];
         let Some(l) = t.live() else { return false };
-        !(t.shown || t.popped || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || security::awaits_approval(&t.url) && t.left_at.elapsed().as_secs() < 600 || t.shared.uploading() || l.playing_audio() && (!t.muted || self.may_call(t))
+        !(t.shown || t.popped || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || security::awaits_approval(&t.url) && t.left_at.elapsed().as_secs() < 600 || t.shared.uploading() || (l.playing_audio() || t.heard.max(t.claimed).is_some_and(|h| h.elapsed() < BETWEEN_SONGS)) && (!t.muted || self.may_call(t))
             // It waits for the answer of a sign-in window, but not for ever.
             || self.linked(i, Some(Duration::from_secs(600))))
     }
@@ -2619,6 +2660,9 @@ impl App {
         for i in 0..self.tabs.len() {
             let t = &mut self.tabs[i];
             t.asleep &= t.live().is_some_and(Live::suspended);
+            if !t.muted && t.live().is_some_and(Live::playing_audio) {
+                t.heard = Some(Instant::now());
+            }
             // Fell asleep just as its sign-in window was shown.
             if t.asleep && openers.contains(&t.id) {
                 t.asleep = false;
@@ -3492,7 +3536,7 @@ mod tests {
 
     #[test]
     fn timers_have_their_own_numbers() {
-        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER];
+        let mut all = [1, dust::TIMER, PARTING, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE];
         all.sort();
         assert!(all.windows(2).all(|t| t[0] != t[1]), "{all:?}");
     }
