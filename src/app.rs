@@ -8,7 +8,7 @@ mod plugins;
 pub use plugins::News;
 mod settings;
 
-use crate::{detour, extensions, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, Held, Landing, Lift, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
+use crate::{detour, extensions, forget, signin, update::{self, Status as Update}, address, autoplay, bookmarks::{self, Bookmark}, chromium, dialog, handoff, dust, limits, sounds::{self, Sound}, tools, vault::{self, Login, Vault}, history::{self, History}, icons::Icons, nord::{self, Account}, security::{self, Guard}, setup, shields::{self, Compiled, Shields}, store::{self, Group, Page, Permission, SideApp, State}, ui::{self, DialView, DropDown, Fonts, Hit, Icon, Panel, Place, Row, SideView, TabView, GroupView, Held, Landing, Lift, View, VpnLight}, vpn::{Server, Status, Vpn}, webext, web::{self, PopUp, Question, Live, Shared}};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashMap, HashSet, VecDeque}, hash::{Hash, Hasher}, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR};
@@ -181,6 +181,8 @@ pub enum Ev {
     Favicon { id: u32, url: String, png: Vec<u8> },
     Fullscreen(u32, bool),
     OpenTab { url: String, private: bool, background: bool },
+    /// A page has a link for another program.
+    HandOver { id: u32, url: String, asked: bool, page: String },
     PopUp { opener: u32, url: String, private: bool, background: bool, sized: bool, pop_up: PopUp },
     CloseTab(u32),
     /// A download started in a window that a page opened. `empty`: there is nothing else in it.
@@ -1302,7 +1304,7 @@ impl App {
             Ev::Forgotten(n, ok) => return self.forgotten(n, ok),
             Ev::ForgetLate => return self.forget_late(),
             // The page is only blank so that it can't store anything. The tab keeps its address for next time.
-            Ev::OpenTab { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Url(..) | Ev::Title(..) | Ev::Visited { .. } if self.ending.is_some() || self.quitting => return,
+            Ev::OpenTab { .. } | Ev::HandOver { .. } | Ev::PopUp { .. } | Ev::Login { .. } | Ev::Url(..) | Ev::Title(..) | Ev::Visited { .. } if self.ending.is_some() || self.quitting => return,
             Ev::Loading(id, false) if self.ending.is_some() => return self.emptied(id),
             Ev::Cmd(c) => self.command(c),
             Ev::PageKey(id, c) => self.page_key(id, c),
@@ -1474,6 +1476,7 @@ impl App {
                 let at = self.add_tab(url, String::new(), private);
                 if background { self.load(at) } else { self.activate(at) }
             }
+            Ev::HandOver { id, url, asked, page } => self.hand_over(id, &url, asked, &page),
             Ev::PopUp { opener, url, private, background, sized, pop_up } => {
                 if address::is_own_page(&url) {
                     return; // not for websites to open
@@ -2782,6 +2785,34 @@ impl App {
     }
 
     /// Puts the text box in the address field, or in the search box of a new tab, and goes there.
+    /// Asks about a link for another program, and gives it to that.
+    fn hand_over(&mut self, id: u32, url: &str, asked: bool, page: &str) {
+        let shown = self.index(id) == Some(self.active) && !self.minimized;
+        if !asked && !shown {
+            return;
+        }
+        let site = address::host(page).unwrap_or_else(|| "This page".into());
+        let heading = "Open this link in another program?";
+        match handoff::way(url) {
+            handoff::Way::Program(name, like) => {
+                let vpn = if self.state.nord.is_some() { "\n\nThat program doesn't use Drakonyx's VPN connection." } else { "" };
+                let text = format!("{site} wants to open a link in {name}. Only go ahead if you expected this.{vpn}");
+                if dialog::either(self.hwnd, "Drakonyx", heading, &text, &format!("Open {name}"), "Cancel") && !handoff::open(self.hwnd, url, like) {
+                    alert(&format!("Windows couldn't open this link in {name}."));
+                }
+            }
+            handoff::Way::Page(map) => {
+                let text = "No Second Life viewer on this PC is set up to open teleport links. Installing one again usually fixes that.\n\nMeanwhile, the Second Life map can show you the place.";
+                if dialog::either(self.hwnd, "Drakonyx", "No program opens this link", text, "Show it on the map", "Cancel") {
+                    post(Ev::OpenTab { url: map, private: self.index(id).is_some_and(|i| self.tabs[i].private), background: false });
+                }
+            }
+            _ if !asked => {}
+            handoff::Way::Nothing(kind) => alert(&format!("{site} wants to open a link in another program, but no program on this PC opens \"{kind}\" links.\n\nInstall the program it is for, then try again.")),
+            handoff::Way::Refused => alert(&format!("Drakonyx didn't open this link from {site}, as websites can use links of this kind to harm your PC.")),
+        }
+    }
+
     fn type_at(&mut self, top: bool) {
         self.hide_suggestions();
         VIEW.with_borrow_mut(|v| if let Some(v) = v { v.typing_on_top = top; });

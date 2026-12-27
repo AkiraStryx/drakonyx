@@ -1,6 +1,6 @@
 //! Everything that talks to WebView2. Callbacks never touch the app directly: they post events.
 
-use crate::{address, autoplay, detour, disguise, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, app::News, Cmd, Ev};
+use crate::{address, autoplay, detour, disguise, handoff, post, vault, security::{self, Guard, Window}, webext, shields::{self, Shields, Verdict}, store::Permission, app::News, Cmd, Ev};
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::{Duration, Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -43,6 +43,8 @@ pub struct Shared {
     acted: Cell<Option<Instant>>,
     /// The click that last opened a window, and when: one click is good for one window.
     spent: Cell<Option<(u32, Instant)>>,
+    /// The document and the click that last had a link for another program, and when.
+    handed: Cell<Option<(u32, u32, Instant)>>,
     /// Counts documents, so that a refused window isn't noted for the next page.
     document: Cell<u32>,
     /// The page that opened this window, until the window has a page of its own.
@@ -283,6 +285,18 @@ pub fn attach(
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let Some(args) = args {
+                    let url = string(|p| args.Uri(p));
+                    if handoff::external(&url) {
+                        args.SetCancel(true)?;
+                        // A window opened only for this has nothing to show.
+                        let empty = shared.untouched_window();
+                        let page = shared.owner(&view.as_ref().map(|v| string(|p| v.Source(p))).unwrap_or_default());
+                        shared.hand_over(id, url, flag(|b| args.IsUserInitiated(b)), page);
+                        if empty {
+                            post(Ev::CloseTab(id));
+                        }
+                        return Ok(());
+                    }
                     if signed_in(id, &args, &shared)? {
                         return Ok(());
                     }
@@ -366,6 +380,15 @@ pub fn attach(
             let (shared, shields, guard) = (shared.clone(), shields.clone(), guard.clone());
             move |view, args| {
                 if let (Some(view), Some(args)) = (view, args) {
+                    let url = string(|p| args.Uri(p));
+                    if handoff::external(&url) {
+                        args.SetCancel(true)?;
+                        // Ads are in frames too, so there it takes a click.
+                        if shared.acted_within(5) {
+                            shared.hand_over(id, url, true, shared.owner(&string(|p| view.Source(p))));
+                        }
+                        return Ok(());
+                    }
                     set_frame_script(&view, &string(|p| args.Uri(p)), &shared, &shields, &guard);
                 }
                 Ok(())
@@ -566,6 +589,12 @@ pub fn attach(
             if webext::heard_worker(&url, &guard, &view) {
                 return Ok(());
             }
+            if handoff::external(&url) {
+                if asked {
+                    opener.hand_over(id, url, true, opener.owner(&string(|p| view.Source(p))));
+                }
+                return Ok(());
+            }
             // What is on screen counts, not what is about to load, and not the frame that asked.
             let from = Opener { page: opener.owner(&string(|p| view.Source(p))), shared: opener.clone(), document: opener.document.get() };
             // Clicks in frames within frames aren't counted, so there only the time tells.
@@ -588,6 +617,14 @@ pub fn attach(
             }
             Ok(())
         })), t)?;
+
+        // Whatever got past the above: the engine never starts a program itself.
+        if let Ok(v18) = view.cast::<ICoreWebView2_18>() {
+            v18.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| match args {
+                Some(args) => args.SetCancel(true),
+                None => Ok(()),
+            })), t)?;
+        }
 
         if let (Ok(v11), false) = (view.cast::<ICoreWebView2_11>(), private) {
             let shared = shared.clone();
@@ -827,6 +864,17 @@ impl Shared {
 
     fn clicked_within(&self, seconds: u64) -> bool {
         self.clicked.get().is_some_and(|t| t.elapsed().as_secs() < seconds)
+    }
+
+    /// Has the user asked about a link for another program. A page gets one question for each click, and one without any.
+    fn hand_over(&self, id: u32, url: String, asked: bool, page: String) {
+        let (document, clicks) = (self.document.get(), self.clicks.get());
+        // Not every click is counted, so for those only the time tells.
+        if self.handed.get().is_some_and(|(d, c, t)| (d, c) == (document, clicks) && !(asked && t.elapsed().as_secs() >= 3)) {
+            return;
+        }
+        self.handed.set(Some((document, clicks, Instant::now())));
+        post(Ev::HandOver { id, url, asked, page });
     }
 
     fn acted_within(&self, seconds: u64) -> bool {

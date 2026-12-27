@@ -12,6 +12,7 @@ mod dust;
 mod extensions;
 mod forget;
 mod glyphs;
+mod handoff;
 mod history;
 mod icons;
 mod nord;
