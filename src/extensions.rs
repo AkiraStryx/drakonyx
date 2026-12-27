@@ -422,7 +422,7 @@ const MEANINGS: &[(&str, &str)] = &[
 const MISSING: &[(&str, &str)] = &[
     ("privacy", "changing privacy settings"), ("debugger", "controlling pages with the developer tools"), ("pageCapture", "saving whole pages"),
     ("management", "managing other extensions"), ("bookmarks", "Ember's bookmarks"), ("readingList", "a reading list"), ("sessions", "Ember's closed tabs"), ("tabGroups", "groups of tabs"),
-    ("sidePanel", "a side panel"), ("side_panel", "a side panel"), ("sidebar_action", "a side panel"), ("identity", "signing in with a Google account"),
+    ("sidePanel", "a side panel"), ("side_panel", "a side panel"), ("sidebar_action", "a side panel"), ("oauth2", "signing in with a Google account"),
     ("gcm", "messages from its maker"), ("userScripts", "adding scripts of your own"), ("chrome_url_overrides", "a new tab page of its own"),
     ("chrome_settings_overrides", "changing your search engine or start page"),
 ];
@@ -768,6 +768,9 @@ mod tests {
         assert_eq!(may(json!({"permissions": ["tabs"], "optional_permissions": ["tabs", "webNavigation", "clipboardRead", "downloads"], "optional_host_permissions": ["<all_urls>"]})), [
             "See the addresses of the pages you open", "May ask later to: read and change everything on all websites; read what you copy; manage downloads"]);
         assert_eq!(may(json!({"permissions": ["bookmarks", "sidePanel"], "side_panel": {}})), ["Read and change bookmarks", "Won't work in Ember: Ember's bookmarks, a side panel"]);
+        // Signing in at a website works, only Google's own way through the browser's account doesn't.
+        assert_eq!(may(json!({"permissions": ["identity"]})), ["Sign you in to other services"]);
+        assert_eq!(may(json!({"permissions": ["identity"], "oauth2": {}})), ["Sign you in to other services", "Won't work in Ember: signing in with a Google account"]);
         assert_eq!(MEANINGS[0].0, "debugger");
     }
 

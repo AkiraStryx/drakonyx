@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub(super) const TIMER: usize = 79;
 /// How long pages wait at most until the extensions are in place.
 const HOLD: Duration = Duration::from_millis(2000);
+/// How many seconds a pop-up without a page of its own stays.
+const STAY: u64 = 5;
 
 pub enum News {
     /// What the engine has; it loaded one, under the id it gave it; it did something else.
@@ -17,6 +19,8 @@ pub enum News {
     Says { id: String, tab: Option<u32>, text: String },
     /// The service worker answered. `Err(true)`: ask again.
     Told(u32, std::result::Result<Value, bool>),
+    /// Signing in for an extension ended with this address, in this tab. The extension has been told how it ended.
+    Signed { tab: u32, id: String, ticket: String, url: String }, Answered(u32, bool),
     /// The item for giving an extension the page was in the menu, and was picked.
     Picked,
     Shortcut(Shortcut),
@@ -58,8 +62,13 @@ struct Bubble {
     went: bool,
     size: Option<(i32, i32)>,
     since: Instant,
+    /// How many seconds an unseen one stays without a click to work on.
+    stay: u64,
     born: u32,
 }
+
+/// How signing in ended, on its way to the extension. The tab closes once it is there.
+struct Answer { n: u32, id: String, js: String, tab: Option<u32>, tries: u32, waits: bool, done: bool, asked: Instant, since: Instant }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Stage { Offer, Pick, Take, Last }
@@ -85,6 +94,9 @@ pub(super) struct Plugins {
     buttons: BTreeMap<String, Button>,
     bubble: Option<Bubble>,
     press: Option<Press>,
+    answers: Vec<Answer>,
+    /// The tab for signing in that is shown once it has a page.
+    next: Option<u32>,
     counter: u32,
     births: u32,
     /// The pop-up that closed last, as a click on its button takes the focus from it first.
@@ -141,6 +153,13 @@ impl App {
         drop(b.live);
         unsafe { let _ = DestroyWindow(b.hwnd); }
         true
+    }
+
+    /// Another tab is in front now. A page that only keeps an extension at work stays.
+    pub(super) fn leave_popup(&mut self) {
+        if self.plugins.bubble.as_ref().is_some_and(|b| b.stay <= STAY) {
+            self.close_popup();
+        }
     }
 
     pub(super) fn extension_options(&mut self, id: &str) {
@@ -360,6 +379,18 @@ impl App {
                     r => self.press_on(r.ok()),
                 }
             },
+            News::Signed { tab, id, ticket, url } => {
+                // With its last page the engine would end, and the extension still has to do something with this.
+                if self.plugins.bubble.is_none() && !self.tabs.iter().any(|t| t.id != tab && !t.private && t.live().is_some()) {
+                    self.open_popup(&id, None, true);
+                    if let Some(b) = &mut self.plugins.bubble { b.stay = 30 }
+                }
+                self.answer(&id, &ticket, Ok(&url), Some(tab));
+            }
+            News::Answered(n, there) => if let Some(a) = self.plugins.answers.iter_mut().find(|a| a.n == n) {
+                (a.done, a.waits) = (there, !there); // `News::Time` asks again
+                self.end_answers();
+            },
             News::Picked => if self.plugins.press.as_ref().is_some_and(|p| p.stage == Stage::Pick) {
                 self.press_on(None);
             },
@@ -408,16 +439,24 @@ impl App {
                 self.press_on(None);
             }
         }
+        for i in 0..self.plugins.answers.len() {
+            let a = &mut self.plugins.answers[i];
+            if !a.done && (std::mem::take(&mut a.waits) || a.asked.elapsed().as_millis() > 900) {
+                (a.tries, a.asked) = (a.tries + 1, now);
+                self.tell_answer(i);
+            }
+        }
+        self.end_answers();
         if let Some(b) = &self.plugins.bubble {
             let idle = self.plugins.press.is_none();
-            if b.path.is_none() && idle && b.since.elapsed().as_secs() >= 5 {
+            if b.path.is_none() && idle && b.since.elapsed().as_secs() >= b.stay {
                 self.close_popup();
             } else if b.path.is_some() && b.went && b.size.is_none() && b.since.elapsed().as_secs() >= 3 {
                 self.place_bubble(400, 300); // it never said how large it is
             }
         }
         let p = &self.plugins;
-        if p.busy.is_none() && p.until.is_none() && p.press.is_none() && p.bubble.as_ref().is_none_or(|b| b.size.is_some()) {
+        if p.busy.is_none() && p.until.is_none() && p.press.is_none() && p.answers.is_empty() && p.bubble.as_ref().is_none_or(|b| b.size.is_some()) {
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER); }
         }
     }
@@ -430,6 +469,7 @@ impl App {
         let in_popup = tab.is_none() && self.plugins.bubble.as_ref().is_some_and(|b| b.id == id && b.path.is_some());
         match m["do"].as_str().unwrap_or_default() {
             "open" => self.open_for(id, &text("url"), m["back"] == true),
+            "signin" => self.sign_in(id, &text("n"), text("url")),
             "options" => self.extension_options(id),
             "search" => {
                 let url = format!("{}{}", self.state.search, address::encode(&text("text")));
@@ -485,6 +525,78 @@ impl App {
         };
         let at = self.add_tab(url, String::new(), false);
         if background { self.load(at) } else { self.activate(at) }
+    }
+
+    // Signing in
+
+    /// Opens a website where the user signs in for an extension, in a tab, so that they see which one it is.
+    fn sign_in(&mut self, id: &str, ticket: &str, url: String) {
+        if !self.plugins.ready.get(id).is_some_and(|r| r.signs_in) || ticket.len() > 50 {
+            return;
+        }
+        // One at a time. The last one may be of a page that is gone, so the new one counts.
+        if let Some(old) = self.tabs.iter().position(|t| t.shared.sign_in.borrow().as_ref().is_some_and(|s| s.id == id)) {
+            self.close_tab(old);
+        }
+        let from = &self.tabs[self.active];
+        if address::host(&url).is_none() || from.private {
+            return self.answer(id, ticket, Err("User interaction required."), None);
+        }
+        let from = from.id;
+        let at = self.add_tab(url, String::new(), false);
+        self.tabs[at].opener = Some(from);
+        *self.tabs[at].shared.sign_in.borrow_mut() = Some(web::SignIn { id: id.into(), ticket: Some(ticket.into()) });
+        // Showing it closes the pop-up. If that is the only page, the extension's worker would end with it, so the tab gets its own first.
+        if self.plugins.bubble.is_some() && !self.tabs.iter().any(|t| !t.private && t.live().is_some()) {
+            self.plugins.next = Some(self.tabs[at].id);
+            self.load(at);
+        } else {
+            self.activate(at);
+        }
+    }
+
+    /// A tab has its page now, or can't have one.
+    pub(super) fn show_sign_in(&mut self, tab: u32) {
+        if self.plugins.next.take_if(|n| *n == tab).is_some() {
+            if let Some(i) = self.index(tab) {
+                self.activate(i);
+            }
+        }
+    }
+
+    /// The tab closed, or the user went elsewhere in it.
+    pub(super) fn sign_in_ended(&mut self, s: web::SignIn) {
+        if let Some(ticket) = s.ticket {
+            self.answer(&s.id, &ticket, Err("The user did not approve access."), None);
+        }
+    }
+
+    /// Only the worker of that extension hears this. It knows by the ticket who asked.
+    fn answer(&mut self, id: &str, ticket: &str, how: std::result::Result<&str, &str>, tab: Option<u32>) {
+        let js = format!("ember.signed({},{},{})", Value::from(ticket), Value::from(how.ok()), Value::from(how.err()));
+        self.plugins.counter += 1;
+        self.plugins.answers.push(Answer { n: self.plugins.counter, id: id.into(), js, tab, tries: 0, waits: false, done: false, asked: Instant::now(), since: Instant::now() });
+        self.tell_answer(self.plugins.answers.len() - 1);
+        self.tick_soon();
+    }
+
+    fn tell_answer(&self, i: usize) {
+        let a = &self.plugins.answers[i];
+        if let Some(view) = self.extension_view() {
+            let n = a.n;
+            webext::tell(&view, &a.id, &a.js, a.tries % 10 == 0, move |r| post(Ev::Plugins(News::Answered(n, r != Err(true)))));
+        }
+    }
+
+    fn end_answers(&mut self) {
+        // The unseen page has to be there before the last tab goes.
+        let coming = self.plugins.bubble.as_ref().is_some_and(|b| b.live.is_none() && b.since.elapsed().as_secs() < 5);
+        let gone = self.extension_view().is_none();
+        while let Some(i) = self.plugins.answers.iter().position(|a| (a.done || gone || a.since.elapsed().as_secs() > 8) && !(coming && a.tab.is_some())) {
+            if let Some(i) = self.plugins.answers.remove(i).tab.and_then(|t| self.index(t)) {
+                self.close_tab(i);
+            }
+        }
     }
 
     /// The tab of the engine's page number `at` of `of`, whose address is `url` if the extension may know it.
@@ -647,7 +759,7 @@ impl App {
         self.plugins.counter += 1;
         let n = self.plugins.counter;
         let Ok(hwnd) = bubble_window(self.hwnd, n) else { return };
-        self.plugins.bubble = Some(Bubble { n, id: id.into(), path, over: self.tabs[self.active].url.clone(), hwnd, at, live: None, dressed: false, granted, went: false, size: None, since: Instant::now(), born: 0 });
+        self.plugins.bubble = Some(Bubble { n, id: id.into(), path, over: self.tabs[self.active].url.clone(), hwnd, at, live: None, dressed: false, granted, went: false, size: None, since: Instant::now(), stay: STAY, born: 0 });
         self.tick_soon();
         if self.env.is_some() {
             self.start_bubble();

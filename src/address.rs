@@ -78,6 +78,11 @@ pub fn extension(url: &str) -> Option<&str> {
     (id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))).then_some(id)
 }
 
+/// The address that websites send the user to after signing in for this extension. No such site exists: only the browser sees it.
+pub fn is_answer(url: &str, id: &str) -> bool {
+    url.strip_prefix("https://").and_then(|u| u.strip_prefix(id)).is_some_and(|u| u.starts_with(".chromiumapp.org/"))
+}
+
 pub fn is_extension(url: &str) -> bool {
     url.starts_with("chrome-extension:")
 }
@@ -107,6 +112,16 @@ pub fn without_fragment(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_belong_to_one_extension() {
+        let (id, other) = ("eimadpbcbfnmbkopoojfekhnkhdbieeh", "a".repeat(32));
+        let own = |rest: &str| is_answer(&format!("https://{id}{rest}"), id);
+        assert!(own(".chromiumapp.org/") && own(".chromiumapp.org/cb?code=1#x"));
+        assert!(!own(".chromiumapp.org") && !own(".chromiumapp.org.evil.test/") && !own(".chromiumapp.org:8443/") && !own(".evil.test/.chromiumapp.org/") && !own("@evil.test/"));
+        assert!(!is_answer(&format!("https://{id}.chromiumapp.org/cb"), &other) && !is_answer(&format!("http://{id}.chromiumapp.org/"), id));
+        assert!(!is_answer(&format!("https://evil.test/https://{id}.chromiumapp.org/"), id) && !is_answer(&format!("https://x.{id}.chromiumapp.org/"), id));
+    }
 
     #[test]
     fn origins() {

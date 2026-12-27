@@ -15,11 +15,17 @@
   const own = o => Object.fromEntries(['query', 'get', 'update', 'getCurrent', 'captureVisibleTab', 'getAll', 'getPopup', 'getBadgeText', 'getBadgeBackgroundColor', 'getTitle', 'contains']
     .filter(n => typeof o?.[n] === 'function').map(n => [n, call(o, n)]));
   const t = own(T), w = own(W), a = own(A), may = own(C.permissions), sleep = ms => new Promise(r => setTimeout(r, ms));
+  /** Callbacks find what went wrong where the engine puts it. */
+  const failed = (e, done) => {
+    let read = false;
+    try { Object.defineProperty(R, 'lastError', { configurable: true, get: () => { read = true; return { message: e?.message ?? String(e) } } }) } catch {}
+    try { done() } finally { delete R.lastError; if (!read) console.error(e) }
+  };
   /** With a callback or a promise, whichever the extension uses. */
   const both = f => function (...x) {
     const done = typeof x.at(-1) === 'function' ? x.pop() : null, p = (async () => f(...x))();
     if (!done) return p;
-    p.then(v => done(v), e => { console.error(e); done() });
+    p.then(v => done(v), e => failed(e, done));
   };
   const put = (o, n, f) => { if (typeof o?.[n] === 'function') try { o[n] = both(f) } catch {} };
 
@@ -96,6 +102,8 @@
     if (x) await show(x.id);
     return shape(x);
   });
+  // Ember unloads tabs itself. The engine would put another page in the tab's place, which Ember has no hold on.
+  put(T, 'discard', async id => typeof id === 'number' ? mark(await t.get(id), await current()) : undefined);
   // Without a tab these mean the one in front, not the pop-up.
   for (const n of ['reload', 'goBack', 'goForward', 'getZoom', 'getZoomSettings', 'detectLanguage', 'setZoom', 'setZoomSettings', 'executeScript', 'insertCSS', 'removeCSS']) {
     const f = typeof T[n] === 'function' && call(T, n);
@@ -117,6 +125,15 @@
     if (!made.length) made.push(await open());
     return { id: made[0].windowId, type: o.type ?? 'normal', state: 'normal', focused: o.focused !== false, incognito: false, alwaysOnTop: false, tabs: made };
   });
+  // The engine would end altogether, with every tab. What is meant is the page that `create` opened.
+  if (typeof W.remove === 'function') {
+    const close = call(T, 'remove');
+    put(W, 'remove', async id => {
+      const its = (await t.query({})).filter(x => x.windowId === id);
+      if (!its.length) throw Error(`No window with id: ${id}.`);
+      await Promise.all(its.map(x => close(x.id)));
+    });
+  }
   // Its size and place are Ember's business.
   put(W, 'update', async (id, o) => {
     const x = id > 0 ? { windowId: id } : await current();
@@ -152,6 +169,32 @@
     ask({ do: 'permit', permissions: p?.permissions ?? [], origins: p?.origins ?? [] });
     return false;
   });
+
+  // Signing in at a website: in a tab of Ember's, where the user sees which one it is. The answer comes to the worker, which
+  // hands it on to a page that asked. If nothing is to be shown, the engine tries on its own, and it only knows this extension's address.
+  const I = C.identity, signing = new Map();
+  if (typeof I?.launchWebAuthFlow === 'function') {
+    const quietly = call(I, 'launchWebAuthFlow');
+    put(I, 'launchWebAuthFlow', async o => {
+      let url = '';
+      try { url = new URL(o.url).href } catch {}
+      if (!o?.interactive || !/^https?:/.test(url)) return quietly({ ...o, interactive: false });
+      // Without anything to do for half a minute, the engine would end the worker while the user types.
+      const n = crypto.randomUUID(), awake = role === 'worker' && setInterval(() => R.getPlatformInfo(() => {}), 20000);
+      const heard = awake ? null : new BroadcastChannel('ember-' + n);
+      try {
+        return await new Promise((yes, no) => {
+          const f = (to, error) => error ? no(Error(error)) : yes(to);
+          if (heard) heard.onmessage = e => f(...e.data); else signing.set(n, f);
+          ask({ do: 'signin', n, url });
+        });
+      } finally { clearInterval(awake); heard?.close(); signing.delete(n) }
+    });
+    // Ember has no Google account, and so nothing of one to forget.
+    put(I, 'getAuthToken', async () => { throw Error('This API is not supported: the browser has no Google account. Use launchWebAuthFlow instead.') });
+    put(I, 'removeCachedAuthToken', async () => undefined);
+    put(I, 'clearAllCachedAuthTokens', async () => undefined);
+  }
 
   // What the button shows, a moment later and only if it is something new.
   if (A) {
@@ -215,6 +258,14 @@
       async key(name, url) {
         const x = await current(url);
         C.commands?.onCommand.dispatch(name, mark(x, x));
+      },
+      /** How signing in ended, for whoever asked. */
+      signed(n, url, error) {
+        const f = signing.get(n);
+        if (f) return f(url, error);
+        const to = new BroadcastChannel('ember-' + n);
+        to.postMessage([url, error]);
+        to.close();
       },
     };
     Object.defineProperty(globalThis, 'ember', { value: press });
