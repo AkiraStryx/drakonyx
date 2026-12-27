@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub(super) const TIMER: usize = 79;
 /// How long pages wait at most until the extensions are in place.
 const HOLD: Duration = Duration::from_millis(2000);
+/// A press with this command opens or closes the side panel.
+const SIDE: &str = "_execute_side_panel";
 
 pub enum News {
     /// What the engine has; it loaded one, under the id it gave it; it did something else.
@@ -89,6 +91,8 @@ pub(super) struct Plugins {
     births: u32,
     /// The pop-up that closed last, as a click on its button takes the focus from it first.
     left: Option<(String, Instant)>,
+    /// The side panel that was told which page is in front, and what it was told.
+    front: Option<(u32, (i64, usize))>,
     /// Where the button of each was last.
     places: BTreeMap<String, (i32, i32)>,
 }
@@ -363,7 +367,11 @@ impl App {
             News::Picked => if self.plugins.press.as_ref().is_some_and(|p| p.stage == Stage::Pick) {
                 self.press_on(None);
             },
-            News::Shortcut(s) => self.press(&s.id, Some(s.command).filter(|c| !c.starts_with("_execute_"))),
+            News::Shortcut(s) => match s.command.as_str() {
+                SIDE | "_execute_sidebar_action" => self.use_side(&s.id),
+                c if c.starts_with("_execute_") => self.press(&s.id, None),
+                _ => self.press(&s.id, Some(s.command)),
+            },
             News::Controller(n, r) => self.bubble_ready(n, r),
             News::Dressed(n) => if let Some(b) = self.plugins.bubble.as_mut().filter(|b| b.n == n) {
                 b.dressed = true;
@@ -451,6 +459,21 @@ impl App {
                     self.open_popup(id, Some(popup), true);
                 }
             },
+            // `kept`: what an open one shows changes, or it closes. To open one, the user has to be here.
+            "panel" => {
+                let (path, open) = (text("path"), self.side_of(id));
+                if m["kept"] == true {
+                    if open.is_some() {
+                        if path.is_empty() { self.command(Cmd::PanelClose) } else { self.show_side(id, &path) }
+                    }
+                } else if self.in_front() && !self.tabs[self.active].private {
+                    self.show_side(id, &path);
+                }
+            }
+            "front" if tab.is_some() && tab == self.side_of(id).map(|i| self.tabs[i].id) => {
+                self.plugins.front = None;
+                self.tell_front();
+            }
             "typed" => if let Some(tab) = tab { self.with(tab, |t| t.shared.typed.set(true)) },
             "close" if in_popup => { self.close_popup(); }
             "size" if in_popup => {
@@ -476,6 +499,69 @@ impl App {
         }
     }
 
+    /// Whether the user is in Ember's window, or the pop-up over it. No window is in front for a moment when that closes.
+    fn in_front(&self) -> bool {
+        let front = unsafe { GetForegroundWindow() };
+        front.is_invalid() || front == self.hwnd || self.plugins.bubble.as_ref().is_some_and(|b| b.hwnd == front)
+    }
+
+    // The side panel
+
+    pub(super) fn has_side(&self, id: &str) -> bool {
+        self.plugins.ready.get(id).is_some_and(|r| r.panel.is_some())
+    }
+
+    /// Its panel, if that is open.
+    pub(super) fn side_of(&self, id: &str) -> Option<usize> {
+        self.side_open.and_then(|s| self.index(s)).filter(|&i| self.tabs[i].shared.panel.borrow().as_deref() == Some(id))
+    }
+
+    /// The user wants it open, or closed if it is.
+    pub(super) fn use_side(&mut self, id: &str) {
+        if self.side_of(id).is_some() {
+            return self.command(Cmd::PanelClose);
+        }
+        self.press(id, Some(SIDE.into()));
+    }
+
+    /// Opens a page of an extension in the panel of the sidebar.
+    fn show_side(&mut self, id: &str, path: &str) {
+        let (Some(e), Some(ready)) = (self.extension(id), self.plugins.ready.get(id)) else { return };
+        let (url, name) = (page_of(id, path), e.name.clone());
+        if !ready.side || !own_file(&url, id).is_some_and(|f| extensions::folder(&self.dir, e).join(f).is_file()) {
+            return;
+        }
+        let Some(i) = self.side_of(id) else {
+            let at = self.add_tab(url.clone(), name, false);
+            self.tabs[at].side = Some(url);
+            *self.tabs[at].shared.panel.borrow_mut() = Some(id.into());
+            return self.open_panel(self.tabs[at].id);
+        };
+        let t = &mut self.tabs[i];
+        if t.side.as_ref() != Some(&url) {
+            (t.side, t.url) = (Some(url.clone()), url.clone());
+            match t.live() {
+                Some(l) if t.shared.ready.get() => l.navigate(&url),
+                Some(_) => {} // opens the new address when ready
+                None => self.load(i),
+            }
+        }
+    }
+
+    /// Tells the side panel of an extension which page is in front, as the engine takes the panel for that.
+    /// Only its place among the pages: the extension may not be allowed to know its address.
+    pub(super) fn tell_front(&mut self) {
+        let Some(i) = self.side_open.and_then(|s| self.index(s)).filter(|&i| self.tabs[i].shared.panel.borrow().is_some()) else { return };
+        let all = self.pages();
+        let at = if self.tabs[self.active].private { Some(-1) } else { all.iter().position(|p| p.1 == Some(self.active)).map(|n| n as i64) };
+        let now = (self.tabs[i].id, (at.unwrap_or(i64::MIN), all.len()));
+        let Some(l) = self.tabs[i].live().filter(|_| self.plugins.front != Some(now)) else { return };
+        let m = serde_json::json!({ "ember": "front", "at": at, "of": all.len() }).to_string();
+        if unsafe { l.view.PostWebMessageAsJson(&HSTRING::from(m)) }.is_ok() {
+            self.plugins.front = Some(now);
+        }
+    }
+
     /// Opens a tab for an extension: websites, and its own pages. Never files.
     fn open_for(&mut self, id: &str, url: &str, background: bool) {
         let url = match url {
@@ -487,14 +573,20 @@ impl App {
         if background { self.load(at) } else { self.activate(at) }
     }
 
-    /// The tab of the engine's page number `at` of `of`, whose address is `url` if the extension may know it.
-    fn tab_at(&self, at: usize, of: usize, url: &str) -> Option<usize> {
-        let usable = |i: &usize| !self.tabs[*i].private && self.tabs[*i].side.is_none() && self.tabs[*i].live().is_some();
-        let fits = |i: &usize| url.is_empty() || self.tabs[*i].live().is_some_and(|l| l.source() == url);
+    /// The engine's pages that extensions know of, in the order they were made, with the tab of each.
+    fn pages(&self) -> Vec<(u32, Option<usize>)> {
         let mut all: Vec<(u32, Option<usize>)> = self.tabs.iter().enumerate().filter(|t| !t.1.private && t.1.live().is_some()).map(|(i, t)| (t.shared.born.get(), Some(i))).collect();
         all.extend(self.plugins.bubble.iter().filter(|b| b.live.is_some()).map(|b| (b.born, None)));
         all.extend(self.fetching.iter().filter(|f| !f.2).map(|f| (f.1.born.get(), None)));
         all.sort_unstable();
+        all
+    }
+
+    /// The tab of the engine's page number `at` of `of`, whose address is `url` if the extension may know it.
+    fn tab_at(&self, at: usize, of: usize, url: &str) -> Option<usize> {
+        let usable = |i: &usize| !self.tabs[*i].private && self.tabs[*i].side.is_none() && self.tabs[*i].live().is_some();
+        let fits = |i: &usize| url.is_empty() || self.tabs[*i].live().is_some_and(|l| l.source() == url);
+        let all = self.pages();
         if all.len() == of {
             if let Some(i) = all.get(at).and_then(|a| a.1).filter(fits).filter(usable) {
                 return Some(i);
@@ -546,7 +638,12 @@ impl App {
         }
         let popup = self.plugins.buttons.get(id).map(|b| b.popup.clone()).unwrap_or_else(|| e.popup.clone().unwrap_or_default());
         let web = address::host(&t.url).is_some() && t.live().is_some() && t.shared.ready.get();
-        let (asks, worker, over) = (ready.asks_page && web, ready.worker, t.url.clone());
+        let side = command.as_deref() == Some(SIDE);
+        if side && !ready.worker {
+            let path = ready.panel.clone().unwrap_or_default();
+            return self.show_side(id, &path);
+        }
+        let (asks, worker, over) = (ready.asks_page && web && !side, ready.worker, t.url.clone());
         self.drop_press();
         self.plugins.counter += 1;
         let n = self.plugins.counter;
@@ -611,8 +708,15 @@ impl App {
             }
             Stage::Take => self.act(),
             Stage::Last => {
-                let id = p.id.clone();
+                let (id, side) = (p.id.clone(), p.command.as_deref() == Some(SIDE));
                 self.drop_press();
+                if let Some(path) = answer.as_ref().and_then(|a| a["panel"].as_str()) {
+                    return match self.side_of(&id) {
+                        Some(_) => self.command(Cmd::PanelClose),
+                        None if path.is_empty() && side => alert("This extension has nothing to show in a side panel right now."),
+                        None => self.show_side(&id, path),
+                    };
+                }
                 if let Some(url) = answer.as_ref().and_then(Value::as_str).filter(|u| !u.is_empty() && address::extension(u) == Some(&id)) {
                     self.close_popup();
                     self.open_popup(&id, Some(url.into()), true);
@@ -631,6 +735,7 @@ impl App {
         }
         let over = Value::from(p.over.as_str());
         let js = match &p.command {
+            Some(c) if c == SIDE => format!("ember.panel({over})"),
             Some(c) => format!("ember.key({},{over})", Value::from(c.as_str())),
             None => format!("ember.click({over})"),
         };
@@ -750,6 +855,12 @@ fn page_of(id: &str, path: &str) -> String {
     if address::extension(path) == Some(id) { path.into() } else { format!("chrome-extension://{id}/{}", path.trim_start_matches('/')) }
 }
 
+/// The file in the folder of the extension `id` that has this address.
+fn own_file<'a>(url: &'a str, id: &str) -> Option<&'a str> {
+    let path = url.strip_prefix("chrome-extension://")?.strip_prefix(id)?.strip_prefix('/')?;
+    path.split(['?', '#']).next().filter(|p| crate::crx::is_safe(p) && !webext::is_reserved(p))
+}
+
 /// A window of this size with its upper right corner here, moved as far as needed to be on the screen.
 fn within((x, y): (i32, i32), (w, h): (i32, i32), screen: RECT) -> RECT {
     let (w, h) = (w.min(screen.right - screen.left), h.min(screen.bottom - screen.top));
@@ -799,5 +910,10 @@ mod tests {
         assert_eq!(page_of(id, "/a/b.html"), format!("chrome-extension://{id}/a/b.html"));
         assert_eq!(page_of(id, &format!("chrome-extension://{id}/c.html")), format!("chrome-extension://{id}/c.html"));
         assert_eq!(page_of(id, "https://a.test/"), format!("chrome-extension://{id}/https://a.test/"));
+        let file = |path: &str| own_file(&page_of(id, path), id).map(String::from);
+        assert_eq!((file("/a/b.html?c=../d#e"), file(&format!("chrome-extension://{id}/c.html"))), (Some("a/b.html".into()), Some("c.html".into())));
+        for no in ["", "https://a.test/", "../a.html", "a/../../b.html", "..\\a.html", "C:/a.html", "ember-background.html", "chrome-extension://other/a.html"] {
+            assert_eq!(file(no), None, "{no}");
+        }
     }
 }

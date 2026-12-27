@@ -74,7 +74,7 @@ pub enum Cmd {
     LinkNord, GetToken, UnlinkNord, Vpn(bool), Country(Option<u32>),
     /// Extensions: their menu, their settings, the stores, and what can be done with one of them.
     Addons, AddonsPage, ChromeStore, OperaStore,
-    UseAddon(usize), SwitchAddon(usize), PinAddon(usize), AddonSettings(usize), AddonRights(usize), RemoveAddon(usize), UpdateAddon(usize),
+    UseAddon(usize), AddonPanel(usize), SwitchAddon(usize), PinAddon(usize), AddonSettings(usize), AddonRights(usize), RemoveAddon(usize), UpdateAddon(usize),
 }
 
 /// The permissions that can be refused everywhere, then the others: (WebView2's number, name, glyph).
@@ -3204,6 +3204,7 @@ impl App {
 
     /// Copies what the toolbar shows into the view and repaints it.
     fn refresh(&mut self) {
+        self.tell_front();
         self.build_marks();
         self.build_list();
         self.shape();

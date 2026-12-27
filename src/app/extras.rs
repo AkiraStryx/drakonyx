@@ -222,6 +222,10 @@ impl App {
     }
 
     fn side_name(&self, t: &Tab) -> String {
+        // Its own name, whatever its page calls itself.
+        if let Some(e) = t.shared.panel.borrow().as_ref().and_then(|id| self.state.extensions.iter().find(|e| e.id == *id)) {
+            return e.name.clone();
+        }
         self.state.side_apps.iter().find(|a| Some(&a.url) == t.side.as_ref()).map_or_else(|| title(t), |a| a.name.clone())
     }
 
@@ -360,8 +364,12 @@ impl App {
     }
 
     pub(super) fn open_panel(&mut self, id: u32) {
-        self.side_open = Some(id);
-        self.state.sidebar = true;
+        // That of an extension only lives while it is open, and doesn't need the bar.
+        let last = self.side_open.replace(id).filter(|&l| l != id).and_then(|l| self.index(l));
+        if let Some(l) = last.filter(|&l| self.tabs[l].shared.panel.borrow().is_some()) {
+            self.close_tab(l);
+        }
+        self.state.sidebar |= self.index(id).is_some_and(|i| self.tabs[i].shared.panel.borrow().is_none());
         let Some(i) = self.index(id) else { return };
         self.load(i);
         self.layout();
@@ -1547,7 +1555,7 @@ impl App {
                 self.command(Cmd::CheckUpdate);
                 self.open_section(settings::UPDATES);
             }
-            Cmd::Addons | Cmd::AddonsPage | Cmd::ChromeStore | Cmd::OperaStore | Cmd::UseAddon(_) | Cmd::SwitchAddon(_) | Cmd::PinAddon(_) | Cmd::AddonSettings(_)
+            Cmd::Addons | Cmd::AddonsPage | Cmd::ChromeStore | Cmd::OperaStore | Cmd::UseAddon(_) | Cmd::AddonPanel(_) | Cmd::SwitchAddon(_) | Cmd::PinAddon(_) | Cmd::AddonSettings(_)
                 | Cmd::AddonRights(_) | Cmd::RemoveAddon(_) | Cmd::UpdateAddon(_) => self.addon_command(c),
             Cmd::RestoreTabs => self.state.restore_tabs = !self.state.restore_tabs,
             Cmd::BlockAds => {
@@ -1686,8 +1694,11 @@ impl App {
                 self.activate(at);
             },
             Cmd::PanelClose => {
-                self.side_open = None;
-                self.layout();
+                let last = self.side_open.take().and_then(|s| self.index(s));
+                match last.filter(|&i| self.tabs[i].shared.panel.borrow().is_some()) {
+                    Some(i) => self.close_tab(i),
+                    None => self.layout(),
+                }
                 self.focus_page();
             }
             Cmd::SpeedDial => self.state.speed_dial = !self.state.speed_dial,
