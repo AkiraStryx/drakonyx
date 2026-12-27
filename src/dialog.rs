@@ -1,7 +1,8 @@
 //! A small window that asks for one line of text.
 
-use windows::core::{s, w, HRESULT, HSTRING, PCWSTR};
-use windows::Win32::{Foundation::*, System::LibraryLoader::*, UI::{Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*}};
+use std::path::{Path, PathBuf};
+use windows::core::{s, w, Interface, Result, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::{Foundation::*, System::{Com::*, LibraryLoader::*}, UI::{Shell::{Common::COMDLG_FILTERSPEC, *}, Controls::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*}};
 
 const FIELD: i32 = 100;
 
@@ -87,6 +88,50 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isi
             1
         }
         _ => 0,
+    }
+}
+
+/// Asks where to save a file, starting in the first of `dirs` that is there. None if the user cancels. For a thread of its own.
+pub fn save(owner: HWND, dirs: &[PathBuf], name: &str) -> Result<Option<PathBuf>> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT)?;
+        d.SetTitle(w!("Save file as"))?;
+        // Keeps the kind of file if the user types a name without it.
+        if let Some(e) = Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| e.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            let (what, which) = (HSTRING::from(format!("{} file", e.to_uppercase())), HSTRING::from(format!("*.{e}")));
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(what.as_ptr()), pszSpec: PCWSTR(which.as_ptr()) }, COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") }])?;
+            d.SetDefaultExtension(&HSTRING::from(e))?;
+        }
+        d.SetFileName(&HSTRING::from(name))?;
+        chosen(&d.cast()?, owner, dirs.iter().find(|d| d.is_dir()).map(|d| &**d))
+    }
+}
+
+/// Asks for a folder, starting in `dir`.
+pub fn folder(owner: HWND, title: &str, dir: Option<&Path>) -> Option<PathBuf> {
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).ok()?;
+        d.SetTitle(&HSTRING::from(title)).ok()?;
+        chosen(&d.cast().ok()?, owner, dir).ok()?
+    }
+}
+
+unsafe fn chosen(d: &IFileDialog, owner: HWND, dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    unsafe {
+        if let Some(dir) = dir.and_then(|p| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p), None).ok()) {
+            d.SetFolder(&dir)?;
+        }
+        match d.Show(Some(owner)) {
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+            shown => shown?,
+        }
+        let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(name.to_hstring().to_os_string());
+        CoTaskMemFree(Some(name.0 as _));
+        Ok(Some(path))
     }
 }
 

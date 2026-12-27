@@ -1,6 +1,6 @@
 [package]
 name = "drakonyx"
-version = "0.13.6"
+version = "0.14.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "A small, low-memory web browser for Windows with built-in ad and tracker blocking"
@@ -46,6 +46,7 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 

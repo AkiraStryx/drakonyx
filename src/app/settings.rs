@@ -167,7 +167,13 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         now(Choice::Network), Item::Choose(Choice::Network));
     add(SPEED, "\u{E9D9}", "Memory and CPU by tab", "Shows what each page uses right now. At least one page has to be open.", button("Open"), Item::Do(Cmd::TaskManager));
 
-    add(DOWNLOADS, "\u{E838}", "Downloads folder", "Where the files you download are kept. On a page, Ctrl+J shows the latest ones.", button("Open"), Item::Do(Cmd::OpenDownloads));
+    add(DOWNLOADS, "\u{E792}", "Ask where to save each file", "Before a download starts, you choose its folder and name. If this is off, files go straight to your downloads folder.",
+        on(s.ask_where), Item::Do(Cmd::AskWhere));
+    add(DOWNLOADS, "\u{E8DE}", "Downloads folder", &match &s.download_dir {
+        Some(d) => format!("Files go to {} unless you choose another place.", d.display()),
+        None => "Files go to the Downloads folder of Windows unless you choose another place.".into(),
+    }, button("Change…"), Item::Do(Cmd::DownloadFolder));
+    add(DOWNLOADS, "\u{E838}", "Your downloads", "Opens the downloads folder. On a page, Ctrl+J shows the latest downloads.", button("Open"), Item::Do(Cmd::OpenDownloads));
 
     let (told, does) = match update {
         Update::NotSetUp => ("Updates aren't set up in this version yet.".into(), ("Check", Cmd::CheckUpdate)),

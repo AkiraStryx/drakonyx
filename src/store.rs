@@ -118,6 +118,11 @@ pub struct State {
     pub disguise: bool,
     pub clear_on_exit: bool,
     pub offer_passwords: bool,
+    /// Ask where to save each download.
+    pub ask_where: bool,
+    /// Where downloads go, if not to Windows' folder for them, and where the user last saved one when asked.
+    pub download_dir: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
     pub tabs: Vec<Page>,
@@ -175,6 +180,9 @@ impl Default for State {
             disguise: false,
             clear_on_exit: false,
             offer_passwords: true,
+            ask_where: true,
+            download_dir: None,
+            save_dir: None,
             window: None,
             maximized: false,
             tabs: vec![],

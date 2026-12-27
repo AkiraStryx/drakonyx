@@ -75,7 +75,7 @@ pub enum Cmd {
     BlockAds, BlockPopUps, PopUpsHere, OpenPopUp(usize), ForgetPopUpSite(usize), Detours,
     /// Forget the active tab's site when its last tab closes, or no longer one of those sites.
     ForgetHere, KeepSite(usize), ShieldsBackOn(usize),
-    RestoreTabs, Find, SaveAs, DevTools, CopyLink, OpenDownloads,
+    RestoreTabs, Find, SaveAs, DevTools, CopyLink, OpenDownloads, AskWhere, DownloadFolder,
     /// 1 larger, -1 smaller, 0 back to 100%.
     Zoom(i32),
     LinkNord, GetToken, UnlinkNord, Vpn(bool), Country(Option<u32>),
@@ -103,6 +103,10 @@ enum Reply {
     Linked(std::result::Result<Account, String>),
     /// `apply` is false if they are only for next time.
     Servers { country: Option<u32>, apply: bool, found: std::result::Result<Vec<Server>, String> },
+    /// Where the user wants the download that is waiting.
+    SaveTo(std::result::Result<Option<PathBuf>, ()>),
+    /// Whether this downloads folder is there.
+    Folder(bool, PathBuf),
 }
 
 impl Cmd {
@@ -178,6 +182,8 @@ pub enum Ev {
     Cmd(Cmd),
     /// A shortcut pressed in a page.
     PageKey(u32, Cmd),
+    /// A download waits until the user has chosen where to save it.
+    Save(web::Save),
     /// A page may not have told whether it used a shortcut.
     Unanswered,
     /// Whether a tab in the background that the user closes has something to lose.
@@ -404,6 +410,7 @@ impl Tab {
     fn unload(&mut self) {
         self.content = Content::Empty;
         self.shared.downloads.set(0); // they ended with the page, which may not have said so
+        self.shared.asking.take().iter().for_each(|over| over.set(true));
         self.pop_up = None;
         self.loading = false;
         self.asleep = false;
@@ -509,6 +516,13 @@ struct App {
     cpu: Option<limits::CpuLimit>,
     /// Set while site data is being deleted before Drakonyx ends: how long to wait at most.
     ending: Option<Instant>,
+    /// The window is gone.
+    gone: bool,
+    /// The download whose question is open, and those that wait for theirs.
+    saving: Option<web::Save>,
+    saves: std::collections::VecDeque<web::Save>,
+    /// The downloads folder the user chose is missing.
+    no_folder: bool,
     /// The page that is being emptied before that.
     emptying: Option<u32>,
     /// Old site data is being deleted, and until when to wait for that. These pages open afterwards.
@@ -807,10 +821,11 @@ pub fn run() -> Result<()> {
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             by_key: false, env: None, env_pending: false, engine_tries: 0, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], held_back: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
             filters_to: tx, rules_from, strip_shown: vec![], groups_shown: vec![], last_in: HashMap::new(), split: None, side_open: None, vault, offer: None, copied: None,
-            cpu: None, ending: None, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, objecting: None, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
+            cpu: None, ending: None, gone: false, saving: None, saves: Default::default(), no_folder: false, emptying: None, sweeping: None, sweep: 0, held: vec![], going: vec![], goings: 0, quitting: false, objecting: None, full: None, revealed: (u32::MAX, 0, 0, false), picks: vec![], addons: Default::default(), plugins: Default::default(),
         };
         app.apply_font();
         app.apply_vpn();
+        app.check_downloads();
         // Restored tabs cost nothing until they are opened.
         let restore = app.state.restore_tabs;
         extensions::complete(&app.dir, &mut app.state.extensions);
@@ -1334,6 +1349,7 @@ impl App {
             Ev::Loading(id, false) if self.ending.is_some() => return self.emptied(id),
             Ev::Cmd(c) => self.command(c),
             Ev::PageKey(id, c) => self.page_key(id, c),
+            Ev::Save(s) => self.save_where(s),
             Ev::Unanswered => {
                 let late = |t: &Tab| t.shared.offered_key.get().filter(|o| o.1.elapsed() + Duration::from_millis(50) >= web::UNANSWERED).map(|o| (t.id, o.0));
                 if let Some((id, c)) = self.tabs.iter().find_map(late) {
@@ -1398,6 +1414,7 @@ impl App {
                         t.url = "about:blank".into();
                         t.by_page = true;
                     }
+                    if let (false, Some(dir)) = (t.shared.ready.get(), &self.state.download_dir) { l.download_to(Some(&**dir).filter(|_| !self.no_folder)) }
                     if !t.shared.ready.replace(true) && web::open_first(&env, l, t.shared.clone(), self.shields.clone(), &self.guard, pop_up, &page).is_err() {
                         // Without blocking and its other protections, a page must not open.
                         self.empty(i);
@@ -1866,6 +1883,9 @@ impl App {
 
     /// Saves everything and closes the window. `cleared` if the site data was deleted just now.
     fn finish(&mut self, cleared: bool) {
+        self.gone = true;
+        self.saves.clear();
+        self.saving = None;
         if cleared {
             self.state.clear_pending = false;
             self.state.forget_pending.clear();
@@ -2478,6 +2498,11 @@ impl App {
         }
         while let Ok(reply) = self.replies.1.try_recv() {
             match reply {
+                Reply::SaveTo(chosen) => self.save_to(chosen),
+                Reply::Folder(there, dir) => if self.state.download_dir.as_ref() == Some(&dir) {
+                    self.no_folder = !there;
+                    self.tabs.iter().filter_map(Tab::live).for_each(|l| l.download_to(Some(&*dir).filter(|_| there)));
+                },
                 Reply::Linked(result) => {
                     self.linking = false;
                     match result {

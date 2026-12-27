@@ -4,7 +4,7 @@ use crate::{address, autoplay, detour, disguise, handoff, post, vault, security:
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::Path, rc::Rc, time::{Duration, Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::SHCreateMemStream};
+use windows::Win32::{Foundation::*, System::Com::*, UI::Shell::{FOLDERID_Downloads, SHCreateMemStream, SHGetKnownFolderPath, KF_FLAG_DEFAULT}};
 
 /// Per-tab facts that callbacks need to read synchronously.
 #[derive(Default)]
@@ -45,6 +45,10 @@ pub struct Shared {
     clicks: Cell<u32>,
     /// The keys that mark what our scripts say in this tab's page, and in the frames in it.
     keys: std::cell::OnceCell<(String, String)>,
+    /// When the page's own menu or the engine's window for saving the page last opened: what those save has been asked about already.
+    menu: Cell<Option<Instant>>,
+    /// Set to true if the download it belongs to is over: those that may still wait for the user.
+    pub asking: RefCell<Vec<Rc<Cell<bool>>>>,
     /// A page opened this window, so that page can send it elsewhere.
     opened: Cell<bool>,
     /// A shortcut that the page may use first, and since when it hasn't told whether it did.
@@ -159,6 +163,37 @@ impl Drop for PopUp {
     fn drop(&mut self) {
         if let Some((_, deferral)) = &self.waiting {
             unsafe { let _ = deferral.Complete(); }
+        }
+    }
+}
+
+/// A download that hasn't begun yet. Dropping it without an answer cancels it.
+pub struct Save { args: ICoreWebView2DownloadStartingEventArgs, deferral: ICoreWebView2Deferral, shared: Rc<Shared>, finished: Rc<Cell<bool>>, answered: Cell<bool>, pub private: bool }
+impl Save {
+    /// Where the engine would put it.
+    pub fn path(&self) -> std::path::PathBuf {
+        string(|p| unsafe { self.args.ResultFilePath(p) }).into()
+    }
+    /// Whether it ended before the user was asked.
+    pub fn over(&self) -> bool {
+        self.finished.get()
+    }
+    pub fn to(self, path: Option<&Path>) {
+        let set = path.is_none_or(|p| unsafe { self.args.SetResultFilePath(&HSTRING::from(p)) }.is_ok());
+        self.answered.set(set);
+    }
+}
+impl Drop for Save {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.answered.get() {
+                let _ = self.args.SetCancel(true);
+                // The engine doesn't always say that it ended.
+                if !self.finished.replace(true) {
+                    self.shared.downloads.set(self.shared.downloads.get().saturating_sub(1));
+                }
+            }
+            let _ = self.deferral.Complete();
         }
     }
 }
@@ -463,6 +498,7 @@ pub fn attach(
                 shared.touched.set(false);
                 shared.clicked.set(None);
                 shared.acted.set(None);
+                shared.menu.set(None);
                 shared.typed.set(false);
                 shared.posted.set(shared.posting.take());
                 shared.objects.set(false);
@@ -675,18 +711,41 @@ pub fn attach(
             })), t)?;
         }
 
+        if let Ok(v11) = view.cast::<ICoreWebView2_11>() {
+            let shared = shared.clone();
+            v11.add_ContextMenuRequested(&ContextMenuRequestedEventHandler::create(Box::new(move |_, _| {
+                shared.menu.set(Some(Instant::now()));
+                Ok(())
+            })), t)?;
+        }
+
+        if let Ok(v25) = view.cast::<ICoreWebView2_25>() {
+            let shared = shared.clone();
+            v25.add_SaveAsUIShowing(&SaveAsUIShowingEventHandler::create(Box::new(move |_, _| {
+                shared.menu.set(Some(Instant::now()));
+                Ok(())
+            })), t)?;
+        }
+
         if let Ok(v4) = view.cast::<ICoreWebView2_4>() {
             let shared = shared.clone();
             v4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                let (operation, deferral) = (args.DownloadOperation()?, if shared.was_asked() { None } else { Some(args.GetDeferral()?) });
                 shared.downloads.set(shared.downloads.get() + 1);
                 if shared.untouched_window() {
                     shared.fetched.set(true);
                     post(Ev::Fetching { id, empty: false });
                 }
-                let (shared, finished) = (shared.clone(), Cell::new(false));
+                let finished = Rc::new(Cell::new(false));
+                if let Some(deferral) = deferral {
+                    shared.asking.borrow_mut().retain(|over| !over.get());
+                    shared.asking.borrow_mut().push(finished.clone());
+                    post(Ev::Save(Save { deferral, args: args.clone(), shared: shared.clone(), finished: finished.clone(), answered: Cell::new(false), private }));
+                }
+                let shared = shared.clone();
                 let mut token = 0i64;
-                args.DownloadOperation()?.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| {
+                operation.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| {
                     let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
                     if let Some(op) = op {
                         op.State(&mut state)?;
@@ -974,6 +1033,12 @@ impl Shared {
     /// The page says so every 20 seconds, but the timers of hidden pages may run only once a minute.
     pub fn in_call(&self) -> bool {
         self.in_call.get().is_some_and(|t| t.elapsed().as_secs() < 130)
+    }
+
+    /// Whether the engine asked the user already where to save this, as it does for "Save as". That counts for one download.
+    fn was_asked(&self) -> bool {
+        // The click that opens the menu may be told just after it.
+        self.menu.take().is_some_and(|m| m.elapsed().as_secs() < 300 && self.acted.get().is_none_or(|a| a < m + Duration::from_millis(400)))
     }
 
     fn acted_within(&self, seconds: u64) -> bool {
@@ -1679,6 +1744,22 @@ impl Live {
                     Ok(())
                 })));
             }
+        }
+    }
+
+    /// Sets where downloads go: this folder, or Windows' own.
+    pub fn download_to(&self, dir: Option<&Path>) {
+        unsafe {
+            let dir = match dir {
+                Some(d) => HSTRING::from(d),
+                None => {
+                    let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) else { return };
+                    let own = p.to_hstring();
+                    CoTaskMemFree(Some(p.0 as _));
+                    own
+                }
+            };
+            let _ = self.view.cast::<ICoreWebView2_13>().and_then(|v| v.Profile()).and_then(|p| p.SetDefaultDownloadFolderPath(&dir));
         }
     }
 

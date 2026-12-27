@@ -83,6 +83,10 @@ An extension that may change all websites can see everything you do there, passw
 
 Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what you see (Ctrl+Shift+S) or the whole page, and dark pages. Screenshots are copied and saved in `Pictures\Drakonyx screenshots`. Pop-out doesn't reach videos in frames from other sites, and not every page has an article for the reading view.
 
+## Downloads
+
+Drakonyx asks where to save each file before it downloads it, and starts in the folder you used last. In Settings > Downloads you can switch the question off and choose the folder that files go to by themselves. Ctrl+J shows the latest downloads.
+
 ## Look, sound and limits
 
 - **Look and sound:** nine themes or a colour of your own, a sidebar for chat, video and music sites (Ctrl+Shift+E), speed dial on new tabs, and key and tab sounds. Everything but speed dial is off until you turn it on. Sidebar sites are ordinary websites: they use memory while open, and sign-ins are shared with your tabs.

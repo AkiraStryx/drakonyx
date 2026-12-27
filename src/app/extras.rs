@@ -642,6 +642,57 @@ impl App {
         }
     }
 
+    /// Asks where a download goes, unless the user doesn't want that. Cancelling stops the download.
+    pub(super) fn save_where(&mut self, s: web::Save) {
+        if self.gone || self.quitting || self.leaving || self.ending.is_some() {
+            return; // dropped, which cancels it
+        }
+        if !self.state.ask_where {
+            return s.to(None);
+        }
+        self.saves.push_back(s);
+        self.ask_next();
+    }
+
+    /// One question at a time. Its window has a thread of its own, so that Drakonyx can still save everything if Windows shuts down.
+    fn ask_next(&mut self) {
+        if self.saving.is_some() {
+            return;
+        }
+        let Some(s) = std::iter::from_fn(|| self.saves.pop_front()).find(|s| !s.over()) else { return };
+        if self.minimized {
+            unsafe { let _ = ShowWindow(self.hwnd, SW_RESTORE); }
+        }
+        let proposed = s.path();
+        let dirs: Vec<PathBuf> = self.state.save_dir.iter().cloned().chain(proposed.parent().map(Into::into)).collect();
+        let (name, owner) = (proposed.file_name().unwrap_or_default().to_string_lossy().into_owned(), self.hwnd.0 as isize);
+        self.saving = Some(s);
+        self.in_background(move || Reply::SaveTo(dialog::save(HWND(owner as _), &dirs, &name).map_err(|_| ())));
+    }
+
+    pub(super) fn save_to(&mut self, chosen: std::result::Result<Option<PathBuf>, ()>) {
+        let Some(s) = self.saving.take() else { return };
+        match chosen {
+            Ok(Some(path)) => {
+                if !s.private {
+                    self.state.save_dir = path.parent().map(Into::into);
+                    self.changed = true;
+                }
+                s.to(Some(&path));
+            }
+            Ok(None) => {} // dropped, which cancels it
+            Err(()) => s.to(None), // Windows can't ask, so it goes where it would without
+        }
+        self.ask_next();
+    }
+
+    /// Looks whether the downloads folder is there. That can take long for one on a network, so not here.
+    pub(super) fn check_downloads(&self) {
+        if let Some(dir) = self.state.download_dir.clone() {
+            self.in_background(move || Reply::Folder(dir.is_dir(), dir));
+        }
+    }
+
     // Downloads that opened in a tab of their own
 
     /// Whether closing this tab, in which a download started, takes nothing from the user.
@@ -1663,7 +1714,16 @@ impl App {
                 self.state.shields_off.remove(&h);
                 self.shields.off.borrow_mut().remove(&h);
             },
-            Cmd::OpenDownloads => unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL); },
+            Cmd::OpenDownloads => {
+                let dir = self.state.download_dir.as_ref().filter(|d| d.is_dir()).map_or(HSTRING::from("shell:Downloads"), |d| HSTRING::from(d.as_path()));
+                unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &dir, None, None, SW_SHOWNORMAL); }
+            }
+            Cmd::AskWhere => self.state.ask_where = !self.state.ask_where,
+            Cmd::DownloadFolder => if let Some(dir) = dialog::folder(self.hwnd, "Where should downloads go?", self.state.download_dir.as_deref()) {
+                self.state.download_dir = Some(dir);
+                self.state.save_dir = None;
+                self.check_downloads();
+            },
             Cmd::Certificate => self.ask_certificate(),
             Cmd::ReportSite => self.report_site(),
             Cmd::CopyLink => {
