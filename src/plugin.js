@@ -64,20 +64,24 @@
     const last = (await t.query({ active: true, lastFocusedWindow: true }))[0];
     return tabs.find(x => x.id === last?.id) ?? tabs[0];
   };
-  // The window's number is that of the tab in front: extensions look for a tab's window among those that `getAll` gives.
-  const mark = (x, now) => x && Object.assign(x, { active: x.id === now?.id, highlighted: x.id === now?.id, selected: x.id === now?.id, windowId: now?.windowId ?? x.windowId });
+  // To the engine every page has a window of its own. To the extension all of them are in one, whose number never changes, but for
+  // the windows that it opened itself. A worker forgets those when it rests, so they are also kept where it can look them up, if it may use that.
+  const HOME = 1, windows = new Set(), KEPT = 'ember-windows', kept = C.storage?.session;
+  const opened = async () => { for (const id of (await kept?.get(KEPT).catch(() => null))?.[KEPT] ?? []) windows.add(id) };
+  const number = x => windows.has(x.windowId) ? x.windowId : HOME;
+  const mark = (x, now) => x && Object.assign(x, { active: x.id === now?.id, highlighted: x.id === now?.id, selected: x.id === now?.id, windowId: number(x) });
 
   // All tabs are in one window, as the user sees it.
   const query = async (q = {}) => {
     const { active, highlighted, currentWindow, lastFocusedWindow, windowId, windowType, index, ...rest } = q;
     if (currentWindow === false || lastFocusedWindow === false || windowType && windowType !== 'normal') return [];
+    await opened();
     const [list, now] = [await all(rest), await told() < 0 ? undefined : await current()], on = active ?? highlighted;
     list.forEach((x, i) => { mark(x, now); x.index = i });
-    if (windowId > 0 && !(await all()).some(x => x.windowId === windowId)) return [];
-    return list.filter(x => (on === undefined || x.active === on) && (index === undefined || x.index === index));
+    return list.filter(x => (!(windowId > 0) || x.windowId === (windows.has(windowId) ? windowId : HOME)) && (on === undefined || x.active === on) && (index === undefined || x.index === index));
   };
   put(T, 'query', query);
-  put(T, 'get', async id => mark(await t.get(id), await current()));
+  put(T, 'get', async id => { await opened(); return mark(await t.get(id), await current()) });
   if (mine) put(T, 'getCurrent', async () => undefined);
 
   // The engine gives no tab back for one that it leaves to Ember.
@@ -107,15 +111,16 @@
     if (typeof id !== 'number') [id, o] = [(await current())?.id, o ?? id];
     const { active, selected, highlighted, ...rest } = o ?? {};
     if (active || selected || highlighted) await show(id);
+    await opened();
     return mark(Object.keys(rest).length ? await t.update(id, rest) : await t.get(id), await current());
   });
   put(T, 'highlight', async o => {
     const x = (await query())[[o.tabs].flat()[0]];
     if (x) await show(x.id);
-    return shape(x);
+    return front();
   });
   // Ember unloads tabs itself. The engine would put another page in the tab's place, which Ember has no hold on.
-  put(T, 'discard', async id => typeof id === 'number' ? mark(await t.get(id), await current()) : undefined);
+  put(T, 'discard', async id => typeof id === 'number' ? T.get(id) : undefined);
   // Without a tab these mean the one in front, not the pop-up.
   for (const n of ['reload', 'goBack', 'goForward', 'getZoom', 'getZoomSettings', 'detectLanguage', 'setZoom', 'setZoomSettings', 'executeScript', 'insertCSS', 'removeCSS']) {
     const f = typeof T[n] === 'function' && call(T, n);
@@ -126,39 +131,59 @@
     return t.captureVisibleTab((await current())?.windowId, (typeof id === 'object' ? id : o) ?? {});
   });
 
-  const shape = async (x, o) => x && Object.assign(await w.get(x.windowId), { type: 'normal', focused: true }, o?.populate ? { tabs: await query() } : {});
-  const front = async o => o?.windowTypes && !o.windowTypes.includes('normal') ? undefined : shape(await current(), o);
+  /** One of the extension's own windows, or else Ember's. */
+  const shape = async (id, o) => {
+    await opened();
+    const now = await current(), own = windows.has(id), x = own ? { windowId: id } : now;
+    return { ...x ? await w.get(x.windowId) : { state: 'normal', incognito: false, alwaysOnTop: false }, id: own ? id : HOME, type: 'normal', focused: !now || number(now) === (own ? id : HOME),
+      ...o?.populate ? { tabs: await query({ windowId: own ? id : HOME }) } : {} };
+  };
+  const front = async o => {
+    if (o?.windowTypes && !o.windowTypes.includes('normal')) return;
+    await opened();
+    const x = await current();
+    return shape(x ? number(x) : HOME, o);
+  };
   put(W, 'getCurrent', front);
   put(W, 'getLastFocused', front);
-  put(W, 'getAll', async o => [await front(o)].filter(Boolean));
-  put(W, 'get', async (id, o) => id > 0 ? shape({ windowId: id }, o) : front(o));
-  const windows = new Set();
+  put(W, 'getAll', async o => {
+    if (o?.windowTypes && !o.windowTypes.includes('normal')) return [];
+    await opened();
+    return Promise.all([...new Set([HOME, ...(await all()).map(number)])].map(id => shape(id, o)));
+  });
+  put(W, 'get', async (id, o) => id > 0 ? shape(id, o) : front(o));
   put(W, 'create', async (o = {}) => {
     if (o.incognito) throw Error('Extensions do not work in private tabs.');
     let made = [];
     for (const u of [o.url ?? []].flat()) made.push(await open(u, o.focused === false));
     if (o.tabId) { await show(o.tabId); made = [await t.get(o.tabId)] }
     if (!made.length) made.push(await open());
-    windows.add(made[0].windowId);
-    return { id: made[0].windowId, type: o.type ?? 'normal', state: 'normal', focused: o.focused !== false, incognito: false, alwaysOnTop: false, tabs: made };
+    if (!o.tabId) {
+      await opened();
+      if (made[0].windowId > 0) windows.add(made[0].windowId);
+      await kept?.set({ [KEPT]: [...windows].slice(-50) }).catch(() => {});
+    }
+    return { id: o.tabId ? number(made[0]) : made[0].windowId, type: o.type ?? 'normal', state: 'normal', focused: o.focused !== false, incognito: false, alwaysOnTop: false, tabs: made };
   });
-  // The engine would end altogether, with every tab. What is meant is the page that `create` opened.
+  // The engine would end altogether, with every tab. What is meant is a page that the extension opened, never one of the user's.
   if (typeof W.remove === 'function') {
     const close = call(T, 'remove');
     put(W, 'remove', async id => {
-      const its = (await t.query({})).filter(x => x.windowId === id);
-      if (!its.length) throw Error(`No window with id: ${id}.`);
-      // Every tab says that it is in the window of the one in front, so this may be a page of the user's that has nothing to do with it.
-      if (!windows.has(id) && id === (await current())?.windowId && !its.every(x => (x.url || x.pendingUrl || '').startsWith(R.getURL('')))) throw Error('Ember only closes windows that the extension opened.');
+      await opened();
+      let its = (await t.query({})).filter(x => x.windowId === id && (windows.has(id) || (x.url || x.pendingUrl || '').startsWith(R.getURL(''))));
+      // A page that closes "its window".
+      if (!its.length && role === 'page' && !windows.has(id)) its = [await t.getCurrent()].filter(Boolean);
+      if (!its.length) throw Error(windows.has(id) ? `No window with id: ${id}.` : 'Ember only closes windows that the extension opened.');
       await Promise.all(its.map(x => close(x.id)));
     });
   }
   // Its size and place are Ember's business.
   put(W, 'update', async (id, o) => {
-    const x = id > 0 ? { windowId: id } : await current();
-    const its = o?.focused && (await all({ windowId: x.windowId }))[0];
+    if (!(id > 0)) return front();
+    await opened();
+    const its = o?.focused && windows.has(id) && (await all({ windowId: id }))[0];
     if (its) await show(its.id);
-    return shape(x);
+    return shape(id);
   });
   // The engine only says that another "window" is in front.
   const on = T.onActivated, add = on?.addListener?.bind(on);
@@ -168,7 +193,8 @@
       heard = true;
       W.onFocusChanged.addListener(async id => {
         const x = id > 0 && (await all()).find(x => x.windowId === id);
-        if (x) on.dispatch({ tabId: x.id, windowId: id });
+        await opened();
+        if (x) on.dispatch({ tabId: x.id, windowId: number(x) });
       });
     }
     add(f);
@@ -312,12 +338,14 @@
         const x = await current(url), p = await a.getPopup?.(x ? { tabId: x.id } : {});
         const side = !p && behavior && (await behavior())?.openPanelOnActionClick && await panel(x?.id);
         if (side) return { panel: side };
+        await opened();
         if (!p) A?.onClicked.dispatch(mark(x, x));
         return p ?? '';
       },
       async panel(url) { return { panel: await panel((await current(url))?.id) } },
       async key(name, url) {
         const x = await current(url);
+        await opened();
         C.commands?.onCommand.dispatch(name, mark(x, x));
       },
       /** How signing in ended, for whoever asked. */
@@ -343,15 +371,19 @@
       if (m?.ember !== 'front') return;
       const turn = ++n;
       line = line.then(async () => {
-        let id = m.at < 0 ? -1 : 0;
-        for (let k = 0; m.at >= 0 && !id && k < 20 && turn === n; k++) {
+        // No number: a page that the engine doesn't know, such as Ember's own.
+        const at = m.at ?? -2;
+        let id = at === -1 ? -1 : 0;
+        for (let k = 0; at >= 0 && !id && k < 20 && turn === n; k++) {
           const list = (await t.query({})).sort((x, y) => x.id - y.id);
-          if (list.length === m.of) id = list[m.at].id; else await sleep(50);
+          if (list.length === m.of) id = list[at].id; else await sleep(50);
         }
         if (turn !== n) return;
         const old = free;
         free = await hold(FRONT + turn + ' ' + id);
         old?.();
+        // It may be another panel there, or none.
+        if (options && id > 0) ask({ do: 'panel', path: await panel(id), kept: true });
       }).catch(() => {});
     });
     ask({ do: 'front' });

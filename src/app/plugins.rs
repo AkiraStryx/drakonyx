@@ -104,7 +104,7 @@ pub(super) struct Plugins {
     /// The pop-up that closed last, as a click on its button takes the focus from it first.
     left: Option<(String, Instant)>,
     /// The side panel that was told which page is in front, and what it was told.
-    front: Option<(u32, (i64, usize))>,
+    front: Option<(u32, (i64, usize, u32))>,
     /// Where the button of each was last.
     places: BTreeMap<String, (i32, i32)>,
 }
@@ -462,9 +462,12 @@ impl App {
                     self.close_popup();
                 }
             },
-            News::Tidy => while let Some(i) = self.tabs.iter().position(|t| self.is_orphan(t)) {
-                self.close_tab(i);
-            },
+            News::Tidy => {
+                let ids: Vec<u32> = self.tabs.iter().filter(|t| self.is_orphan(t)).map(|t| t.id).collect();
+                for id in ids {
+                    if let Some(i) = self.index(id) { self.close_tab(i) }
+                }
+            }
             News::Time => self.plugin_time(),
         }
     }
@@ -544,9 +547,9 @@ impl App {
                 let (path, open) = (text("path"), self.side_of(id));
                 if m["kept"] == true {
                     if open.is_some() {
-                        if path.is_empty() { self.command(Cmd::PanelClose) } else { self.show_side(id, &path) }
+                        if path.is_empty() { self.end_side() } else { self.show_side(id, &path) }
                     }
-                } else if self.in_front() && !self.tabs[self.active].private {
+                } else if self.in_front() && !self.tabs[self.active].private && !self.busy_in_other_side(id) {
                     self.show_side(id, &path);
                 }
             }
@@ -604,6 +607,24 @@ impl App {
         self.press(id, Some(SIDE.into()));
     }
 
+    /// The extension closes its panel by itself. That must not take the keyboard from what the user is typing elsewhere.
+    fn end_side(&mut self) {
+        if let Some(i) = self.side_open.take().and_then(|s| self.index(s)) {
+            self.close_tab(i);
+        }
+        if self.in_front() && !self.editing() {
+            self.focus_page();
+        }
+    }
+
+    /// Whether the panel of another extension is open, with something in it that the user typed.
+    fn busy_in_other_side(&self, id: &str) -> bool {
+        self.side_open.and_then(|s| self.index(s)).is_some_and(|i| {
+            let shared = &self.tabs[i].shared;
+            shared.typed.get() && shared.panel.borrow().as_deref().is_some_and(|p| p != id)
+        })
+    }
+
     /// Opens a page of an extension in the panel of the sidebar.
     fn show_side(&mut self, id: &str, path: &str) {
         let (Some(e), Some(ready)) = (self.extension(id), self.plugins.ready.get(id)) else { return };
@@ -613,7 +634,7 @@ impl App {
         }
         let Some(i) = self.side_of(id) else {
             let at = self.add_tab(url.clone(), name, false);
-            self.tabs[at].side = Some(url);
+            (self.tabs[at].side, self.tabs[at].new_tab) = (Some(url), None);
             *self.tabs[at].shared.panel.borrow_mut() = Some(id.into());
             return self.open_panel(self.tabs[at].id);
         };
@@ -634,7 +655,7 @@ impl App {
         let Some(i) = self.side_open.and_then(|s| self.index(s)).filter(|&i| self.tabs[i].shared.panel.borrow().is_some()) else { return };
         let all = self.pages();
         let at = if self.tabs[self.active].private { Some(-1) } else { all.iter().position(|p| p.1 == Some(self.active)).map(|n| n as i64) };
-        let now = (self.tabs[i].id, (at.unwrap_or(i64::MIN), all.len()));
+        let now = (self.tabs[i].id, (at.unwrap_or(i64::MIN), all.len(), self.tabs[self.active].shared.born.get()));
         let Some(l) = self.tabs[i].live().filter(|_| self.plugins.front != Some(now)) else { return };
         let m = serde_json::json!({ "ember": "front", "at": at, "of": all.len() }).to_string();
         if unsafe { l.view.PostWebMessageAsJson(&HSTRING::from(m)) }.is_ok() {
@@ -662,7 +683,13 @@ impl App {
         }
         // One at a time. The last one may be of a page that is gone, so the new one counts.
         if let Some(old) = self.tabs.iter().position(|t| t.shared.sign_in.borrow().as_ref().is_some_and(|s| s.id == id)) {
-            self.close_tab(old);
+            // What the user is busy with stays, and is an ordinary tab from now on.
+            let shared = self.tabs[old].shared.clone();
+            if !shared.typed.get() {
+                self.close_tab(old);
+            } else if let Some(s) = shared.sign_in.take() {
+                self.sign_in_ended(s);
+            }
         }
         let from = &self.tabs[self.active];
         if address::host(&url).is_none() || from.private {
@@ -1008,13 +1035,32 @@ impl App {
 }
 
 fn page_of(id: &str, path: &str) -> String {
-    if address::extension(path) == Some(id) { path.into() } else { format!("chrome-extension://{id}/{}", path.trim_start_matches('/')) }
+    if address::extension(path) == Some(id) {
+        return path.into();
+    }
+    let mut path = path.trim_start_matches('/');
+    while let Some(p) = path.strip_prefix("./") {
+        path = p.trim_start_matches('/');
+    }
+    // As the engine writes it, so that the two can be compared.
+    let mut url = format!("chrome-extension://{id}/");
+    for b in path.bytes() {
+        if b.is_ascii_graphic() && !b"\"<>`{}".contains(&b) { url.push(b.into()) } else { url += &format!("%{b:02X}") }
+    }
+    url
 }
 
 /// The file in the folder of the extension `id` that has this address.
-fn own_file<'a>(url: &'a str, id: &str) -> Option<&'a str> {
+fn own_file(url: &str, id: &str) -> Option<String> {
     let path = url.strip_prefix("chrome-extension://")?.strip_prefix(id)?.strip_prefix('/')?;
-    path.split(['?', '#']).next().filter(|p| crate::crx::is_safe(p) && !webext::is_reserved(p))
+    let path = path.split(['?', '#']).next()?;
+    let mut parts = path.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for p in parts {
+        bytes.push(u8::from_str_radix(p.get(..2).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?, 16).ok()?);
+        bytes.extend(&p.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).ok().filter(|p| crate::crx::is_safe(p) && !webext::is_reserved(p))
 }
 
 /// A window of this size with its upper right corner here, moved as far as needed to be on the screen.
@@ -1066,9 +1112,10 @@ mod tests {
         assert_eq!(page_of(id, "/a/b.html"), format!("chrome-extension://{id}/a/b.html"));
         assert_eq!(page_of(id, &format!("chrome-extension://{id}/c.html")), format!("chrome-extension://{id}/c.html"));
         assert_eq!(page_of(id, "https://a.test/"), format!("chrome-extension://{id}/https://a.test/"));
-        let file = |path: &str| own_file(&page_of(id, path), id).map(String::from);
+        let file = |path: &str| own_file(&page_of(id, path), id);
         assert_eq!((file("/a/b.html?c=../d#e"), file(&format!("chrome-extension://{id}/c.html"))), (Some("a/b.html".into()), Some("c.html".into())));
-        for no in ["", "https://a.test/", "../a.html", "a/../../b.html", "..\\a.html", "C:/a.html", "ember-background.html", "chrome-extension://other/a.html"] {
+        assert_eq!((page_of(id, "./New Tab.html?a=1"), file("././a/New Tab é.html")), (format!("chrome-extension://{id}/New%20Tab.html?a=1"), Some("a/New Tab é.html".into())));
+        for no in ["%2e%2e/a.html", "a%5c..%5cb.html", "a%", "a%+1.html", "a%00.html", "ember%2Dbackground.html", "", "https://a.test/", "../a.html", "a/../../b.html", "..\\a.html", "C:/a.html", "ember-background.html", "chrome-extension://other/a.html"] {
             assert_eq!(file(no), None, "{no}");
         }
     }

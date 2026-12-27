@@ -83,6 +83,11 @@ pub fn is_answer(url: &str, id: &str) -> bool {
     url.strip_prefix("https://").and_then(|u| u.strip_prefix(id)).is_some_and(|u| u.starts_with(".chromiumapp.org/"))
 }
 
+/// Whether it is such an address of any extension. What is in it is nobody else's business, so no tab ever goes there.
+pub fn is_any_answer(url: &str) -> bool {
+    host(url).is_some_and(|h| h.trim_end_matches('.').ends_with(".chromiumapp.org"))
+}
+
 pub fn is_extension(url: &str) -> bool {
     url.starts_with("chrome-extension:")
 }
@@ -117,6 +122,10 @@ mod tests {
     fn answers_belong_to_one_extension() {
         let (id, other) = ("eimadpbcbfnmbkopoojfekhnkhdbieeh", "a".repeat(32));
         let own = |rest: &str| is_answer(&format!("https://{id}{rest}"), id);
+        for url in ["https://a.chromiumapp.org/x?code=1", "http://a.chromiumapp.org./", "https://u:p@A.CHROMIUMAPP.ORG:8443#t"] {
+            assert!(is_any_answer(url), "{url}");
+        }
+        assert!(!is_any_answer("https://chromiumapp.org.evil.test/") && !is_any_answer("https://a.test/?to=https://a.chromiumapp.org/"));
         assert!(own(".chromiumapp.org/") && own(".chromiumapp.org/cb?code=1#x"));
         assert!(!own(".chromiumapp.org") && !own(".chromiumapp.org.evil.test/") && !own(".chromiumapp.org:8443/") && !own(".evil.test/.chromiumapp.org/") && !own("@evil.test/"));
         assert!(!is_answer(&format!("https://{id}.chromiumapp.org/cb"), &other) && !is_answer(&format!("http://{id}.chromiumapp.org/"), id));

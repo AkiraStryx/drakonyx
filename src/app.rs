@@ -1958,7 +1958,7 @@ impl App {
             self.side_open = None;
         }
         let sign_in = t.shared.sign_in.take();
-        if !t.private && !t.is_new() && t.side.is_none() && !passing(&t.url) && sign_in.is_none() && t.lasting_url() != "about:blank" {
+        if !t.private && !t.is_new() && t.side.is_none() && !passing(&t.url) && !sign_in.as_ref().is_some_and(|s| s.ticket.is_none()) && t.lasting_url() != "about:blank" {
             self.closed.push(Page { title: t.title.clone(), url: t.lasting_url().into(), group: t.group, workspace: t.workspace, pinned: t.pinned });
             if self.closed.len() > 25 {
                 self.closed.remove(0);
@@ -1976,6 +1976,9 @@ impl App {
         self.list_version += 1;
         if id != was {
             self.active = self.index(was).unwrap_or(0);
+            if self.full == Some(id) {
+                self.set_fullscreen(false); // a video in the side panel
+            }
             return self.layout();
         }
         // Set before anything draws the active tab.
@@ -2936,7 +2939,7 @@ impl App {
                 self.state.maximized = p.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             }
         }
-        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && t.shared.sign_in.borrow().is_none();
+        let keep = |t: &&Tab| !t.private && !t.url.is_empty() && t.side.is_none() && !passing(&t.url) && !t.shared.sign_in.borrow().as_ref().is_some_and(|s| s.ticket.is_none());
         self.state.active = self.tabs[..self.active].iter().filter(keep).count();
         self.state.tabs = self.tabs.iter().filter(keep).map(|t| {
             // A new tab comes back as one, whatever page those have by then.

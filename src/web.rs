@@ -820,13 +820,18 @@ impl Shared {
 }
 
 /// The address that signing in ends with holds the key to the user's account there. It goes to the extension that asked, and nowhere else.
+/// In any other tab it leads nowhere, and never shows up as that tab's address.
 fn signed_in(tab: u32, args: &ICoreWebView2NavigationStartingEventArgs, shared: &Shared) -> Result<bool> {
     let url = string(|p| unsafe { args.Uri(p) });
-    let mut sign_in = shared.sign_in.borrow_mut();
-    let Some(s) = sign_in.as_mut().filter(|s| address::is_answer(&url, &s.id)) else { return Ok(false) };
+    if !address::is_any_answer(&url) {
+        return Ok(false);
+    }
     unsafe { args.SetCancel(true)?; }
-    if let Some(ticket) = s.ticket.take() {
-        post(Ev::Plugins(News::Signed { tab, id: s.id.clone(), ticket, url }));
+    *shared.replaced.borrow_mut() = address::without_fragment(&url).to_string();
+    if let Some(s) = shared.sign_in.borrow_mut().as_mut().filter(|s| address::is_answer(&url, &s.id)) {
+        if let Some(ticket) = s.ticket.take() {
+            post(Ev::Plugins(News::Signed { tab, id: s.id.clone(), ticket, url }));
+        }
     }
     Ok(true)
 }
