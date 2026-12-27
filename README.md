@@ -14,7 +14,7 @@ Download [`DrakonyxSetup.msi`](https://github.com/AkiraStryx/drakonyx/releases/l
 
 - **Default browser:** choose it when the installer finishes, or later with "Default browser…" in the menu. Windows only lets you make the change yourself, so this opens the right page of Settings.
 - **Update:** see [Updates](#updates), or open a newer `DrakonyxSetup.msi`. Your tabs come back afterwards, but private tabs are closed. Close any open Drakonyx message first.
-- **Remove:** Settings > Apps > Installed apps. It asks whether to keep your bookmarks and history.
+- **Remove:** Settings > Apps > Installed apps. It asks whether to keep your bookmarks, history, passwords and sign-ins.
 
 The files are not code-signed, so Windows may warn about an unknown publisher.
 
@@ -114,7 +114,7 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 - **Report a broken site** under Help in the menu opens a filled-in report on GitHub. It holds the site's name, the versions of Drakonyx and WebView2, and whether blocking is on. Drakonyx shows this first, and nothing is published until you submit it there. It isn't offered in private tabs.
 - **Skip tracking detours:** a link that goes by way of a known tracker (such as `l.facebook.com`, `out.reddit.com` or `google.com/url`), or to Google's or Bing's copy of a page (AMP), opens the real page straight away. It goes through the same checks as any other page. Links for signing in, sent forms and addresses on your own network are left alone, and so is everything from a site where the shield is off. If a site only redirects to a tracker, the tracker can still see one request. Links from cashback sites may need this to be off.
 - **Forget a site when you close it:** switch it on for a site in the menu of the shield. When its last tab closes, or Drakonyx does, its cookies, stored data and history are deleted, for every address that ends in that name. On shared hosts such as `github.io` each site counts by itself. A tab that went on to another site still counts, because you may come back. Pictures and other files the engine keeps to load pages faster are not kept by site, so they stay until you clear browsing data.
-- Microsoft SmartScreen, site isolation and certificate checks are the web engine's own and stay on. SmartScreen sends information about sites and downloads to Microsoft to check them. WebView2 also sends Microsoft crash reports and diagnostic data; Windows Settings > Privacy & security > Diagnostics & feedback controls the optional part. See [Microsoft's privacy statement](https://aka.ms/privacy).
+- Microsoft SmartScreen, site isolation and certificate checks are the web engine's own and stay on. SmartScreen sends information about sites and downloads to Microsoft to check them. WebView2 may also send Microsoft diagnostic data, but Drakonyx keeps its crash reports on this PC; Windows Settings > Privacy & security > Diagnostics & feedback controls the optional part. See [Microsoft's privacy statement](https://aka.ms/privacy).
 
 - **Notifications:** a site can ask to show them only after you click something on it.
 
@@ -130,11 +130,17 @@ Under "NordVPN" in the menu, paste an access token from your Nord Account. Drako
 
 This uses NordVPN's public server list and account service. Drakonyx isn't made or endorsed by NordVPN, which could change them.
 
+## Privacy
+
+Drakonyx has no accounts, adverts or usage statistics of its own. [PRIVACY.md](PRIVACY.md) lists every service it contacts, and why.
+
 ## Build
 
 Needs Rust and the Visual Studio C++ build tools.
 
     cargo build --release
+
+GitHub also [tests and builds every change](https://github.com/AkiraStryx/drakonyx/actions) from the source here, on its own computers.
 
 To build one for others, use `tools/build-release.ps1` instead: it keeps your Windows user name out of the program.
 

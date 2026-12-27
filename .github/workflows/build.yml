@@ -1,0 +1,58 @@
+# Tests Drakonyx and builds the program and its installer from nothing but the source in this repository.
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustc --version --verbose
+      - run: cargo test --release --locked
+
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustc --version --verbose
+      - name: Build the program
+        shell: powershell
+        run: tools\build-release.ps1
+      - name: Build the installer
+        shell: powershell
+        run: tools\make-installer.ps1 target\release\drakonyx.exe DrakonyxSetup.msi
+      - name: Check the version, and that the build changed no source
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          $info = (Get-Item target\release\drakonyx.exe).VersionInfo
+          "$($info.ProductName) $($info.ProductVersion)"
+          if ($info.ProductName -ne 'Drakonyx' -or -not "$($info.ProductVersion)".StartsWith($version)) { throw "The program says it is something other than Drakonyx $version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "The tag $env:GITHUB_REF_NAME doesn't fit version $version" }
+          $changed = git status --porcelain
+          if ($changed) { throw "Changed by the build: $changed" }
+          Get-FileHash target\release\drakonyx.exe, DrakonyxSetup.msi | Format-List Hash, Path
+      # Not signed. Releases are not made from here by themselves.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DrakonyxSetup-unsigned
+          path: DrakonyxSetup.msi
+          if-no-files-found: error
+          retention-days: 30

@@ -41,7 +41,7 @@ pub fn run() -> Option<i32> {
             let dir = store::data_dir();
             if dir.exists() {
                 let answers = [(11, "Keep them\nThey will be here if you install Drakonyx again"), (12, "Delete them\nThis can't be undone")];
-                let picked = dialog("Keep your bookmarks, history and sign-ins?", "Drakonyx is being removed from this computer.", &answers);
+                let picked = dialog("Keep your bookmarks, history, passwords and sign-ins?", "Drakonyx is being removed from this computer.", &answers);
                 if matches!(picked, Ok(12)) && close_running().is_err() { // it may have been opened again meanwhile
                     app::alert(&format!("Drakonyx is still open, so your data was kept.\n\nClose Drakonyx, then delete this folder yourself:\n{}", dir.display()));
                 } else if let Ok(12) = picked {
@@ -64,11 +64,11 @@ fn delete_browsing_data(dir: &Path) -> io::Result<()> {
     let own = |name: &str| {
         let database = |n: &str| ["", "-journal", "-wal", "-shm"].iter().any(|end| n.ends_with(&format!("-history.tmp{end}")) || n.ends_with(&format!("-icons.tmp{end}")));
         ["state", "history", "icons"].iter().any(|n| name == format!("{n}.json") || name == format!("{n}.tmp"))
-            || name == "signin.dat" || name.starts_with("state.damaged") && name.ends_with(".json") || database(name)
+            || ["signin", "logins"].iter().any(|n| name == format!("{n}.dat") || name == format!("{n}.tmp")) || name.starts_with("state.damaged") && name.ends_with(".json") || database(name)
     };
     let mut result = Ok(());
     // The web engine takes a moment to let go of its files after the window closes.
-    for folder in ["profile", "filters", "update"] {
+    for folder in ["profile", "filters", "update", "extensions"] {
         result = result.and(retry(|| match fs::remove_dir_all(dir.join(folder)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -214,7 +214,8 @@ mod tests {
     fn deletes_only_its_own_data() {
         let dir = std::env::temp_dir().join(format!("ember-data-{}", std::process::id()));
         fs::create_dir_all(dir.join("profile/x")).unwrap();
-        for f in ["state.json", "history.json", "state.damaged.json", "import-history.tmp-wal", "my thesis.txt"] {
+        fs::create_dir_all(dir.join("extensions/x")).unwrap();
+        for f in ["signin.dat", "logins.dat", "logins.tmp", "state.json", "history.json", "state.damaged.json", "import-history.tmp-wal", "my thesis.txt"] {
             fs::write(dir.join(f), "x").unwrap();
         }
         delete_browsing_data(&dir).unwrap();
