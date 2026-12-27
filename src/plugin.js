@@ -47,7 +47,8 @@
     const last = (await t.query({ active: true, lastFocusedWindow: true }))[0];
     return tabs.find(x => x.id === last?.id) ?? tabs[0];
   };
-  const mark = (x, now) => x && Object.assign(x, { active: x.id === now?.id, highlighted: x.id === now?.id, selected: x.id === now?.id });
+  // The window's number is that of the tab in front: extensions look for a tab's window among those that `getAll` gives.
+  const mark = (x, now) => x && Object.assign(x, { active: x.id === now?.id, highlighted: x.id === now?.id, selected: x.id === now?.id, windowId: now?.windowId ?? x.windowId });
 
   // All tabs are in one window, as the user sees it.
   const query = async (q = {}) => {
@@ -229,16 +230,20 @@
   addEventListener('keydown', e => { if (e.isTrusted && e.key === 'Escape' && !e.defaultPrevented) ask({ do: 'close' }) });
   const sheet = new CSSStyleSheet();
   let last = '', due = 0;
+  const sizes = {};
   const measure = () => {
     due = 0;
     const h = document.documentElement, b = document.body;
     if (!h || !b) return;
+    // A size of the page's own counts. One that goes by the window's would only keep the pop-up as it is.
+    const css = h.computedStyleMap(), its = n => { const v = css.get(n)?.unit === 'px' ? css.get(n).value : 0; if (v !== innerHeight) sizes[n] = v; return v === sizes[n] ? v : 0 };
+    const tall = Math.max(its('height'), its('min-height'));
     const before = [...document.adoptedStyleSheets];
     sheet.replaceSync('html{width:min-content!important;min-height:0!important;height:auto!important}');
     document.adoptedStyleSheets = [...before, sheet];
     const width = Math.min(800, Math.max(25, Math.ceil(h.getBoundingClientRect().width)));
     sheet.replaceSync(`html{width:${width}px!important;min-height:0!important;height:auto!important}`);
-    const style = getComputedStyle(b), high = Math.max(h.getBoundingClientRect().height, b.getBoundingClientRect().height + parseFloat(style.marginTop) + parseFloat(style.marginBottom));
+    const style = getComputedStyle(b), high = Math.max(tall, h.getBoundingClientRect().height, b.getBoundingClientRect().height + parseFloat(style.marginTop) + parseFloat(style.marginBottom));
     document.adoptedStyleSheets = before;
     const height = Math.min(600, Math.max(25, Math.ceil(high))), wide = high > 600 ? Math.min(800, width + 17) : width, s = wide + ' ' + height;
     if (s !== last) { last = s; ask({ do: 'size', width: wide, height }) }
