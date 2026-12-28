@@ -714,11 +714,6 @@ impl App {
         (t.wanted, t.url) = (None, "about:blank".into()); // not for "Reopen closed tab", which would fetch the file again
         self.keep_fetching(i);
         self.close_tab(i);
-        // The list that the engine opened went with the tab.
-        let t = &self.tabs[self.active];
-        if let Some(l) = t.live().filter(|_| Some(t.id) == from && !self.composing()) {
-            l.show_downloads();
-        }
     }
 
     /// Takes the page out of a tab that closes, and keeps it unseen until its downloads have ended.
@@ -743,7 +738,7 @@ impl App {
     }
 
     pub(super) fn downloading(&self) -> bool {
-        !self.fetching.is_empty() || self.tabs.iter().any(|t| t.shared.downloads.get() > 0)
+        self.unfinished() || !self.fetching.is_empty() || self.tabs.iter().any(|t| t.shared.downloads.get() > 0)
     }
 
     pub(super) fn end_fetched(&mut self) {
@@ -798,6 +793,7 @@ impl App {
         self.offer = None;
         self.save();
         unsafe {
+            let _ = ShowWindow(self.fly, SW_HIDE); // doesn't go with the window it belongs to
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             SetTimer(Some(self.hwnd), GATHER, 1000, None);
         }

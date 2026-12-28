@@ -85,7 +85,9 @@ Under "Page" in the menu: reading view (F9), pop-out video, screenshots of what 
 
 ## Downloads
 
-Drakonyx asks where to save each file before it downloads it, and starts in the folder you used last. In Settings > Downloads you can switch the question off and choose the folder that files go to by themselves. Ctrl+J shows the latest downloads.
+Drakonyx asks where to save each file before it downloads it, and starts in the folder you used last. In Settings > Downloads you can switch the question off and choose the folder that files go to by themselves.
+
+A small message at the top right shows how a download is doing, and Ctrl+J lists all since Drakonyx started. A program that can't be verified says **Unverified download**, with **Keep** and **Remove**. Keep has this PC's virus scanner check the file first, and it stays marked as from the internet, so Windows can check it again when you open it. Without an answer it is deleted when Drakonyx closes. Only a program that Microsoft SmartScreen has checked, and doesn't know as dangerous, can be kept. One that it knows says **Blocked: may be dangerous** and is deleted, and so is a file in which a virus was found. If SmartScreen can't be reached, the web engine may let a download through unchecked; Windows can still check it when you open it.
 
 ## Look, sound and limits
 

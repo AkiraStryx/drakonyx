@@ -167,8 +167,55 @@ impl Drop for PopUp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FetchState { Going, Done, Cancelled, Failed, Blocked { virus: bool } }
+
+/// A download, as the engine has it.
+pub struct Fetch(ICoreWebView2DownloadOperation);
+impl Fetch {
+    pub fn state(&self) -> FetchState {
+        let (mut state, mut why) = (COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE);
+        unsafe {
+            let _ = self.0.State(&mut state);
+            let _ = self.0.InterruptReason(&mut why);
+        }
+        match (state, why) {
+            (COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, _) => FetchState::Done,
+            (COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, _) => FetchState::Going,
+            (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN) => FetchState::Cancelled,
+            (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS) => FetchState::Blocked { virus: true },
+            (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED) => FetchState::Blocked { virus: false },
+            _ => FetchState::Failed,
+        }
+    }
+    /// The bytes that are there, and how many there will be: 0 or less if the site didn't say.
+    pub fn progress(&self) -> (i64, i64) {
+        let (mut got, mut all) = (0, 0);
+        unsafe {
+            let _ = self.0.BytesReceived(&mut got);
+            let _ = self.0.TotalBytesToReceive(&mut all);
+        }
+        (got, all)
+    }
+    pub fn path(&self) -> std::path::PathBuf {
+        string(|p| unsafe { self.0.ResultFilePath(p) }).into()
+    }
+    pub fn url(&self) -> String {
+        string(|p| unsafe { self.0.Uri(p) })
+    }
+    pub fn can_resume(&self) -> bool {
+        unsafe { flag(|b| self.0.CanResume(b)) }
+    }
+    pub fn resume(&self) {
+        unsafe { let _ = self.0.Resume(); }
+    }
+    pub fn cancel(&self) {
+        unsafe { let _ = self.0.Cancel(); }
+    }
+}
+
 /// A download that hasn't begun yet. Dropping it without an answer cancels it.
-pub struct Save { args: ICoreWebView2DownloadStartingEventArgs, deferral: ICoreWebView2Deferral, shared: Rc<Shared>, finished: Rc<Cell<bool>>, answered: Cell<bool>, pub private: bool }
+pub struct Save { args: ICoreWebView2DownloadStartingEventArgs, operation: ICoreWebView2DownloadOperation, deferral: ICoreWebView2Deferral, shared: Rc<Shared>, finished: Rc<Cell<bool>>, answered: Cell<bool>, pub private: bool }
 impl Save {
     /// Where the engine would put it.
     pub fn path(&self) -> std::path::PathBuf {
@@ -181,6 +228,9 @@ impl Save {
     pub fn to(self, path: Option<&Path>) {
         let set = path.is_none_or(|p| unsafe { self.args.SetResultFilePath(&HSTRING::from(p)) }.is_ok());
         self.answered.set(set);
+        if set {
+            post(Ev::Fetched(Fetch(self.operation.clone()), self.private));
+        }
     }
 }
 impl Drop for Save {
@@ -732,6 +782,7 @@ pub fn attach(
             v4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let (operation, deferral) = (args.DownloadOperation()?, if shared.was_asked() { None } else { Some(args.GetDeferral()?) });
+                args.SetHandled(true)?; // Drakonyx shows it
                 shared.downloads.set(shared.downloads.get() + 1);
                 if shared.untouched_window() {
                     shared.fetched.set(true);
@@ -741,7 +792,9 @@ pub fn attach(
                 if let Some(deferral) = deferral {
                     shared.asking.borrow_mut().retain(|over| !over.get());
                     shared.asking.borrow_mut().push(finished.clone());
-                    post(Ev::Save(Save { deferral, args: args.clone(), shared: shared.clone(), finished: finished.clone(), answered: Cell::new(false), private }));
+                    post(Ev::Save(Save { operation: operation.clone(), deferral, args: args.clone(), shared: shared.clone(), finished: finished.clone(), answered: Cell::new(false), private }));
+                } else {
+                    post(Ev::Fetched(Fetch(operation.clone()), private));
                 }
                 let shared = shared.clone();
                 let mut token = 0i64;
@@ -752,6 +805,8 @@ pub fn attach(
                     }
                     if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && !finished.replace(true) {
                         shared.downloads.set(shared.downloads.get().saturating_sub(1));
+                    } else if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && finished.replace(false) {
+                        shared.downloads.set(shared.downloads.get() + 1); // the user tries again
                     }
                     Ok(())
                 })), &mut token)
@@ -1649,28 +1704,13 @@ impl Live {
             })));
         }
     }
-    /// Sizes the page, and keeps the engine's list of downloads inside it. Left to itself, that reaches past the right edge
-    /// by its shadow, and then opens on the next screen if the window is maximised.
-    pub fn place(&self, at: RECT, scale: f32) {
-        unsafe {
-            let _ = self.controller.SetBounds(at);
-            if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
-                let _ = v.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
-                let _ = v.SetDefaultDownloadDialogMargin(POINT { x: (20.0 * scale) as i32, y: 0 });
-            }
-        }
+    pub fn place(&self, at: RECT) {
+        unsafe { let _ = self.controller.SetBounds(at); }
     }
 
     /// Tells the page that it doesn't fill the screen any more, for when that wasn't its own doing.
     pub fn leave_fullscreen(&self) {
         run(&self.view, "if(document.fullscreenElement)document.exitFullscreen().catch(()=>{})");
-    }
-
-    /// Opens the engine's list of downloads over the page.
-    pub fn show_downloads(&self) {
-        if let Ok(v) = self.view.cast::<ICoreWebView2_9>() {
-            unsafe { let _ = v.OpenDefaultDownloadDialog(); }
-        }
     }
 
     pub fn playing_audio(&self) -> bool {

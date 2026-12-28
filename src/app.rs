@@ -1,6 +1,7 @@
 //! The window, the tabs and the rules for putting idle tabs to sleep.
 
 mod addons;
+mod downloads;
 mod extras;
 mod forgetting;
 mod page;
@@ -108,6 +109,7 @@ enum Reply {
     SaveTo(std::result::Result<Option<PathBuf>, ()>),
     /// Whether this downloads folder is there.
     Folder(bool, PathBuf),
+    Fetched(u64, downloads::Found),
 }
 
 impl Cmd {
@@ -289,6 +291,8 @@ pub enum Ev {
     /// About extensions.
     Plugins(News),
     Close,
+    /// A download goes on. Then: time to look at them, a click in their window, and the browser's own window was moved.
+    Fetched(web::Fetch, bool), Watch, Fly(u64, ui::FlyDo), PlaceFly,
 }
 
 enum Content {
@@ -455,6 +459,12 @@ struct App {
     find_for: u32,
     find_page: String,
     drop_down: HWND,
+    /// The downloads and their window, what is open of it, and until when.
+    fetches: Vec<downloads::Fetched>,
+    fetch_count: u64,
+    fly: HWND,
+    fly_open: downloads::Open,
+    fly_until: Instant,
     /// What each suggestion opens, and what the user had typed.
     suggested: Vec<String>,
     typed: String,
@@ -808,6 +818,10 @@ pub fn run() -> Result<()> {
             WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(instance), None)?;
         let corners = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(drop_down, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, 4);
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(downloads::proc), lpszClassName: w!("DrakonyxDownloads"), ..popup });
+        let fly = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DrakonyxDownloads"), PCWSTR::null(),
+            WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(instance), None)?;
+        let _ = DwmSetWindowAttribute(fly, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, 4);
 
         let dpi = GetDpiForWindow(hwnd);
         VIEW.set(Some(View {
@@ -849,6 +863,7 @@ pub fn run() -> Result<()> {
         let update = update::status(&dir);
         let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies.into_iter().filter(|c| !forget::takes(&state.forget_pending, c)).collect() };
         let mut app = App {
+            fetches: vec![], fetch_count: 0, fly, fly_open: downloads::Open::No, fly_until: Instant::now(),
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             by_key: false, env: None, env_pending: false, engine_tries: 0, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], held_back: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
@@ -1066,6 +1081,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             post(Ev::Settle);
         }
         WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
+        WM_TIMER if wp.0 == downloads::TIMER => post(Ev::Watch),
         WM_TIMER if wp.0 == plugins::TIMER => post(Ev::Plugins(News::Time)),
         // Without the button, its release went elsewhere.
         WM_MOUSEMOVE if CARRY.get().is_some() => if wp.0 & MK_LBUTTON != 0 { carry(hwnd, point()) } else { put_down(hwnd) },
@@ -1127,6 +1143,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 a.save();
                 a.save_tab_storage();
                 a.history.save(&a.dir);
+                a.finish_downloads();
             } });
         }
         WM_INITMENUPOPUP => menu_opens(hwnd, wp.0 as isize),
@@ -1213,6 +1230,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MBUTTONUP => post(Ev::MiddleClick(hit(point()))),
         WM_RBUTTONUP => post(Ev::RightClick(hit(point()), POINT { x: point().0, y: point().1 })),
         WM_MOVE => {
+            post(Ev::PlaceFly);
             post(Ev::Plugins(News::Close(0)));
             post(Ev::HideSuggestions);
         }
@@ -1409,6 +1427,10 @@ impl App {
             Ev::Cmd(c) => self.command(c),
             Ev::PageKey(id, c) => self.page_key(id, c),
             Ev::Save(s) => self.save_where(s),
+            Ev::Fetched(op, private) => self.fetched(op, private),
+            Ev::Watch => self.watch_downloads(),
+            Ev::Fly(n, what) => self.fly_click(n, what),
+            Ev::PlaceFly => self.show_fly(),
             Ev::Unanswered => {
                 let late = |t: &Tab| t.shared.offered_key.get().filter(|o| o.1.elapsed() + Duration::from_millis(50) >= web::UNANSWERED).map(|o| (t.id, o.0));
                 if let Some((id, c)) = self.tabs.iter().find_map(late) {
@@ -1831,7 +1853,10 @@ impl App {
             Ev::RightClick(h @ (Hit::Mark(_) | Hit::More | Hit::Marks), at) => self.mark_options(h, at),
             Ev::RightClick(Hit::Row(i) | Hit::Remove(i), at) => self.row_options(i, at),
             Ev::RightClick(h, at) => self.options(h, at),
-            Ev::Focused(id) => self.focused(id),
+            Ev::Focused(id) => {
+                if self.fly_open == downloads::Open::List { self.shut_fly() } // the user went on
+                self.focused(id)
+            }
             Ev::Login { id, login } => self.signed_in(id, login),
             Ev::Picture { title, png } => self.keep_picture(&title, png),
             Ev::Tell(text) => {
@@ -1854,6 +1879,7 @@ impl App {
             Ev::Layout => {
                 self.hide_suggestions();
                 self.layout();
+                self.show_fly();
             }
             Ev::Dpi(dpi, r) => {
                 VIEW.with_borrow_mut(|v| if let Some(v) = v { v.dpi = dpi; v.fonts = Fonts::new(dpi); });
@@ -1959,6 +1985,8 @@ impl App {
         self.gone = true;
         self.saves.clear();
         self.saving = None;
+        self.show_fly();
+        self.finish_downloads();
         if cleared {
             self.state.clear_pending = false;
             self.state.forget_pending.clear();
@@ -2055,11 +2083,7 @@ impl App {
             Cmd::Print => if let Some(Ok(v)) = live.map(|l| l.view.cast::<ICoreWebView2_16>()) {
                 unsafe { let _ = v.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER); }
             },
-            Cmd::Downloads => match live.map(|l| l.view.cast::<ICoreWebView2_9>()) {
-                Some(Ok(v)) => unsafe { let _ = v.OpenDefaultDownloadDialog(); },
-                // The download list belongs to a page, so a blank tab shows the folder.
-                _ => unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL); },
-            },
+            Cmd::Downloads => self.list_downloads(),
             // Any page will do: the window covers all of them.
             Cmd::TaskManager => if let Some(Ok(v)) = live.or_else(|| self.tabs.iter().find_map(Tab::live)).map(|l| l.view.cast::<ICoreWebView2_6>()) {
                 unsafe { let _ = v.OpenTaskManagerWindow(); }
@@ -2575,6 +2599,7 @@ impl App {
         while let Ok(reply) = self.replies.1.try_recv() {
             match reply {
                 Reply::SaveTo(chosen) => self.save_to(chosen),
+                Reply::Fetched(n, what) => self.found(n, what),
                 Reply::Folder(there, dir) => if self.state.download_dir.as_ref() == Some(&dir) {
                     self.no_folder = !there;
                     self.tabs.iter().filter_map(Tab::live).for_each(|l| l.download_to(Some(&*dir).filter(|_| there)));
@@ -2865,7 +2890,6 @@ impl App {
     /// Sizes the pages the user can see, and hides the others.
     fn place_all(&mut self) {
         let (active, partner, side) = (self.tabs[self.active].id, self.partner(), self.side_open);
-        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
         let whole = self.restore_to.is_some();
         let active = self.full.filter(|_| whole).unwrap_or(active);
         let Some((page, other, panel)) = VIEW.with_borrow(|v| v.as_ref().map(|v| (v.page_rect(), v.partner_rect(), v.side_page_rect()))) else { return };
@@ -2874,7 +2898,7 @@ impl App {
                 else if whole { None } else if Some(t.id) == partner { Some(other) } else if Some(t.id) == side { Some(panel) } else { None };
             let Content::Live(l) = &t.content else { continue };
             if let Some(r) = at {
-                l.place(r, scale);
+                l.place(r);
                 t.asleep = false;
                 // From now on, the page may change what it stores.
                 if t.shared.ready.get() && self.gathering.is_none() {
@@ -3970,7 +3994,7 @@ mod tests {
 
     #[test]
     fn timers_have_their_own_numbers() {
-        let mut all = [1, dust::TIMER, PARTING, GATHER, forgetting::TIMER, plugins::TIMER, CARRY_TIMER, SETTLE, MENU_TIMER];
+        let mut all = [1, dust::TIMER, PARTING, GATHER, forgetting::TIMER, plugins::TIMER, downloads::TIMER, CARRY_TIMER, SETTLE, MENU_TIMER];
         all.sort();
         assert!(all.windows(2).all(|t| t[0] != t[1]), "{all:?}");
     }

@@ -101,6 +101,7 @@ pub const GROUP_COLORS: &[(&str, u32)] = &[("Orange", 0xff9152), ("Red", 0xf4606
 const PRIVATE: u32 = 0xa98bff;
 const GOOD: u32 = 0x4cc38a;
 const BAD: u32 = 0xff5c5c;
+const WARN: u32 = 0xf5b03e;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit { SearchBox, Engine, PopUps, Section(usize), None, Tab(usize), Close(usize), Plus, Back, Forward, Reload, Field, Star, Vpn, Shield, Menu, Row(usize), Remove(usize),
@@ -440,6 +441,36 @@ pub struct DropDown {
     pub selected: Option<usize>,
 }
 
+/// The window with the downloads, above the page.
+#[derive(Default, PartialEq)]
+pub struct Fly {
+    pub rows: Vec<FlyRow>,
+    /// The user opened it, so it says so if there is nothing, and leads to the folder.
+    pub list: bool,
+    pub hover: Option<(usize, FlyDo)>,
+}
+#[derive(PartialEq)]
+pub struct FlyRow {
+    /// Which download it is.
+    pub n: u64,
+    pub name: String,
+    pub status: String,
+    pub tone: Tone,
+    /// How much of it is there, in percent.
+    pub part: Option<i32>,
+    /// Its buttons have words, as they are the answer to a question.
+    pub asks: bool,
+    pub buttons: Vec<FlyDo>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tone { Plain, Warn, Bad, Link }
+/// `All` opens the folder, and `Shut` closes the window: both are in the line under the rows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FlyDo { Open, Keep, Remove, Folder, Again, All, Shut }
+
+const FLY: i32 = 348;
+const FLY_ROW: i32 = 52;
+const FLY_FOOT: i32 = 38;
 const ROW: i32 = 36;
 const SIDE_ROW: i32 = 44;
 /// The settings: a row, and the list of sections with the gap after it.
@@ -1642,6 +1673,102 @@ impl View {
         });
     }
 
+    /// Where the downloads are shown: at the top right of the page.
+    pub fn fly_rect(&self, f: &Fly) -> RECT {
+        let page = self.page_rect();
+        let w = self.s(FLY).min(page.right - page.left - self.s(16)).max(self.s(200));
+        let h = f.rows.len().max(f.list as usize) as i32 * self.s(FLY_ROW) + self.s(12) + if f.list { self.s(FLY_FOOT) } else { 0 };
+        rect((page.right - self.s(20) - w).max(page.left), page.top + self.s(8), w, h)
+    }
+
+    fn fly_row(&self, f: &Fly, i: usize) -> RECT {
+        let r = self.fly_rect(f);
+        rect(self.s(6), self.s(6) + i as i32 * self.s(FLY_ROW), r.right - r.left - self.s(12), self.s(FLY_ROW))
+    }
+
+    fn fly_buttons(&self, f: &Fly, i: usize) -> Vec<(FlyDo, RECT)> {
+        let (r, asks) = (self.fly_row(f, i), f.rows[i].asks);
+        let mut right = r.right - self.s(6);
+        let mut found: Vec<_> = f.rows[i].buttons.iter().rev().map(|&b| {
+            let w = self.s(if asks { if b == FlyDo::Keep { 54 } else { 70 } } else { 30 });
+            right -= w + self.s(if asks { 6 } else { 2 });
+            (b, rect(right + self.s(if asks { 6 } else { 2 }), r.top + (r.bottom - r.top - self.s(30)) / 2, w, self.s(30)))
+        }).collect();
+        found.reverse();
+        found
+    }
+
+    fn fly_foot(&self, f: &Fly) -> [(FlyDo, RECT); 2] {
+        let r = self.fly_rect(f);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let y = h - self.s(FLY_FOOT) - self.s(2);
+        [(FlyDo::Shut, rect(w - self.s(42), y + self.s(4), self.s(30), self.s(30))), (FlyDo::All, rect(self.s(6), y + self.s(4), w - self.s(54), self.s(30)))]
+    }
+
+    pub fn fly_hit(&self, f: &Fly, x: i32, y: i32) -> Option<(usize, FlyDo)> {
+        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        if let Some((d, _)) = self.fly_foot(f).iter().find(|(_, r)| f.list && inside(r)) {
+            return Some((0, *d));
+        }
+        let i = (0..f.rows.len()).find(|&i| inside(&self.fly_row(f, i)))?;
+        let button = self.fly_buttons(f, i).into_iter().find(|(_, r)| inside(r)).map(|b| b.0);
+        button.or((f.rows[i].tone == Tone::Link).then_some(FlyDo::Open)).map(|d| (i, d))
+    }
+
+    pub fn paint_fly(&self, target: HDC, f: &Fly) {
+        let r = self.fly_rect(f);
+        buffered(target, rect(0, 0, r.right - r.left, r.bottom - r.top), |c, all| {
+            c.fill(all, surface());
+            for (i, row) in f.rows.iter().enumerate() {
+                let at = self.fly_row(f, i);
+                if f.hover == Some((i, FlyDo::Open)) {
+                    c.round(at, self.s(8), hover());
+                }
+                let color = match row.tone { Tone::Plain => dim(), Tone::Warn => WARN, Tone::Bad => BAD, Tone::Link => accent() };
+                let glyph = match row.tone { Tone::Plain => "\u{E896}", Tone::Warn => "\u{E7BA}", Tone::Bad => "\u{E783}", Tone::Link => "\u{E8A5}" };
+                c.text(glyph, rect(at.left + self.s(8), at.top, self.s(24), at.bottom - at.top), self.fonts.icon, color, DT_CENTER);
+                let buttons = self.fly_buttons(f, i);
+                let (left, right) = (at.left + self.s(40), buttons.first().map_or(at.right, |b| b.1.left) - self.s(8));
+                c.text(&row.name, RECT { left, right, top: at.top + self.s(7), bottom: at.top + self.s(27) }, self.fonts.field, text(), DT_PATH_ELLIPSIS);
+                c.text(&row.status, RECT { left, right, top: at.top + self.s(26), bottom: at.top + self.s(44) }, self.fonts.text, color, DT_END_ELLIPSIS);
+                if let Some(part) = row.part {
+                    let bar = rect(left, at.bottom - self.s(6), right - left, self.s(3));
+                    c.fill(bar, hover());
+                    c.fill(RECT { right: bar.left + (bar.right - bar.left) * part / 100, ..bar }, accent());
+                }
+                for (b, r) in buttons {
+                    let lit = f.hover == Some((i, b));
+                    if row.asks {
+                        c.round(r, self.s(8), if lit { mix(hover(), text(), 20) } else { hover() });
+                        c.text(if b == FlyDo::Keep { "Keep" } else { "Remove" }, r, self.fonts.text, text(), DT_CENTER);
+                        continue;
+                    }
+                    if lit {
+                        c.round(r, self.s(8), hover());
+                    }
+                    c.text(match b { FlyDo::Folder => "\u{E838}", FlyDo::Again => "\u{E72C}", _ => "\u{E711}" }, r, self.fonts.small, if lit { text() } else { dim() }, DT_CENTER);
+                }
+            }
+            if f.list {
+                if f.rows.is_empty() {
+                    c.text("No downloads since Drakonyx started", rect(0, self.s(6), all.right, self.s(FLY_ROW)), self.fonts.text, dim(), DT_CENTER);
+                }
+                for (b, r) in self.fly_foot(f) {
+                    let lit = f.hover == Some((0, b));
+                    if lit {
+                        c.round(r, self.s(8), hover());
+                    }
+                    let color = if lit { text() } else { dim() };
+                    if b == FlyDo::All {
+                        c.text("Open downloads folder", RECT { left: r.left + self.s(10), ..r }, self.fonts.text, color, DT_END_ELLIPSIS);
+                    } else {
+                        c.text("\u{E711}", r, self.fonts.small, color, DT_CENTER);
+                    }
+                }
+            }
+        });
+    }
+
     fn paint_panel(&self, c: &Canvas, p: &Panel) {
         let (l, row) = (self.list_rect(), self.row());
         let y = |i: usize| l.top + i as i32 * row - p.scroll;
@@ -2414,7 +2541,10 @@ mod tests {
         if let Some(l) = v.logo_rect() {
             crate::dust::hold(l, v.logo.unwrap().1, 3.2);
         }
-        let (width, height) = (v.width, v.height);
+        drawn(v.width, v.height, under, |dc| v.paint(dc))
+    }
+
+    fn drawn(width: i32, height: i32, under: u32, draw: impl FnOnce(HDC)) -> Vec<u32> {
         unsafe {
             let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
             let (dc, mut bits) = (CreateCompatibleDC(None), ptr::null_mut());
@@ -2422,7 +2552,7 @@ mod tests {
             let old = SelectObject(dc, bmp.into());
             let px = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
             px.fill(under);
-            v.paint(dc);
+            draw(dc);
             let _ = GdiFlush();
             let out = px.iter().map(|c| c & 0xff_ffff).collect();
             SelectObject(dc, old);
@@ -2433,13 +2563,66 @@ mod tests {
     }
 
     fn picture(v: &View, name: &str) {
+        keep(v.width, v.height, name, pixels(v, 0x808080));
+    }
+
+    fn keep(width: i32, height: i32, name: &str, pixels: Vec<u32>) {
         let dir = std::path::PathBuf::from(std::env::var_os("EMBER_PICTURES").unwrap());
-        let mut out = format!("P6 {} {} 255\n", v.width, v.height).into_bytes();
-        out.extend(pixels(v, 0x808080).iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        let mut out = format!("P6 {width} {height} 255\n").into_bytes();
+        out.extend(pixels.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
         std::fs::write(dir.join(format!("{name}.ppm")), out).unwrap();
     }
 
     /// Pictures of the toolbar with extensions, in several sizes and themes.
+    fn downloads(list: bool) -> Fly {
+        let row = |name: &str, status: &str, tone, part, buttons: &[FlyDo]| FlyRow { n: 1, name: name.into(), status: status.into(), tone, part, asks: buttons.contains(&FlyDo::Keep), buttons: buttons.to_vec() };
+        let mut rows = vec![row("DrakonyxZipSetup.exe", "Unverified download", Tone::Warn, None, &[FlyDo::Keep, FlyDo::Remove])];
+        if list {
+            rows.push(row("holiday pictures.zip", "45% of 12.0 MB", Tone::Plain, Some(45), &[FlyDo::Remove]));
+            rows.push(row("DrakonyxPlayerSetup.msi", "Open file", Tone::Link, None, &[FlyDo::Folder, FlyDo::Remove]));
+            rows.push(row("a-very-long-name-of…nd.final.pdf", "Couldn't download", Tone::Bad, None, &[FlyDo::Again, FlyDo::Remove]));
+            rows.push(row("bad.exe", "Blocked: virus found", Tone::Bad, None, &[FlyDo::Remove]));
+        }
+        Fly { rows, list, hover: list.then_some((2, FlyDo::Open)) }
+    }
+
+    #[test]
+    fn download_buttons_are_where_they_are_drawn() {
+        let v = view(&[]);
+        for list in [false, true] {
+            let f = downloads(list);
+            for i in 0..f.rows.len() {
+                let (row, buttons) = (v.fly_row(&f, i), v.fly_buttons(&f, i));
+                assert!(buttons.windows(2).all(|b| b[0].1.right <= b[1].1.left));
+                for (b, r) in buttons {
+                    assert!(r.left > row.left + 150 && r.right <= row.right);
+                    assert_eq!(v.fly_hit(&f, (r.left + r.right) / 2, (r.top + r.bottom) / 2), Some((i, b)));
+                }
+                assert_eq!(v.fly_hit(&f, row.left + 60, row.top + 20), (f.rows[i].tone == Tone::Link).then_some((i, FlyDo::Open)));
+            }
+            let (r, page) = (v.fly_rect(&f), v.page_rect());
+            assert!(r.right < page.right && r.top >= page.top && r.left >= page.left);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn look_at_downloads() {
+        let _theme = theme_lock();
+        for (dpi, theme) in [(96, 0), (144, 3), (192, 8)] {
+            set_theme(theme, None);
+            let mut v = view(&[]);
+            (v.dpi, v.fonts, v.width) = (dpi, Fonts::new(dpi), 1000 * dpi as i32 / 96);
+            for list in [false, true] {
+                let f = downloads(list);
+                let r = v.fly_rect(&f);
+                let (w, h) = (r.right - r.left, r.bottom - r.top);
+                keep(w, h, &format!("downloads-{dpi}-{list}"), drawn(w, h, 0, |dc| v.paint_fly(dc, &f)));
+            }
+        }
+        set_theme(0, None);
+    }
+
     #[test]
     #[ignore]
     fn look_at_extensions() {
