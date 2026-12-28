@@ -173,7 +173,7 @@ fn rows(s: &State, is_default: bool, vpn: &str, update: &Update) -> Vec<(String,
         Some(d) => format!("Files go to {} unless you choose another place.", d.display()),
         None => "Files go to the Downloads folder of Windows unless you choose another place.".into(),
     }, button("Change…"), Item::Do(Cmd::DownloadFolder));
-    add(DOWNLOADS, "\u{E838}", "Your downloads", "Opens the downloads folder. On a page, Ctrl+J shows the latest downloads.", button("Open"), Item::Do(Cmd::OpenDownloads));
+    add(DOWNLOADS, "\u{E838}", "Your downloads", "Opens the downloads folder. Ctrl+J shows those since Drakonyx started.", button("Open"), Item::Do(Cmd::OpenDownloads));
 
     let (told, does) = match update {
         Update::NotSetUp => ("Updates aren't set up in this version yet.".into(), ("Check", Cmd::CheckUpdate)),

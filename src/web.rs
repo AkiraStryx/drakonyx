@@ -49,6 +49,8 @@ pub struct Shared {
     menu: Cell<Option<Instant>>,
     /// Set to true if the download it belongs to is over: those that may still wait for the user.
     pub asking: RefCell<Vec<Rc<Cell<bool>>>>,
+    /// The downloads of this page, and whether each has ended.
+    fetches: RefCell<Vec<(ICoreWebView2DownloadOperation, Rc<Cell<bool>>)>>,
     /// A page opened this window, so that page can send it elsewhere.
     opened: Cell<bool>,
     /// A shortcut that the page may use first, and since when it hasn't told whether it did.
@@ -168,11 +170,31 @@ impl Drop for PopUp {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum FetchState { Going, Done, Cancelled, Failed, Blocked { virus: bool } }
+pub enum FetchState { Going, Paused, Done, Cancelled, Failed, Blocked { virus: bool } }
 
-/// A download, as the engine has it.
-pub struct Fetch(ICoreWebView2DownloadOperation);
+fn broke(op: &ICoreWebView2DownloadOperation) -> bool {
+    let mut why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+    unsafe { op.InterruptReason(&mut why) }.is_ok() && why != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE
+}
+
+#[derive(Clone)]
+/// A download, as the engine has it, and whether its page still counts it as running.
+pub struct Fetch(ICoreWebView2DownloadOperation, Rc<Shared>, Rc<Cell<bool>>);
 impl Fetch {
+    fn new(op: &ICoreWebView2DownloadOperation, shared: &Rc<Shared>, finished: &Rc<Cell<bool>>) -> Self {
+        shared.fetches.borrow_mut().push((op.clone(), finished.clone()));
+        Fetch(op.clone(), shared.clone(), finished.clone())
+    }
+    pub fn is(&self, other: &Fetch) -> bool {
+        self.0 == other.0
+    }
+    pub fn same_page(&self, other: &Fetch) -> bool {
+        Rc::ptr_eq(&self.1, &other.1)
+    }
+    /// Whether its connection has broken. It stays so when it goes on.
+    pub fn broke(&self) -> bool {
+        broke(&self.0)
+    }
     pub fn state(&self) -> FetchState {
         let (mut state, mut why) = (COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE);
         unsafe {
@@ -182,6 +204,7 @@ impl Fetch {
         match (state, why) {
             (COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, _) => FetchState::Done,
             (COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, _) => FetchState::Going,
+            (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) => FetchState::Paused,
             (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN) => FetchState::Cancelled,
             (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS) => FetchState::Blocked { virus: true },
             (_, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED) => FetchState::Blocked { virus: false },
@@ -206,11 +229,31 @@ impl Fetch {
     pub fn can_resume(&self) -> bool {
         unsafe { flag(|b| self.0.CanResume(b)) }
     }
-    pub fn resume(&self) {
-        unsafe { let _ = self.0.Resume(); }
+    pub fn pause(&self) {
+        unsafe { let _ = self.0.Pause(); }
+    }
+    /// Whether the engine took it: not if its page is gone.
+    pub fn resume(&self) -> bool {
+        let taken = unsafe { self.0.Resume() }.is_ok();
+        // One that had failed counts again.
+        if taken && self.2.replace(false) {
+            self.1.downloads.set(self.1.downloads.get() + 1);
+        }
+        let known = self.1.fetches.borrow().iter().any(|f| f.0 == self.0);
+        if taken && !known {
+            self.1.fetches.borrow_mut().push((self.0.clone(), self.2.clone()));
+        }
+        taken
     }
     pub fn cancel(&self) {
         unsafe { let _ = self.0.Cancel(); }
+        self.settle();
+    }
+    /// It ended, so its page isn't needed for it. For the engine one that was paused had stopped already, and it may not say so again.
+    pub fn settle(&self) {
+        if !self.2.replace(true) {
+            self.1.downloads.set(self.1.downloads.get().saturating_sub(1));
+        }
     }
 }
 
@@ -229,7 +272,7 @@ impl Save {
         let set = path.is_none_or(|p| unsafe { self.args.SetResultFilePath(&HSTRING::from(p)) }.is_ok());
         self.answered.set(set);
         if set {
-            post(Ev::Fetched(Fetch(self.operation.clone()), self.private));
+            post(Ev::Fetched(Fetch::new(&self.operation, &self.shared, &self.finished), self.private));
         }
     }
 }
@@ -781,28 +824,38 @@ pub fn attach(
             let shared = shared.clone();
             v4.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let (operation, deferral) = (args.DownloadOperation()?, if shared.was_asked() { None } else { Some(args.GetDeferral()?) });
+                let operation = args.DownloadOperation()?;
                 args.SetHandled(true)?; // Drakonyx shows it
+                let before = shared.goes_on(&operation);
+                let deferral = if before.is_some() || shared.was_asked() { None } else { Some(args.GetDeferral()?) };
                 shared.downloads.set(shared.downloads.get() + 1);
                 if shared.untouched_window() {
                     shared.fetched.set(true);
                     post(Ev::Fetching { id, empty: false });
                 }
                 let finished = Rc::new(Cell::new(false));
+                shared.asking.borrow_mut().retain(|over| !over.get());
+                shared.asking.borrow_mut().push(finished.clone());
                 if let Some(deferral) = deferral {
-                    shared.asking.borrow_mut().retain(|over| !over.get());
-                    shared.asking.borrow_mut().push(finished.clone());
                     post(Ev::Save(Save { operation: operation.clone(), deferral, args: args.clone(), shared: shared.clone(), finished: finished.clone(), answered: Cell::new(false), private }));
+                } else if let Some(before) = before {
+                    let _ = args.SetResultFilePath(&HSTRING::from(before.path().as_path()));
+                    post(Ev::GoesOn(before, Fetch::new(&operation, &shared, &finished)));
                 } else {
-                    post(Ev::Fetched(Fetch(operation.clone()), private));
+                    post(Ev::Fetched(Fetch::new(&operation, &shared, &finished), private));
                 }
-                let shared = shared.clone();
+                let shared = Rc::downgrade(&shared); // which has the operation itself
                 let mut token = 0i64;
                 operation.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |op, _| {
-                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    let (mut state, mut why) = (COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE);
                     if let Some(op) = op {
                         op.State(&mut state)?;
+                        op.InterruptReason(&mut why)?;
                     }
+                    if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && why == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                        return Ok(()); // it still needs its page
+                    }
+                    let Some(shared) = shared.upgrade() else { return Ok(()) };
                     if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && !finished.replace(true) {
                         shared.downloads.set(shared.downloads.get().saturating_sub(1));
                     } else if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS && finished.replace(false) {
@@ -1094,6 +1147,35 @@ impl Shared {
     fn was_asked(&self) -> bool {
         // The click that opens the menu may be told just after it.
         self.menu.take().is_some_and(|m| m.elapsed().as_secs() < 300 && self.acted.get().is_none_or(|a| a < m + Duration::from_millis(400)))
+    }
+
+    /// After its connection broke, the engine goes on with a download as if it were another one, and never says that the first has ended.
+    /// Gives the first, which counts as ended now.
+    fn goes_on(self: &Rc<Self>, op: &ICoreWebView2DownloadOperation) -> Option<Fetch> {
+        let url = |op: &ICoreWebView2DownloadOperation| string(|p| unsafe { op.Uri(p) });
+        self.fetches.borrow_mut().retain(|f| !f.1.get());
+        if !broke(op) {
+            return None; // a new one
+        }
+        let first = {
+            let all = self.fetches.borrow();
+            // The same address may be downloaded twice. Both objects of one download know the same number of bytes.
+            let bytes = |op: &ICoreWebView2DownloadOperation| {
+                let mut n = 0;
+                unsafe { let _ = op.BytesReceived(&mut n); }
+                n
+            };
+            let whole = |op: &ICoreWebView2DownloadOperation| {
+                let mut n = 0;
+                unsafe { let _ = op.TotalBytesToReceive(&mut n); }
+                n > 0 && bytes(op) >= n
+            };
+            let same: Vec<_> = all.iter().filter(|f| f.0 != *op && broke(&f.0) && !whole(&f.0) && url(&f.0) == url(op)).collect();
+            let (op, finished) = same.iter().find(|f| bytes(&f.0) == bytes(op)).or(if same.len() == 1 { same.first() } else { None })?;
+            Fetch(op.clone(), self.clone(), finished.clone())
+        };
+        first.settle();
+        Some(first)
     }
 
     fn acted_within(&self, seconds: u64) -> bool {

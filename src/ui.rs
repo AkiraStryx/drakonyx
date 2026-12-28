@@ -448,6 +448,8 @@ pub struct Fly {
     /// The user opened it, so it says so if there is nothing, and leads to the folder.
     pub list: bool,
     pub hover: Option<(usize, FlyDo)>,
+    /// What the keyboard is at: which download, or 0 for the line under the rows, and what Enter does.
+    pub chosen: Option<(u64, FlyDo)>,
 }
 #[derive(PartialEq)]
 pub struct FlyRow {
@@ -466,7 +468,58 @@ pub struct FlyRow {
 pub enum Tone { Plain, Warn, Bad, Link }
 /// `All` opens the folder, and `Shut` closes the window: both are in the line under the rows.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum FlyDo { Open, Keep, Remove, Folder, Again, All, Shut }
+pub enum FlyDo { Open, Keep, Remove, Folder, Again, Pause, Resume, All, Shut }
+impl FlyDo {
+    /// As a screen reader says it.
+    pub fn word(self) -> &'static str {
+        match self {
+            FlyDo::Open => "Open file",
+            FlyDo::Keep => "Keep",
+            FlyDo::Remove => "Remove",
+            FlyDo::Folder => "Show in folder",
+            FlyDo::Again => "Try again",
+            FlyDo::Pause => "Pause",
+            FlyDo::Resume => "Continue",
+            FlyDo::All => "Open downloads folder",
+            FlyDo::Shut => "Close",
+        }
+    }
+}
+impl Fly {
+    /// All that can be pressed, line by line.
+    fn lines(&self) -> Vec<(u64, Vec<FlyDo>)> {
+        let mut lines: Vec<_> = self.rows.iter().map(|r| (r.n, (r.tone == Tone::Link).then_some(FlyDo::Open).into_iter().chain(r.buttons.iter().copied()).collect())).collect();
+        if self.list {
+            lines.push((0, vec![FlyDo::All, FlyDo::Shut]));
+        }
+        lines.retain(|l: &(u64, Vec<FlyDo>)| !l.1.is_empty());
+        lines
+    }
+    /// Where the keyboard goes: to the next thing, or with `line` to the next line.
+    pub fn step(&mut self, back: bool, line: bool) {
+        let lines = self.lines();
+        let next = |i: Option<usize>, all: usize| match i {
+            Some(i) => (i + if back { all - 1 } else { 1 }) % all,
+            None => if back { all - 1 } else { 0 },
+        };
+        if lines.is_empty() {
+            self.chosen = None;
+        } else if line {
+            let (n, does) = &lines[next(self.chosen.and_then(|c| lines.iter().position(|l| l.0 == c.0)), lines.len())];
+            self.chosen = Some((*n, self.chosen.map(|c| c.1).filter(|d| does.contains(d)).unwrap_or(does[0])));
+        } else {
+            let all: Vec<_> = lines.iter().flat_map(|(n, does)| does.iter().map(|d| (*n, *d))).collect();
+            self.chosen = Some(all[next(self.chosen.and_then(|c| all.iter().position(|a| *a == c)), all.len())]);
+        }
+    }
+    /// After the rows changed. What isn't there any more is not replaced by something else, so Enter can't do what wasn't meant.
+    pub fn keep_chosen(&mut self) {
+        let Some((n, was)) = self.chosen else { return };
+        let there = |d| self.lines().iter().any(|l| l.0 == n && l.1.contains(&d));
+        let other = match was { FlyDo::Pause => FlyDo::Resume, FlyDo::Resume => FlyDo::Pause, d => d };
+        self.chosen = [was, other].into_iter().find(|d| there(*d)).map(|d| (n, d));
+    }
+}
 
 const FLY: i32 = 348;
 const FLY_ROW: i32 = 52;
@@ -1715,6 +1768,12 @@ impl View {
         button.or((f.rows[i].tone == Tone::Link).then_some(FlyDo::Open)).map(|d| (i, d))
     }
 
+    /// Around what the keyboard is at. What it surrounds is drawn over it.
+    fn fly_ring(&self, c: &Canvas, r: RECT) {
+        c.round(RECT { left: r.left - self.s(2), top: r.top - self.s(2), right: r.right + self.s(2), bottom: r.bottom + self.s(2) }, self.s(10), accent());
+        c.round(r, self.s(8), surface());
+    }
+
     pub fn paint_fly(&self, target: HDC, f: &Fly) {
         let r = self.fly_rect(f);
         buffered(target, rect(0, 0, r.right - r.left, r.bottom - r.top), |c, all| {
@@ -1723,6 +1782,9 @@ impl View {
                 let at = self.fly_row(f, i);
                 if f.hover == Some((i, FlyDo::Open)) {
                     c.round(at, self.s(8), hover());
+                }
+                if f.chosen == Some((row.n, FlyDo::Open)) {
+                    self.fly_ring(c, at);
                 }
                 let color = match row.tone { Tone::Plain => dim(), Tone::Warn => WARN, Tone::Bad => BAD, Tone::Link => accent() };
                 let glyph = match row.tone { Tone::Plain => "\u{E896}", Tone::Warn => "\u{E7BA}", Tone::Bad => "\u{E783}", Tone::Link => "\u{E8A5}" };
@@ -1738,6 +1800,9 @@ impl View {
                 }
                 for (b, r) in buttons {
                     let lit = f.hover == Some((i, b));
+                    if f.chosen == Some((row.n, b)) {
+                        self.fly_ring(c, r);
+                    }
                     if row.asks {
                         c.round(r, self.s(8), if lit { mix(hover(), text(), 20) } else { hover() });
                         c.text(if b == FlyDo::Keep { "Keep" } else { "Remove" }, r, self.fonts.text, text(), DT_CENTER);
@@ -1746,7 +1811,7 @@ impl View {
                     if lit {
                         c.round(r, self.s(8), hover());
                     }
-                    c.text(match b { FlyDo::Folder => "\u{E838}", FlyDo::Again => "\u{E72C}", _ => "\u{E711}" }, r, self.fonts.small, if lit { text() } else { dim() }, DT_CENTER);
+                    c.text(match b { FlyDo::Folder => "\u{E838}", FlyDo::Again => "\u{E72C}", FlyDo::Pause => "\u{E769}", FlyDo::Resume => "\u{E768}", _ => "\u{E711}" }, r, self.fonts.small, if lit { text() } else { dim() }, DT_CENTER);
                 }
             }
             if f.list {
@@ -1755,6 +1820,9 @@ impl View {
                 }
                 for (b, r) in self.fly_foot(f) {
                     let lit = f.hover == Some((0, b));
+                    if f.chosen == Some((0, b)) {
+                        self.fly_ring(c, r);
+                    }
                     if lit {
                         c.round(r, self.s(8), hover());
                     }
@@ -2575,15 +2643,49 @@ mod tests {
 
     /// Pictures of the toolbar with extensions, in several sizes and themes.
     fn downloads(list: bool) -> Fly {
-        let row = |name: &str, status: &str, tone, part, buttons: &[FlyDo]| FlyRow { n: 1, name: name.into(), status: status.into(), tone, part, asks: buttons.contains(&FlyDo::Keep), buttons: buttons.to_vec() };
+        let count = std::cell::Cell::new(0);
+        let row = |name: &str, status: &str, tone, part, buttons: &[FlyDo]| FlyRow { n: { count.set(count.get() + 1); count.get() }, name: name.into(), status: status.into(), tone, part, asks: buttons.contains(&FlyDo::Keep), buttons: buttons.to_vec() };
         let mut rows = vec![row("DrakonyxZipSetup.exe", "Unverified download", Tone::Warn, None, &[FlyDo::Keep, FlyDo::Remove])];
         if list {
-            rows.push(row("holiday pictures.zip", "45% of 12.0 MB", Tone::Plain, Some(45), &[FlyDo::Remove]));
+            rows.push(row("holiday pictures.zip", "45% of 12.0 MB", Tone::Plain, Some(45), &[FlyDo::Pause, FlyDo::Remove]));
+            rows.push(row("a big game.iso", "Paused, 45% of 12.0 GB", Tone::Plain, Some(45), &[FlyDo::Resume, FlyDo::Remove]));
             rows.push(row("DrakonyxPlayerSetup.msi", "Open file", Tone::Link, None, &[FlyDo::Folder, FlyDo::Remove]));
             rows.push(row("a-very-long-name-of…nd.final.pdf", "Couldn't download", Tone::Bad, None, &[FlyDo::Again, FlyDo::Remove]));
             rows.push(row("bad.exe", "Blocked: virus found", Tone::Bad, None, &[FlyDo::Remove]));
         }
-        Fly { rows, list, hover: list.then_some((2, FlyDo::Open)) }
+        Fly { rows, list, hover: list.then_some((3, FlyDo::Open)), chosen: Some(if list { (2, FlyDo::Pause) } else { (1, FlyDo::Keep) }) }
+    }
+
+    #[test]
+    fn keys_reach_all_of_the_downloads() {
+        let mut f = downloads(true);
+        f.chosen = None;
+        let all: Vec<_> = f.lines().into_iter().flat_map(|(n, d)| d.into_iter().map(move |d| (n, d))).collect();
+        assert_eq!((all[0], *all.last().unwrap()), ((1, FlyDo::Keep), (0, FlyDo::Shut)));
+        for want in all.iter().chain(&all[..1]) {
+            f.step(false, false);
+            assert_eq!(f.chosen, Some(*want));
+        }
+        f.step(true, false);
+        assert_eq!(f.chosen, Some((0, FlyDo::Shut)));
+        // Line by line, on the same button where there is one.
+        f.chosen = Some((1, FlyDo::Remove));
+        f.step(false, true);
+        assert_eq!(f.chosen, Some((2, FlyDo::Remove)));
+        f.step(true, true);
+        f.step(true, true);
+        assert_eq!(f.chosen, Some((0, FlyDo::All)));
+        // Pause turns into Continue. Anything else that goes leaves nothing chosen.
+        f.chosen = Some((2, FlyDo::Pause));
+        f.rows[1].buttons = vec![FlyDo::Resume, FlyDo::Remove];
+        f.keep_chosen();
+        assert_eq!(f.chosen, Some((2, FlyDo::Resume)));
+        f.rows[1].buttons = vec![FlyDo::Keep, FlyDo::Remove];
+        f.keep_chosen();
+        assert_eq!(f.chosen, None);
+        let mut none = Fly::default();
+        none.step(false, true);
+        assert_eq!(none.chosen, None);
     }
 
     #[test]

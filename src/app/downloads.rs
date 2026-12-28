@@ -13,6 +13,8 @@ pub(super) const TIMER: usize = 91;
 const NOTE: Duration = Duration::from_secs(7);
 /// The engine's own checks come first: only what it still holds after this long is called unverified.
 const HELD: Duration = Duration::from_secs(4);
+/// So long without a byte after its connection broke, and the engine has forgotten it. Trying to connect takes less.
+const LOST: Duration = Duration::from_secs(40);
 /// How long SmartScreen has to clear a file before it is deleted.
 const DOUBT: Duration = Duration::from_secs(20);
 const KEPT_ROWS: usize = 50;
@@ -20,6 +22,7 @@ const KEPT_ROWS: usize = 50;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
     Going,
+    Paused,
     Unverified,
     /// Held, and SmartScreen didn't clear it, or couldn't be asked. It goes soon unless that changes.
     Danger,
@@ -43,6 +46,14 @@ pub(super) struct Fetched {
     still: Instant,
     /// Whether it is being looked up if the whole file is there.
     looking: bool,
+    /// Goes on once no other download of its page does.
+    waits: bool,
+    /// Its connection broke, and the engine goes on with it as if it were another one.
+    went_on: bool,
+    /// The engine may have forgotten it, as it went on with another one.
+    doubt: bool,
+    /// It has.
+    lost: bool,
     /// Where it is while the engine lets go of it.
     aside: Option<PathBuf>,
     /// Still to be shown without being asked for.
@@ -56,6 +67,8 @@ pub(super) enum Open { No, Note, List }
 pub(super) enum Found {
     /// Whether the whole file is there, and whether SmartScreen has cleared it.
     Held { there: bool, cleared: bool },
+    /// Whether a forgotten download turned out to be finished.
+    Left(bool),
     Aside(Option<PathBuf>),
     Kept(std::result::Result<PathBuf, Not>),
 }
@@ -67,12 +80,31 @@ impl App {
     pub(super) fn fetched(&mut self, op: Fetch, private: bool) {
         let (path, url) = (op.path(), if private { String::new() } else { op.url() });
         self.fetch_count += 1;
-        self.fetches.push(Fetched { n: self.fetch_count, op, path, url, private, state: State::Going, got: 0, all: 0, still: Instant::now(), looking: false, aside: None, news: true });
+        self.fetches.push(Fetched { n: self.fetch_count, op, path, url, private, state: State::Going, got: 0, all: 0, still: Instant::now(), looking: false, waits: false, went_on: false, doubt: false, lost: false, aside: None, news: true });
         while self.fetches.len() > KEPT_ROWS {
             let Some(i) = self.fetches.iter().position(|f| !f.active()) else { break };
             self.fetches.remove(i);
         }
         self.note_downloads();
+    }
+
+    /// The engine goes on with a download under another name. It stays the same one here.
+    pub(super) fn goes_on(&mut self, before: Fetch, op: Fetch) {
+        match self.fetches.iter_mut().find(|f| f.op.is(&before)) {
+            Some(f) => {
+                (f.path, f.op, f.still, f.looking, f.went_on, f.doubt) = (op.path(), op, Instant::now(), false, true, false);
+                if !matches!(f.state, State::Going | State::Paused) {
+                    f.state = State::Going;
+                }
+                let op = f.op.clone();
+                // Another whose connection broke as well may be forgotten now. Its next byte shows that it isn't.
+                for f in self.fetches.iter_mut().filter(|f| f.state == State::Going && !f.op.is(&op) && f.op.same_page(&op)) {
+                    (f.doubt, f.still) = (true, Instant::now());
+                }
+                unsafe { SetTimer(Some(self.hwnd), TIMER, 250, None); }
+            }
+            None => op.cancel(), // the user removed it meanwhile
+        }
     }
 
     /// Shows what is new, without taking the focus.
@@ -92,12 +124,36 @@ impl App {
         self.fly_open = Open::List;
         unsafe { SetTimer(Some(self.hwnd), TIMER, 250, None); }
         self.show_fly();
+        // The user asked for it, so the keyboard goes there. Nothing is chosen yet: a key that was meant for the page does nothing.
+        unsafe {
+            if IsWindowVisible(self.fly).as_bool() {
+                self.fly_from = Some(GetFocus()).filter(|h| *h == self.edit || *h == self.find);
+                let _ = SetFocus(Some(self.fly));
+            }
+        }
+    }
+
+    /// The keyboard goes back to where it was.
+    fn leave_fly(&self) {
+        unsafe {
+            if GetFocus() == self.fly && !self.minimized {
+                let _ = SetFocus(Some(self.fly_from.unwrap_or(self.hwnd)));
+            }
+        }
+    }
+
+    /// The user went on elsewhere in Drakonyx.
+    pub(super) fn fly_left(&mut self) {
+        if self.fly_open == Open::List && unsafe { GetFocus() } != self.fly {
+            self.shut_fly();
+        }
     }
 
     /// Those that wait for an answer come back as a message when the list closes.
     pub(super) fn shut_fly(&mut self) {
         self.fetches.iter_mut().for_each(|f| f.news = f.state == State::Unverified);
         self.fly_open = if self.fetches.iter().any(|f| f.news) { Open::Note } else { Open::No };
+        self.leave_fly();
         self.show_fly();
     }
 
@@ -137,21 +193,35 @@ impl App {
 
     /// Looks how the downloads are doing.
     pub(super) fn watch_downloads(&mut self) {
-        let (mut news, mut look, mut back, mut gone) = (false, vec![], vec![], vec![]);
+        let (mut news, mut look, mut back, mut gone, mut lost) = (false, vec![], vec![], vec![], vec![]);
+        let broken: Vec<Fetch> = self.fetches.iter().filter(|f| f.went_on || f.active() && f.op.broke()).map(|f| f.op.clone()).collect();
         for f in &mut self.fetches {
             let now = f.op.state();
+            if f.active() && !matches!(now, FetchState::Going | FetchState::Paused) {
+                f.op.settle();
+            }
             match f.state {
                 State::Checking => if let (true, Some(aside)) = (now != FetchState::Going, f.aside.take()) {
                     back.push((f.n, aside, f.path.clone(), f.url.clone()));
                 },
-                State::Going | State::Unverified | State::Danger => match now {
+                State::Going | State::Paused | State::Unverified | State::Danger => match now {
+                    FetchState::Paused => ((f.got, f.all), f.state) = (f.op.progress(), State::Paused),
                     FetchState::Going => {
+                        if f.state == State::Paused {
+                            (f.state, f.still) = (State::Going, Instant::now());
+                        }
                         let (got, all) = f.op.progress();
-                        if got != f.got || got == 0 {
-                            (f.got, f.still) = (got, Instant::now());
+                        if got != f.got || got == 0 && !f.op.broke() {
+                            (f.got, f.still, f.doubt) = (got, Instant::now(), f.doubt && got <= f.got);
                         }
                         f.all = all;
                         f.path = f.op.path();
+                        // Of two whose connection breaks, the engine may forget one, and says for ever that it goes on. It can't be continued then.
+                        if f.state == State::Going && f.doubt && !f.lost && f.op.broke() && (all <= 0 || got < all) && f.still.elapsed() >= LOST {
+                            f.op.cancel();
+                            f.lost = true;
+                            lost.push((f.n, f.path.clone(), all));
+                        }
                         if f.state == State::Danger && f.still.elapsed() >= DOUBT {
                             f.op.cancel(); // which deletes it
                             f.state = State::Blocked { virus: false };
@@ -161,7 +231,11 @@ impl App {
                         }
                     }
                     FetchState::Done => (f.path, f.state, f.news, news) = (f.op.path(), State::Done, true, true),
+                    FetchState::Cancelled if f.lost => {}
+                    // Not by the user, whose rows go at once.
+                    FetchState::Cancelled if broken.iter().any(|b| b.same_page(&f.op)) => (f.state, f.news, news) = (State::Failed { again: false }, true, true),
                     FetchState::Cancelled => gone.push(f.n),
+                    FetchState::Failed if f.waits => {}
                     FetchState::Failed => (f.state, f.news, news) = (State::Failed { again: f.op.can_resume() }, true, true),
                     FetchState::Blocked { virus } => (f.state, f.news, news) = (State::Blocked { virus }, true, true),
                 },
@@ -169,6 +243,11 @@ impl App {
             }
         }
         self.fetches.retain(|f| !gone.contains(&f.n));
+        for i in 0..self.fetches.len() {
+            if self.fetches[i].waits && self.fetches[i].state == State::Paused && !self.page_busy(i) {
+                self.fetches[i].go_on();
+            }
+        }
         for (n, path, got) in look {
             // Not here, as a folder on a network can take long.
             self.in_background(move || {
@@ -176,6 +255,13 @@ impl App {
                 let cleared = there && cleared(&path);
                 if !cleared { std::thread::sleep(Duration::from_secs(1)) } // before it is looked at again
                 Reply::Fetched(n, Found::Held { there, cleared })
+            });
+        }
+        for (n, path, all) in lost {
+            // Cancelling deletes what isn't finished or is held. If it is still there, only the word that it is done was missing.
+            self.in_background(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                Reply::Fetched(n, Found::Left(all > 0 && std::fs::metadata(&path).is_ok_and(|m| m.len() == all as u64) && (cleared(&path) || !can_run(&path))))
             });
         }
         for (n, aside, path, url) in back {
@@ -194,9 +280,15 @@ impl App {
         }
     }
 
+    /// Whether another download of the same page goes on. The engine may cancel that one when this one is continued.
+    fn page_busy(&self, i: usize) -> bool {
+        self.fetches.iter().enumerate().any(|(j, f)| j != i && matches!(f.state, State::Going | State::Unverified | State::Danger) && f.op.same_page(&self.fetches[i].op))
+    }
+
     pub(super) fn found(&mut self, n: u64, what: Found) {
         let Some(f) = self.fetches.iter_mut().find(|f| f.n == n) else { return };
         match what {
+            Found::Left(done) => (f.state, f.news) = (if done { State::Done } else { State::Failed { again: false } }, true),
             Found::Held { there, cleared } => {
                 f.looking = false;
                 let state = if cleared { State::Unverified } else { State::Danger };
@@ -240,7 +332,15 @@ impl App {
                 let (n, path) = (f.n, f.path.clone());
                 self.in_background(move || Reply::Fetched(n, Found::Aside(if cleared(&path) { set_aside(&path, n) } else { None })));
             }
-            (FlyDo::Remove, State::Going | State::Unverified | State::Danger) => {
+            (FlyDo::Pause, State::Going) => f.op.pause(), // `watch_downloads` sees whether it did
+            (FlyDo::Pause, State::Paused) => f.waits = false,
+            (FlyDo::Resume, State::Paused) => {
+                f.waits = true;
+                if !self.page_busy(i) {
+                    self.fetches[i].go_on();
+                }
+            }
+            (FlyDo::Remove, State::Going | State::Paused | State::Unverified | State::Danger) => {
                 f.op.cancel(); // which deletes what is there of it
                 self.fetches.remove(i);
             }
@@ -251,8 +351,10 @@ impl App {
             }
             (FlyDo::Remove, State::Done | State::Failed { .. } | State::Blocked { .. }) => { self.fetches.remove(i); }
             (FlyDo::Again, State::Failed { again: true }) => {
-                f.op.resume();
-                (f.state, f.still) = (State::Going, Instant::now());
+                (f.state, f.waits) = (State::Paused, true);
+                if !self.page_busy(i) {
+                    self.fetches[i].go_on();
+                }
             }
             // Windows checks a program from the internet once more before it starts. That can wait for the user, so not here.
             (FlyDo::Open, State::Done) => open(f.path.clone(), false),
@@ -285,12 +387,14 @@ impl App {
             self.fly_open = Open::No;
         }
         if self.fly_open == Open::No || away {
+            self.leave_fly();
             unsafe { let _ = ShowWindow(self.fly, SW_HIDE); }
             return;
         }
-        let said = std::iter::once("Downloads".to_string()).chain(rows.iter().map(|r| format!("{}: {}", r.name, r.status))).collect::<Vec<_>>().join("; ");
-        let hover = FLY.with_borrow(|f| f.hover);
-        let fly = Fly { rows, list, hover };
+        let (hover, chosen) = FLY.with_borrow(|f| (f.hover, f.chosen));
+        let mut fly = Fly { rows, list, hover, chosen };
+        fly.keep_chosen();
+        let said = said(&fly, unsafe { GetFocus() } == self.fly);
         let r = VIEW.with_borrow(|v| v.as_ref().map(|v| v.fly_rect(&fly))).unwrap_or_default();
         let changed = FLY.with_borrow(|f| *f != fly);
         if FLY.with_borrow(|f| !f.rows.iter().map(|r| r.n).eq(fly.rows.iter().map(|r| r.n))) {
@@ -316,15 +420,23 @@ impl App {
 
 impl Fetched {
     fn active(&self) -> bool {
-        matches!(self.state, State::Going | State::Unverified | State::Danger | State::Checking)
+        matches!(self.state, State::Going | State::Paused | State::Unverified | State::Danger | State::Checking)
+    }
+
+    /// The engine takes it from where it stopped.
+    fn go_on(&mut self) {
+        (self.state, self.still, self.waits) = (if self.op.resume() { State::Going } else { State::Failed { again: false } }, Instant::now(), false);
     }
 
     fn row(&self) -> FlyRow {
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let (status, tone, buttons): (String, _, &[FlyDo]) = match self.state {
             State::Going if self.all > 0 && self.got >= self.all => ("Checking…".into(), Tone::Plain, &[FlyDo::Remove]),
-            State::Going if self.all > 0 => (format!("{}% of {}", self.got * 100 / self.all, size(self.all)), Tone::Plain, &[FlyDo::Remove]),
-            State::Going => (size(self.got), Tone::Plain, &[FlyDo::Remove]),
+            State::Going if self.all > 0 => (format!("{}% of {}", self.got * 100 / self.all, size(self.all)), Tone::Plain, &[FlyDo::Pause, FlyDo::Remove]),
+            State::Going => (size(self.got), Tone::Plain, &[FlyDo::Pause, FlyDo::Remove]),
+            State::Paused if self.waits => ("Waiting for the other one".into(), Tone::Plain, &[FlyDo::Pause, FlyDo::Remove]),
+            State::Paused if self.all > 0 => (format!("Paused, {}% of {}", self.got * 100 / self.all, size(self.all)), Tone::Plain, &[FlyDo::Resume, FlyDo::Remove]),
+            State::Paused => (format!("Paused, {}", size(self.got)), Tone::Plain, &[FlyDo::Resume, FlyDo::Remove]),
             State::Unverified => ("Unverified download".into(), Tone::Warn, &[FlyDo::Keep, FlyDo::Remove]),
             State::Checking => ("Checking for viruses…".into(), Tone::Plain, &[]),
             State::Done => ("Open file".into(), Tone::Link, &[FlyDo::Folder, FlyDo::Remove]),
@@ -334,9 +446,19 @@ impl Fetched {
             State::Blocked { virus: true } => ("Blocked: virus found".into(), Tone::Bad, &[FlyDo::Remove]),
             State::Danger | State::Blocked { .. } => ("Blocked: may be dangerous".into(), Tone::Bad, &[FlyDo::Remove]),
         };
-        let part = (self.state == State::Going && self.all > 0).then(|| (self.got * 100 / self.all).clamp(0, 100) as i32);
+        let part = (matches!(self.state, State::Going | State::Paused) && self.all > 0).then(|| (self.got * 100 / self.all).clamp(0, 100) as i32);
         FlyRow { n: self.n, name: shown(&name), status, tone, part, asks: self.state == State::Unverified, buttons: buttons.to_vec() }
     }
+}
+
+/// The title of the window, for screen readers: what the keyboard is at, and then everything. With `calm` it doesn't count along,
+/// as they read the title again each time it changes while the window has the keyboard.
+fn said(f: &Fly, calm: bool) -> String {
+    let at = f.chosen.map(|(n, d)| match f.rows.iter().find(|r| r.n == n) {
+        Some(r) => format!("{} {}", d.word(), r.name),
+        None => d.word().to_string(),
+    });
+    at.into_iter().chain(["Downloads".to_string()]).chain(f.rows.iter().map(|r| format!("{}: {}", r.name, if calm && r.buttons.contains(&FlyDo::Pause) { "Downloading" } else { &r.status }))).collect::<Vec<_>>().join("; ")
 }
 
 fn size(bytes: i64) -> String {
@@ -351,6 +473,16 @@ fn shown(name: &str) -> String {
         return name.into_iter().collect();
     }
     name[..19].iter().chain(&['…']).chain(&name[name.len() - 14..]).collect()
+}
+
+/// Whether Windows counts files of this kind as dangerous to open.
+fn can_run(path: &Path) -> bool {
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn AssocIsDangerous(end: PCWSTR) -> windows::core::BOOL;
+    }
+    let end = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    end.is_empty() || unsafe { AssocIsDangerous(PCWSTR(HSTRING::from(end).as_ptr())) }.as_bool()
 }
 
 /// Whether SmartScreen has looked at this file and doesn't know it as dangerous. The engine marks it then, also if it is unknown.
@@ -480,6 +612,49 @@ pub(super) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             hover(hit());
         }
         WM_MOUSELEAVE => hover(None),
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let (key, again) = (VIRTUAL_KEY(wp.0 as u16), lp.0 >> 30 & 1 == 1);
+            let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+            let back = down(VK_SHIFT);
+            let step = |back, line| {
+                let title = FLY.with_borrow_mut(|f| { f.step(back, line); said(f, true) });
+                let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            };
+            if let Some(cmd) = Cmd::from_key(wp.0 as u32) {
+                if !(again && cmd.once()) {
+                    post(Ev::Cmd(cmd));
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_SYSKEYDOWN || down(VK_CONTROL) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            match key {
+                VK_TAB => step(back, false),
+                VK_RIGHT => step(false, false),
+                VK_LEFT => step(true, false),
+                VK_DOWN => step(false, true),
+                VK_UP => step(true, true),
+                VK_ESCAPE => post(Ev::Fly(0, FlyDo::Shut)),
+                VK_RETURN | VK_SPACE if !again => if let Some((n, d)) = FLY.with_borrow(|f| f.chosen) {
+                    post(Ev::Fly(n, d));
+                },
+                _ => {}
+            }
+        }
+        WM_KILLFOCUS => {
+            let title = FLY.with_borrow_mut(|f| { f.chosen = None; said(f, false) });
+            let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            if wp.0 != 0 {
+                post(Ev::FlyLeft); // not if the user only went to another program
+            }
+        }
+        // A short message never has the keyboard, also if Windows gives it to it.
+        WM_SETFOCUS if !FLY.with_borrow(|f| f.list) => { let _ = SetFocus(Some(WINDOW.get())); }
+        // Alt+F4 means the browser.
+        WM_CLOSE => { let _ = PostMessageW(Some(WINDOW.get()), WM_CLOSE, WPARAM(0), LPARAM(0)); }
         WM_LBUTTONDOWN => DOWN.set(target()),
         WM_LBUTTONUP => if let Some((n, d)) = DOWN.take().filter(|d| Some(*d) == target()) {
             post(Ev::Fly(n, d));
@@ -492,6 +667,13 @@ pub(super) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_known_as_such() {
+        for (name, runs) in [("a.exe", true), ("a.MSI", true), ("a.bat", true), ("a", true), ("a.txt", false), ("a.bin", false), ("a.jpg", false)] {
+            assert_eq!(can_run(Path::new(name)), runs, "{name}");
+        }
+    }
 
     #[test]
     fn names_show_what_they_are() {

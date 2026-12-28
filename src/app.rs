@@ -177,7 +177,7 @@ impl Cmd {
 
     /// Holding the keys down does it only once.
     pub fn once(self) -> bool {
-        matches!(self, Cmd::CloseTab | Cmd::ReloadFresh | Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData | Cmd::Addons)
+        matches!(self, Cmd::CloseTab | Cmd::ReloadFresh | Cmd::Reader | Cmd::Screenshot(_) | Cmd::Sidebar | Cmd::BookmarksBar | Cmd::Fullscreen | Cmd::TabSearch | Cmd::Print | Cmd::Bookmark | Cmd::ClearData | Cmd::Addons | Cmd::Downloads)
     }
 }
 
@@ -292,7 +292,7 @@ pub enum Ev {
     Plugins(News),
     Close,
     /// A download goes on. Then: time to look at them, a click in their window, and the browser's own window was moved.
-    Fetched(web::Fetch, bool), Watch, Fly(u64, ui::FlyDo), PlaceFly,
+    Fetched(web::Fetch, bool), GoesOn(web::Fetch, web::Fetch), Watch, Fly(u64, ui::FlyDo), PlaceFly, FlyLeft,
 }
 
 enum Content {
@@ -463,6 +463,8 @@ struct App {
     fetches: Vec<downloads::Fetched>,
     fetch_count: u64,
     fly: HWND,
+    /// What had the keyboard before the list of downloads, if it wasn't the page.
+    fly_from: Option<HWND>,
     fly_open: downloads::Open,
     fly_until: Instant,
     /// What each suggestion opens, and what the user had typed.
@@ -863,7 +865,7 @@ pub fn run() -> Result<()> {
         let update = update::status(&dir);
         let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies.into_iter().filter(|c| !forget::takes(&state.forget_pending, c)).collect() };
         let mut app = App {
-            fetches: vec![], fetch_count: 0, fly, fly_open: downloads::Open::No, fly_until: Instant::now(),
+            fetches: vec![], fetch_count: 0, fly, fly_from: None, fly_open: downloads::Open::No, fly_until: Instant::now(),
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
             by_key: false, env: None, env_pending: false, engine_tries: 0, env_proxy: None, closing: None, old_env: None, parting: vec![], partings: 0, fetching: vec![], held_back: vec![], updating: false, placed: None, cookies, putting_back: None, leaving: false, update, updates: mpsc::channel(), update_at: Instant::now() + Duration::from_secs(20), lists_at: Instant::now() + Duration::from_secs(3600), filters_by: Instant::now() + Duration::from_secs(4), guard, asked: None, declined: None, tell_linked: false, vpn, linking: false, servers_asked: Instant::now(), replies: mpsc::channel(), shields, filters, restore_to: None, minimized: false,
@@ -1428,9 +1430,11 @@ impl App {
             Ev::PageKey(id, c) => self.page_key(id, c),
             Ev::Save(s) => self.save_where(s),
             Ev::Fetched(op, private) => self.fetched(op, private),
+            Ev::GoesOn(before, op) => self.goes_on(before, op),
             Ev::Watch => self.watch_downloads(),
             Ev::Fly(n, what) => self.fly_click(n, what),
             Ev::PlaceFly => self.show_fly(),
+            Ev::FlyLeft => self.fly_left(),
             Ev::Unanswered => {
                 let late = |t: &Tab| t.shared.offered_key.get().filter(|o| o.1.elapsed() + Duration::from_millis(50) >= web::UNANSWERED).map(|o| (t.id, o.0));
                 if let Some((id, c)) = self.tabs.iter().find_map(late) {
@@ -1854,7 +1858,7 @@ impl App {
             Ev::RightClick(Hit::Row(i) | Hit::Remove(i), at) => self.row_options(i, at),
             Ev::RightClick(h, at) => self.options(h, at),
             Ev::Focused(id) => {
-                if self.fly_open == downloads::Open::List { self.shut_fly() } // the user went on
+                self.fly_left();
                 self.focused(id)
             }
             Ev::Login { id, login } => self.signed_in(id, login),
@@ -1938,6 +1942,8 @@ impl App {
                 return;
             }
             Ev::FocusPage if self.focus_bubble() => {}
+            // It went on to the address box or the downloads meanwhile, as when one of them is what brought the window to the front.
+            Ev::FocusPage if [self.edit, self.find, self.fly].contains(&unsafe { GetFocus() }) => {}
             Ev::FocusPage => {
                 self.focus_page();
                 if !self.editing() {
@@ -2817,7 +2823,7 @@ impl App {
                 if let Some(l) = self.tabs[i].live() {
                     tools::prefers_dark(&l.view, self.state.dark_pages);
                 }
-                if i == self.active && !self.editing() {
+                if i == self.active && !self.editing() && unsafe { GetFocus() } != self.fly {
                     self.focus_page();
                 }
             }
