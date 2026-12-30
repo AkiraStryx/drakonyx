@@ -138,7 +138,7 @@ fn free_color(used: &[u32]) -> u32 {
 impl App {
     /// The tabs of this workspace, in the order of the strip.
     pub(super) fn strip(&self) -> Vec<usize> {
-        (0..self.tabs.len()).filter(|&i| self.tabs[i].side.is_none() && self.tabs[i].workspace == self.state.workspace).collect()
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].side.is_none() && !self.tabs[i].unseen && self.tabs[i].workspace == self.state.workspace).collect()
     }
     /// The tab behind an entry of the strip as it was drawn.
     pub(super) fn from_strip(&self, i: usize) -> Option<usize> {
@@ -274,7 +274,7 @@ impl App {
     }
 
     fn spots(&self) -> Vec<Spot> {
-        self.tabs.iter().map(|t| Spot { id: t.id, group: t.group, pinned: t.pinned, here: t.side.is_none() && t.workspace == self.state.workspace }).collect()
+        self.tabs.iter().map(|t| Spot { id: t.id, group: t.group, pinned: t.pinned, here: t.side.is_none() && !t.unseen && t.workspace == self.state.workspace }).collect()
     }
 
     /// Closed tabs remember their group, so a number isn't used again while they might come back.
@@ -341,6 +341,10 @@ impl App {
 
     /// In the panel of the sidebar, shortcuts for a page mean the page there.
     pub(super) fn page_key(&mut self, id: u32, c: Cmd) {
+        // In the other half of a split view, as after a click there.
+        if let Some(i) = self.index(id).filter(|_| self.partner() == Some(id)) {
+            self.activate(i);
+        }
         let Some(i) = self.index(id).filter(|_| self.side_open == Some(id)) else { return self.command(c) };
         match c {
             Cmd::CloseTab => self.command(Cmd::PanelClose),
@@ -791,6 +795,7 @@ impl App {
         }
         self.gathering = Some(ids);
         self.offer = None;
+        self.end_questions();
         self.save();
         unsafe {
             let _ = ShowWindow(self.fly, SW_HIDE); // doesn't go with the window it belongs to
@@ -1365,7 +1370,7 @@ impl App {
 
     pub(super) fn fill_workspaces(&self, menu: HMENU, item: Items) {
         for (w, name) in self.state.workspaces.iter().enumerate() {
-            let n = self.tabs.iter().filter(|t| t.side.is_none() && t.workspace == w).count();
+            let n = self.tabs.iter().filter(|t| t.side.is_none() && !t.unseen && t.workspace == w).count();
             item(menu, &format!("{name}\t{n}"), Cmd::Workspace(w), w == self.state.workspace);
         }
         line(menu);
@@ -1506,7 +1511,7 @@ impl App {
                 (site_name(&l.origin).into(), Row { glyph: "\u{E8D7}", title: user, detail: "••••••••".into(), ..Default::default() }, Item::Login(i))
             }).collect();
         }
-        let mut open: Vec<&Tab> = self.tabs.iter().filter(|t| t.url != address::TABS && !t.url.is_empty() && history::matches(query, &t.url, &title(t))).collect();
+        let mut open: Vec<&Tab> = self.tabs.iter().filter(|t| t.url != address::TABS && !t.unseen && !t.url.is_empty() && history::matches(query, &t.url, &title(t))).collect();
         open.sort_by_key(|t| (t.side.is_some(), t.workspace)); // stable, so the order of the strip is kept
         let mut rows: Vec<_> = open.into_iter().map(|t| {
             let heading = if t.side.is_some() { "Sidebar".into() } else if self.state.workspaces.len() > 1 { self.state.workspaces[t.workspace].clone() } else { "Open tabs".into() };
@@ -1825,6 +1830,7 @@ impl App {
                 }
             },
             Cmd::PanelReload => if let Some(i) = self.side_open.and_then(|s| self.index(s)) {
+                self.drop_questions(self.tabs[i].id);
                 match self.tabs[i].live() {
                     Some(l) => unsafe { let _ = l.view.Reload(); },
                     None => self.load(i),

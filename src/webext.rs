@@ -3,10 +3,11 @@
 
 use crate::{address, crx, app::{post, News, Ev}, security::Guard, tools, web::{string, Live}};
 use serde_json::{json, Map, Value};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::Path, rc::Rc};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::Path, rc::Rc, time::Instant};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{Interface, Result, BOOL, HSTRING};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::{Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK}, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 /// The files that Drakonyx adds to its copy of an extension, and the manifest as its maker wrote it.
 const WORKER: &str = "ember-worker.js";
@@ -20,6 +21,11 @@ const GRANTED: &str = "granted.json";
 /// A service worker that has something to say asks for a window with this address and the extension's key.
 /// Websites can read the key if the extension lets them read all its files, so this only makes Drakonyx ask the worker.
 const SAYS: &str = "about:blank#ember-";
+/// How the name of the developer tools' window begins, in every language.
+const TOOLS: &str = "DevTools";
+/// How a worker keeps what it has to say, and asks for that window. While the developer tools are open, the engine would send
+/// it to theirs, which isn't Drakonyx's, and open a real one. Then it only waits: Drakonyx asks by itself (`tools_open`).
+const WIRE: &str = "((c,w,q)=>u=>Object.assign(m=>{q.push([Date.now(),m]);w({windowTypes:['devtools']},a=>{void chrome.runtime.lastError;a?.length||c({url:u},()=>void chrome.runtime.lastError)})},{q}))(chrome.tabs.create.bind(chrome.tabs),chrome.windows.getAll.bind(chrome.windows),[])";
 
 /// A shortcut of an extension.
 #[derive(Clone, PartialEq, Debug)]
@@ -105,7 +111,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
         let place = folder.join(place);
         let old = fs::read_to_string(place.join(SHIM)).ok().and_then(|s| s.strip_prefix("//").map(|s| s.chars().take(32).collect::<String>()));
         ready.key = old.filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_else(new_key);
-        let shim = format!("//{0}\ntry{{{1}\n(((c,q)=>Object.assign(m=>{{q.push([Date.now(),m]);c({{url:'{SAYS}{0}'}},()=>void chrome.runtime.lastError)}},{{q}}))(chrome.tabs.create.bind(chrome.tabs),[]),'worker','')}}catch(e){{console.error(e)}}\n", ready.key, shim());
+        let shim = format!("//{0}\ntry{{{1}\n({WIRE}('{SAYS}{0}'),'worker','')}}catch(e){{console.error(e)}}\n", ready.key, shim());
         write(&place.join(SHIM), &shim)?;
         if is_old(&manifest) {
             if let Some(name) = theirs {
@@ -120,7 +126,7 @@ pub fn prepare(folder: &Path, id: &str, granted: &Granted, held: bool) -> io::Re
     }
     let new = serde_json::to_string_pretty(&new)?;
     write(&now, &new)?;
-    let hash = ring::digest::digest(&ring::digest::SHA256, format!("{}{}{new}", folder.display(), shim()).as_bytes());
+    let hash = ring::digest::digest(&ring::digest::SHA256, format!("{}{}{WIRE}{new}", folder.display(), shim()).as_bytes());
     ready.stamp = hash.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
     Ok(ready)
 }
@@ -401,13 +407,92 @@ pub fn heard_worker(url: &str, guard: &Guard, view: &ICoreWebView2) -> bool {
     let Some(key) = url.strip_prefix(SAYS) else { return false };
     let id = guard.workers.borrow().get(key).cloned();
     if let Some(id) = &id {
-        let from = id.clone();
-        tell(view, id, "ember.said()", false, move |r| {
-            let all = r.ok().and_then(|v| serde_json::from_str::<Vec<Value>>(v.as_str()?).ok()).unwrap_or_default();
-            all.iter().for_each(|m| post(Ev::Plugins(News::Says { id: from.clone(), tab: None, text: m.to_string() })));
-        });
+        collect(view, id);
     }
     true
+}
+
+/// Gets what the service worker of this extension has to say, if it is awake.
+pub fn collect(view: &ICoreWebView2, id: &str) {
+    let from = id.to_string();
+    tell(view, id, "ember.said()", false, move |r| {
+        let all = r.ok().and_then(|v| serde_json::from_str::<Vec<Value>>(v.as_str()?).ok()).unwrap_or_default();
+        all.iter().for_each(|m| post(Ev::Plugins(News::Says { id: from.clone(), tab: None, text: m.to_string() })));
+    });
+}
+
+// Windows that the engine opens by itself, such as for the developer tools
+
+thread_local! { static WATCHED: std::cell::RefCell<(u32, Vec<HWINEVENTHOOK>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    /// The windows it has shown, and since when.
+    static SHOWN: std::cell::RefCell<Vec<(isize, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hears of the windows of this engine from now on, and no longer of those of the one before.
+pub fn watch_windows(view: &ICoreWebView2) {
+    let mut pid = 0;
+    if unsafe { view.BrowserProcessId(&mut pid) }.is_err() || WATCHED.with_borrow(|w| w.0 == pid) {
+        return;
+    }
+    let hooks = [EVENT_OBJECT_SHOW, EVENT_OBJECT_NAMECHANGE].map(|e| unsafe { SetWinEventHook(e, e, None, Some(window_event), pid, 0, WINEVENT_OUTOFCONTEXT) });
+    for old in WATCHED.replace((pid, hooks.to_vec())).1 {
+        unsafe { let _ = UnhookWinEvent(old); }
+    }
+}
+
+/// Whether it is one of its own that the user can see, not a page or a list within Drakonyx's.
+fn is_own(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && GetAncestor(hwnd, GA_ROOT) == hwnd && GetWindow(hwnd, GW_OWNER).unwrap_or_default().is_invalid() }
+}
+
+unsafe extern "system" fn window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || !is_own(hwnd) {
+        return;
+    }
+    let since = SHOWN.with_borrow_mut(|s| {
+        s.retain(|w| unsafe { IsWindow(Some(HWND(w.0 as _))).as_bool() });
+        match s.iter().find(|w| w.0 == hwnd.0 as isize) {
+            Some(w) => w.1,
+            None => { s.push((hwnd.0 as isize, Instant::now())); Instant::now() }
+        }
+    });
+    if name(hwnd).starts_with(SAYS) {
+        // One that was there with something else in it is the user's.
+        if since.elapsed().as_secs() >= 3 {
+            return post(Ev::Plugins(News::Windows));
+        }
+        // What a worker says, which none of Drakonyx's pages got. Nobody is to see it.
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        post(Ev::Plugins(News::Windows));
+    } else if event == EVENT_OBJECT_SHOW || name(hwnd).starts_with(TOOLS) {
+        // They get their name only once they are there.
+        post(Ev::Plugins(News::Windows));
+    }
+}
+
+fn name(hwnd: HWND) -> String {
+    let mut name = [0u16; 64];
+    let n = unsafe { GetWindowTextW(hwnd, &mut name) }.max(0) as usize;
+    String::from_utf16_lossy(&name[..n])
+}
+
+/// Whether the developer tools are on screen.
+pub fn tools_open() -> bool {
+    unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(found.0 as *mut (u32, bool)) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+        found.1 |= pid == found.0 && is_own(hwnd) && name(hwnd).starts_with(TOOLS);
+        BOOL::from(!found.1)
+    }
+    let mut found = (WATCHED.with_borrow(|w| w.0), false);
+    if found.0 != 0 {
+        unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize)); }
+    }
+    found.1
 }
 
 /// Runs something in the service worker of an extension, starting it if it sleeps. `Err(true)`: it isn't there yet, so ask again soon.

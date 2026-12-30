@@ -6,6 +6,7 @@ mod extras;
 mod forgetting;
 mod page;
 mod plugins;
+mod questions;
 pub use plugins::News;
 mod settings;
 
@@ -28,6 +29,10 @@ const WM_UPDATE: u32 = WM_APP + 40;
 const WM_ADDONS: u32 = WM_APP + 50;
 /// The timer for `App::parting`.
 const PARTING: usize = 77;
+/// Looks whether something has arrived in the windows that sites opened.
+const VACANT: usize = 92;
+/// Looks whether the pages that were asked to go are gone.
+const LEAVING: usize = 93;
 const GATHER: usize = 90;
 /// When some pages may have loaded for long enough to be white behind.
 const SETTLE: usize = 81;
@@ -206,6 +211,12 @@ pub enum Ev {
     CloseTab(u32),
     /// Whether the page of a tab that is to be unloaded would ask before it is left.
     PutAway(u32, bool),
+    /// The windows that sites opened are to be looked at.
+    Vacant,
+    /// Whether there is something in a window without an address.
+    Filled(u32, bool), LastLook(u32, bool),
+    /// A tab shows another page, so what the last one asked is over.
+    NewPage(u32),
     /// The same when Drakonyx is to close.
     Objects(u32, bool),
     /// The page had its chance to hold up a navigation.
@@ -293,6 +304,8 @@ pub enum Ev {
     Close,
     /// A download goes on. Then: time to look at them, a click in their window, and the browser's own window was moved.
     Fetched(web::Fetch, bool), GoesOn(web::Fetch, web::Fetch), Watch, Fly(u64, ui::FlyDo), PlaceFly, FlyLeft,
+    /// A page asks something, and what the user said.
+    Asks(u32, web::PageQuestion), Reply(ui::Reply, Instant), Leaving,
 }
 
 enum Content {
@@ -345,6 +358,12 @@ struct Tab {
     opener: Option<u32>,
     /// The tab with the page that opened this one.
     from: Option<u32>,
+    /// A site opened it then, and nothing has arrived in it yet.
+    vacant: Option<Instant>,
+    /// It was opened without an address, and is shown once something arrives.
+    unseen: bool,
+    /// When its page was asked whether something is in it, if it hasn't said so yet.
+    looked: Option<Instant>,
     /// This site has no HTTPS. To be asked about once the user looks at the tab.
     no_https: Option<String>,
     /// Failed while the VPN had no connection. Tried again once it has.
@@ -433,8 +452,12 @@ impl Tab {
         }
     }
     /// Whether it is there again when Drakonyx starts the next time.
+    /// A window opened without an address says it is loading for as long as it is there.
+    fn awaits_page(&self) -> bool {
+        self.loading && !nothing(&self.shared.heading_for())
+    }
     fn lasts(&self) -> bool {
-        !self.private && !self.url.is_empty() && self.side.is_none() && !passing(&self.url) && !self.shared.sign_in.borrow().as_ref().is_some_and(|s| s.ticket.is_none())
+        !self.private && !self.unseen && !self.url.is_empty() && self.side.is_none() && !passing(&self.url) && !self.shared.sign_in.borrow().as_ref().is_some_and(|s| s.ticket.is_none())
     }
     fn unload(&mut self) {
         self.content = Content::Empty;
@@ -460,6 +483,10 @@ struct App {
     find_page: String,
     drop_down: HWND,
     /// The downloads and their window, what is open of it, and until when.
+    /// What pages ask, each with its tab. The window is for the one on screen, which came up then.
+    questions: Vec<(u32, web::PageQuestion)>,
+    question: HWND,
+    question_since: Option<Instant>,
     fetches: Vec<downloads::Fetched>,
     fetch_count: u64,
     fly: HWND,
@@ -629,6 +656,16 @@ struct Carry {
 const MK_LBUTTON: usize = 1;
 /// Runs while something is dragged, for a mouse that rests and a column that scrolls.
 const CARRY_TIMER: usize = 80;
+
+/// Whether that tab's question, or whether it has one, is among what is still to be handled.
+fn coming(id: u32) -> bool {
+    QUEUE.with_borrow(|q| q.iter().any(|e| matches!(e, Ev::Asks(n, _) | Ev::Closing(n, _) if *n == id)))
+}
+
+/// Whether an address is that of an empty page.
+fn nothing(url: &str) -> bool {
+    matches!(address::without_fragment(url), "" | "about:blank") || url.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+}
 
 /// The mouse is at (x, y), with a tab or group under the pressed button.
 fn carry(hwnd: HWND, (x, y): (i32, i32)) {
@@ -823,6 +860,7 @@ pub fn run() -> Result<()> {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(downloads::proc), lpszClassName: w!("DrakonyxDownloads"), ..popup });
         let fly = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("DrakonyxDownloads"), PCWSTR::null(),
             WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(instance), None)?;
+        let question = questions::create(hwnd, instance.into())?;
         let _ = DwmSetWindowAttribute(fly, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as _, 4);
 
         let dpi = GetDpiForWindow(hwnd);
@@ -865,6 +903,7 @@ pub fn run() -> Result<()> {
         let update = update::status(&dir);
         let cookies = if state.clear_on_exit || state.clear_pending { vec![] } else { cookies.into_iter().filter(|c| !forget::takes(&state.forget_pending, c)).collect() };
         let mut app = App {
+            questions: vec![], question, question_since: None,
             fetches: vec![], fetch_count: 0, fly, fly_from: None, fly_open: downloads::Open::No, fly_until: Instant::now(),
             hwnd, edit, find, find_for: 0, find_page: String::new(), drop_down, suggested: vec![], typed: String::new(), history, icons,
             history_saved: Instant::now(), window_title: String::new(), list_version: 0, list_shown: None, marks: vec![], marks_shown: None, list_items: vec![], dir, state, changed: false, tabs: vec![], active: 0, next_id: 0, closed: vec![],
@@ -933,7 +972,7 @@ pub fn run() -> Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if !own_key(&msg, edit) && !address_click(&msg, edit) {
+            if !questions::key(&msg) && !own_key(&msg, edit) && !address_click(&msg, edit) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1074,6 +1113,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let _ = KillTimer(Some(hwnd), GATHER);
             post(Ev::Gathered);
         }
+        WM_TIMER if wp.0 == LEAVING => post(Ev::Leaving),
+        WM_TIMER if wp.0 == VACANT => post(Ev::Vacant),
         WM_TIMER if wp.0 == PARTING => {
             let _ = KillTimer(Some(hwnd), PARTING);
             post(Ev::Overdue);
@@ -1084,6 +1125,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp.0 == forgetting::TIMER => post(Ev::ForgetLate),
         WM_TIMER if wp.0 == downloads::TIMER => post(Ev::Watch),
+        WM_TIMER if wp.0 == plugins::ASK => post(Ev::Plugins(News::Windows)),
         WM_TIMER if wp.0 == plugins::TIMER => post(Ev::Plugins(News::Time)),
         // Without the button, its release went elsewhere.
         WM_MOUSEMOVE if CARRY.get().is_some() => if wp.0 & MK_LBUTTON != 0 { carry(hwnd, point()) } else { put_down(hwnd) },
@@ -1433,7 +1475,24 @@ impl App {
             Ev::GoesOn(before, op) => self.goes_on(before, op),
             Ev::Watch => self.watch_downloads(),
             Ev::Fly(n, what) => self.fly_click(n, what),
-            Ev::PlaceFly => self.show_fly(),
+            Ev::PlaceFly => {
+                self.show_fly();
+                self.show_question();
+            }
+            Ev::Asks(id, q) => return self.asks(id, q),
+            Ev::Reply(r, since) => return self.question_answered(r, since),
+            Ev::NewPage(id) => {
+                if self.has_question(id) {
+                    self.drop_questions(id);
+                }
+                // The page before is gone, and with it the only one that could still put something in these.
+                for t in self.tabs.iter().filter(|t| t.unseen && t.from == Some(id) && !t.awaits_page() && t.shared.downloads.get() == 0) {
+                    // It may have done so just before.
+                    let n = t.id;
+                    if let Some(l) = t.live() { l.filled(move |yes| post(Ev::LastLook(n, yes))) }
+                }
+            }
+            Ev::Leaving => self.close_hanging(),
             Ev::FlyLeft => self.fly_left(),
             Ev::Unanswered => {
                 let late = |t: &Tab| t.shared.offered_key.get().filter(|o| o.1.elapsed() + Duration::from_millis(50) >= web::UNANSWERED).map(|o| (t.id, o.0));
@@ -1631,18 +1690,25 @@ impl App {
                 }
                 // The page that waits for a sign-in stays awake, also if that is in a tab of the usual size.
                 let tied = sized || security::sign_in(&url);
+                // Many sites open an empty window at each click, for an ad that is blocked. It isn't shown before something is in it.
+                let unseen = !background && nothing(&url);
+                if unseen {
+                    self.few_vacant(opener);
+                }
                 let at = self.add_tab(if url.is_empty() { "about:blank".into() } else { url }, String::new(), private);
                 self.tabs[at].pop_up = Some(pop_up);
                 self.tabs[at].opener = Some(opener).filter(|_| tied);
                 self.tabs[at].from = Some(opener);
+                (self.tabs[at].vacant, self.tabs[at].unseen) = (Some(Instant::now()), unseen);
+                unsafe { SetTimer(Some(self.hwnd), VACANT, 300, None); }
                 let id = self.tabs[at].id;
                 // Links stay with the tabs they came from.
                 if let Some(from) = self.index(opener).filter(|&i| self.tabs[i].side.is_none()) {
                     self.tabs[at].workspace = self.tabs[from].workspace;
-                    self.set_group(id, self.tabs[from].group);
+                    if !unseen { self.set_group(id, self.tabs[from].group) }
                 }
                 let Some(at) = self.index(id) else { return };
-                if background { self.load(at) } else { self.activate(at) }
+                if background || unseen { self.load(at) } else { self.activate(at) }
             }
             Ev::CloseTab(id) => {
                 if let Some(i) = self.index(id) {
@@ -1660,6 +1726,12 @@ impl App {
                     self.close_tab(i);
                 }
             }
+            Ev::Vacant => self.watch_vacant(),
+            Ev::Filled(id, true) | Ev::LastLook(id, true) => self.arrived(id),
+            Ev::LastLook(id, false) => if let Some(i) = self.index(id).filter(|&i| self.tabs[i].unseen && !self.tabs[i].awaits_page() && self.tabs[i].shared.downloads.get() == 0) {
+                self.close_tab(i);
+            },
+            Ev::Filled(id, false) => self.with(id, |t| t.looked = None),
             Ev::PutAway(id, objects) => if let Some(i) = self.index(id) {
                 self.tabs[i].shared.objects.set(objects);
                 if self.may_unload(i) { self.put_away(i) }
@@ -1681,6 +1753,7 @@ impl App {
                 if empty { self.close_but_fetch(i) } else if let Some(l) = self.tabs[i].live() { l.if_empty(id) }
             },
             Ev::Crashed(id) => if let Some(i) = self.index(id) {
+                self.drop_questions(id);
                 self.tabs[i].url = self.tabs[i].lasting_url().into();
                 self.empty(i);
                 self.tabs[i].crashed = true;
@@ -1688,6 +1761,7 @@ impl App {
             },
             Ev::EngineDied if self.closing.is_some() => {}
             Ev::EngineDied => {
+                self.end_questions();
                 self.close_popup();
                 self.plugins.engine_gone();
                 self.env = None;
@@ -1886,6 +1960,8 @@ impl App {
                 self.show_fly();
             }
             Ev::Dpi(dpi, r) => {
+                self.keep_typed();
+                self.question_since = None; // drawn anew
                 VIEW.with_borrow_mut(|v| if let Some(v) = v { v.dpi = dpi; v.fonts = Fonts::new(dpi); });
                 self.apply_font();
                 unsafe { let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
@@ -1895,14 +1971,13 @@ impl App {
                 if let Some(o) = self.objecting.as_mut().filter(|o| !o.0.is_empty() && o.1.elapsed().as_secs() >= 3) {
                     // Pages that don't answer. One may still be asking the user something itself.
                     let silent = std::mem::take(&mut o.0);
-                    let lose = self.tabs.iter().any(|t| silent.contains(&t.id) && (t.shared.typed.get() || t.shared.asked.get() || t.shared.leaving.get().is_some()));
+                    let lose = self.tabs.iter().any(|t| silent.contains(&t.id) && (t.shared.typed.get() || self.has_question(t.id) || t.shared.leaving.get().is_some()));
                     if !lose || dialog::either(self.hwnd, "Drakonyx", "Close Drakonyx?", "A page you used doesn't respond. Changes in it may not be saved.", "Close", "Stay") {
                         post(Ev::Close);
                     } else {
                         self.objecting = None;
                     }
                 }
-                self.close_hanging();
                 self.rest_idle_tabs();
                 self.keep_limits();
                 self.end_fetched();
@@ -2023,6 +2098,9 @@ impl App {
     }
 
     fn command(&mut self, c: Cmd) {
+        if matches!(c, Cmd::Reload | Cmd::ReloadFresh | Cmd::Back | Cmd::Forward | Cmd::Shields) {
+            self.drop_questions(self.tabs[self.active].id);
+        }
         let live = self.tabs[self.active].live();
         match c {
             Cmd::NewTab | Cmd::NewPrivate => {
@@ -2284,7 +2362,7 @@ impl App {
         self.tabs.push(Tab {
             id: self.next_id, url, title, icon: None, icon_from: Default::default(), private, content: Content::Empty, loading: false,
             crashed: false, asleep: false, scroll: 0, return_to: None, resting: None, packed: None, unpacking: None, giving: None, past: vec![], future: vec![], left_at: Instant::now(), heard: None, claimed: None, opened: Instant::now(), refusals: (0, Instant::now()), shared: Rc::default(),
-            been: BTreeSet::new(), pop_up: None, opener: None, from: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
+            been: BTreeSet::new(), pop_up: None, opener: None, from: None, vacant: None, unseen: false, looked: None, no_https: None, retry: None, refused: None, wanted: None, by_page: false, going: false,
             group: None, pinned: false, workspace: self.state.workspace, side: None, shown: false, muted: false, dark: 0, canvas: None, reading: false, popped: false, new_tab,
         });
         self.changed = true;
@@ -2293,14 +2371,18 @@ impl App {
 
     /// Closes a tab as the user asked, unless its page has something to lose and they decide to stay.
     fn ask_and_close(&mut self, i: usize) {
-        let Some(t) = self.tabs.get(i) else { return };
+        let Some(id) = self.tabs.get(i).map(|t| t.id) else { return };
+        if self.close_asking(id) {
+            return;
+        }
+        let t = &self.tabs[i];
         if t.live().is_none() || !t.shared.used() {
             return self.close_tab(i);
         }
         if t.shared.leaving.get().is_some_and(|at| at.elapsed().as_secs() < 1) {
             return; // a double-click
         }
-        let id = t.id;
+        unsafe { SetTimer(Some(self.hwnd), LEAVING, 500, None); }
         if let Some(l) = t.live() {
             if i == self.active {
                 return l.ask_to_close(&t.shared);
@@ -2312,24 +2394,114 @@ impl App {
         }
     }
 
+    /// Something is in a window that a site opened.
+    fn arrived(&mut self, id: u32) {
+        let Some(i) = self.index(id) else { return };
+        let t = &mut self.tabs[i];
+        let from = t.from;
+        let soon = t.vacant.take().is_some_and(|v| v.elapsed().as_secs() < 10);
+        if !std::mem::take(&mut t.unseen) {
+            return;
+        }
+        if let Some(f) = from.and_then(|f| self.index(f)).filter(|&f| self.tabs[f].side.is_none()) {
+            self.set_group(id, self.tabs[f].group);
+        }
+        let Some(i) = self.index(id) else { return };
+        // Not if the user has gone on to something else meanwhile. An app beside the page can open one too.
+        let still = from == Some(self.tabs[self.active].id) || soon && (from.is_some() && from == self.side_open || from.is_none_or(|f| self.index(f).is_none()));
+        if still && !self.composing() {
+            self.activate(i);
+        } else {
+            self.list_version += 1;
+            self.refresh(); // it is among the tabs now
+        }
+    }
+
+    /// Closes the empty windows that sites opened, if nothing arrives in them.
+    fn watch_vacant(&mut self) {
+        let waiting: Vec<u32> = self.tabs.iter().filter(|t| t.vacant.is_some()).map(|t| t.id).collect();
+        if waiting.is_empty() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), VACANT); }
+        }
+        for id in waiting {
+            let Some(i) = self.index(id) else { continue };
+            let t = &self.tabs[i];
+            // What opened it waits for the user, and both can wait together.
+            let held = t.looked.is_some() && t.from.is_some_and(|f| self.has_question(f));
+            if matches!(t.content, Content::Empty) {
+                // The engine stopped meanwhile, and there is nothing to load again.
+                if t.unseen { self.close_tab(i) } else { self.tabs[i].vacant = None }
+                continue;
+            }
+            if held {
+                self.tabs[i].looked = Some(Instant::now());
+                continue;
+            }
+            let Some(l) = t.live() else { continue };
+            // One that doesn't answer is busy with something the user should see, such as printing. The page that opened it can
+            // keep it from answering as well, when it has much to do.
+            let busy = t.looked.is_some_and(|l| l.elapsed().as_millis() > if t.unseen { 3500 } else { 1500 });
+            // Something else decides about those: a question about its address, the VPN, or the user.
+            let decided = t.no_https.is_some() || t.retry.is_some() || t.refused.is_some() || t.pinned || self.partner() == Some(id) || i == self.active && self.composing();
+            if !t.shared.untouched_window() || !nothing(&l.source()) || busy || decided || self.has_question(id) {
+                self.arrived(id);
+                continue;
+            }
+            // A site may take its time, as before a payment. One that is on screen and got nothing has nothing more to come.
+            let long = if t.unseen { 120 } else { 8 };
+            if !t.awaits_page() && t.shared.downloads.get() == 0 && !t.shared.fetched.get() && t.vacant.is_some_and(|v| v.elapsed().as_secs() >= long) {
+                self.tabs[i].opener = self.tabs[i].from;
+                self.close_tab(i);
+                self.refresh();
+            } else if t.looked.is_none() && t.shared.ready.get() {
+                l.filled(move |yes| post(Ev::Filled(id, yes)));
+                self.tabs[i].looked = Some(Instant::now());
+            }
+        }
+    }
+
+    /// A page that opens one at each click doesn't fill the memory with them. The oldest is the least likely to be used.
+    fn few_vacant(&mut self, from: u32) {
+        let of = |t: &Tab| t.unseen && t.from == Some(from);
+        while self.tabs.iter().filter(|t| of(t)).count() >= 4 {
+            // One that something is on its way to is kept, up to a point.
+            let many = self.tabs.iter().filter(|t| of(t)).count() >= 10;
+            // Not in the order of the tabs: a new one goes right beside the page that opened it.
+            let Some(i) = (0..self.tabs.len()).filter(|&i| { let t = &self.tabs[i]; of(t) && (many || !t.awaits_page() && t.shared.downloads.get() == 0) }).min_by_key(|&i| self.tabs[i].vacant) else { return };
+            self.close_tab(i);
+        }
+    }
+
     /// Tabs that the user closed and that are still there.
     fn close_hanging(&mut self) {
-        while let Some(i) = self.tabs.iter().position(|t| t.shared.leaving.get().is_some_and(|at| at.elapsed().as_secs() >= if t.shared.answers.get() { 1 } else { 3 })) {
+        // A page with a question isn't among them: `asks` ends the wait. That event can still be on its way.
+        let late = |t: &Tab, seconds| t.shared.leaving.get().is_some_and(|at| at.elapsed().as_secs() >= seconds) && !coming(t.id);
+        while let Some(i) = self.tabs.iter().position(|t| late(t, if t.shared.answers.get() { 3 } else if t.shared.again.get() { 8 } else { 4 })) {
             let s = self.tabs[i].shared.clone();
-            s.leaving.set(None);
-            if s.answers.get() {
-                // It asks, or a frame in it does, which `objects` doesn't tell.
-                s.asked.set(true);
-                if i != self.active { self.activate(i) }
-            // It hangs and so can't ask. Or it still waits for the answer to its last question.
-            } else if !s.asked.get() || dialog::either(self.hwnd, "Drakonyx", "Close this tab anyway?", "Its page doesn't respond, or is still asking whether to leave. Changes may not be saved.", "Close", "Stay") {
-                self.close_tab(i);
+            // It worked when it was asked to go. It may still be saving something, or have nothing to say: whether it answers now tells.
+            if s.answers.get() && !s.again.replace(true) {
+                s.leaving.set(Some(Instant::now()));
+                if let Some(l) = self.tabs[i].live() { l.ask_if_working(&s) }
+                continue;
             }
+            s.leaving.set(None);
+            s.again.set(false);
+            self.close_tab(i);
+        }
+        // Asked twice, it answered at once.
+        while let Some(i) = self.tabs.iter().position(|t| t.shared.again.get() && t.shared.answers.get() && late(t, 0)) {
+            self.tabs[i].shared.leaving.set(None);
+            self.tabs[i].shared.again.set(false);
+            self.close_tab(i);
+        }
+        if self.tabs.iter().all(|t| t.shared.leaving.get().is_none()) {
+            unsafe { let _ = KillTimer(Some(self.hwnd), LEAVING); }
         }
     }
 
     /// Asks the pages that the user did something in whether Drakonyx may close. Returns whether to wait for that.
     fn ask_before_exit(&mut self) -> bool {
+        self.end_questions(); // a page that waits for an answer can't say anything else
         if self.updating || self.leaving {
             return false; // asked already
         }
@@ -2434,6 +2606,7 @@ impl App {
             return self.open_panel(self.tabs[i].id);
         }
         self.leave_popup();
+        self.tabs[i].unseen = false;
         if i != self.active && self.restore_to.is_some() {
             self.set_fullscreen(false);
         }
@@ -2658,6 +2831,7 @@ impl App {
     }
 
     fn offer_http(&mut self, id: u32, url: String) {
+        self.arrived(id); // it has something to show: this question, and then the site
         // Without the VPN's connection nothing answers, which says nothing about the site.
         let blocked = matches!(self.vpn_status(), Some(Status::Connecting | Status::Failing));
         if blocked {
@@ -2789,6 +2963,7 @@ impl App {
                     self.sweeping = Some(Instant::now() + Duration::from_secs(15));
                 }
                 let _ = live.protect(self.state.strict_tracking);
+                webext::watch_windows(&live.view);
                 // Opens its page once `Ev::Ready` arrives.
                 if t.muted {
                     tools::mute(&live.view, true);
@@ -2849,6 +3024,7 @@ impl App {
     }
 
     fn go(&mut self, url: String) {
+        self.drop_questions(self.tabs[self.active].id);
         let i = self.active;
         self.hide_suggestions();
         if address::is_own_page(&url) {
@@ -2959,6 +3135,7 @@ impl App {
             }
         }
         self.place_all();
+        self.show_question();
     }
 
     fn set_fullscreen(&mut self, on: bool) {
@@ -2995,7 +3172,7 @@ impl App {
     fn may_rest(&self, i: usize) -> bool {
         let t = &self.tabs[i];
         let Some(l) = t.live() else { return false };
-        !(t.shown || t.popped || t.shared.in_call() || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || security::awaits_approval(&t.url) && t.left_at.elapsed().as_secs() < 600 || t.shared.uploading() || (l.playing_audio() || t.heard.max(t.claimed).is_some_and(|h| h.elapsed() < BETWEEN_SONGS)) && (!t.muted || self.may_call(t))
+        !(t.shown || t.popped || t.vacant.is_some() || t.shared.in_call() || t.loading && (t.left_at.elapsed().as_secs() < 120 || t.shared.sent_much()) || t.shared.downloads.get() > 0 || security::awaits_approval(&t.url) && t.left_at.elapsed().as_secs() < 600 || t.shared.uploading() || (l.playing_audio() || t.heard.max(t.claimed).is_some_and(|h| h.elapsed() < BETWEEN_SONGS)) && (!t.muted || self.may_call(t))
             // It waits for the answer of a sign-in window, but not for ever.
             || self.linked(i, Some(Duration::from_secs(600))))
     }
@@ -3095,7 +3272,9 @@ impl App {
 
     /// Asks about a link for another program, and gives it to that.
     fn hand_over(&mut self, id: u32, url: &str, asked: bool, page: &str) {
-        let shown = self.index(id) == Some(self.active) && !self.minimized;
+        // A window without a page isn't shown. What it asks for comes from the page that opened it.
+        let there = |i: usize| i == self.active || self.tabs[i].unseen && self.tabs[i].from == Some(self.tabs[self.active].id);
+        let shown = self.index(id).is_some_and(there) && !self.minimized;
         if !shown {
             return; // not over another page
         }
@@ -3153,6 +3332,9 @@ impl App {
     }
 
     fn focus_page(&self) {
+        if self.focus_question() {
+            return;
+        }
         let t = &self.tabs[self.active];
         match t.live() {
             // An extension's page gets the keyboard once the user is busy in it.

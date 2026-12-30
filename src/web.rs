@@ -57,8 +57,9 @@ pub struct Shared {
     pub offered_key: Cell<Option<(Cmd, Instant)>>,
     /// How often in a row the user refused a link for another program, and when they last did.
     pub refusals: Cell<(u32, Option<Instant>)>,
-    /// It was asked before whether it can be closed, so its question may still be open.
-    pub asked: Cell<bool>,
+    /// The user wants no more questions from this document, and how many there were.
+    pub muted: Cell<bool>,
+    questions: Cell<u32>,
     /// The origin of the document that was last clicked or typed in: the page, or a frame directly in it.
     acted_in: RefCell<Option<String>>,
     /// The last click was with the middle button.
@@ -95,6 +96,8 @@ pub struct Shared {
     /// When the page was asked whether its tab may close, and whether it has shown since that it still works.
     pub leaving: Cell<Option<Instant>>,
     pub answers: Rc<Cell<bool>>,
+    /// It was asked that a second time.
+    pub again: Cell<bool>,
     /// The HTTPS address being tried in place of an HTTP one, and since when.
     pub trying: RefCell<Option<(String, Instant)>>,
     trying_id: Cell<u64>,
@@ -131,6 +134,42 @@ pub struct Shared {
 
 /// Who gets the address that signing in ends with, and the number they gave it. That is gone once they were answered.
 pub struct SignIn { pub id: String, pub ticket: Option<String> }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AskKind { Tell, Confirm, Text, Leave }
+
+/// A page waits for the answer to this. Without one, it goes on as if the answer were no.
+pub struct PageQuestion {
+    pub kind: AskKind,
+    /// The page or frame that asks. Empty if it has no address.
+    pub host: String,
+    pub text: String,
+    pub initial: String,
+    /// It is asked because its tab is being closed.
+    pub closing: bool,
+    /// This page has asked a lot.
+    pub again: bool,
+    pub since: Instant,
+    args: ICoreWebView2ScriptDialogOpeningEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+impl PageQuestion {
+    pub fn answer(self, yes: bool, text: &str) {
+        if yes {
+            unsafe {
+                if self.kind == AskKind::Text {
+                    let _ = self.args.SetResultText(&HSTRING::from(text));
+                }
+                let _ = self.args.Accept();
+            }
+        }
+    }
+}
+impl Drop for PageQuestion {
+    fn drop(&mut self) {
+        unsafe { let _ = self.deferral.Complete(); }
+    }
+}
 
 /// The page that opened a window.
 #[derive(Clone)]
@@ -329,6 +368,11 @@ impl Shared {
             _ => page.to_string(),
         }
     }
+    /// The address that was last asked for.
+    pub fn heading_for(&self) -> String {
+        self.page.borrow().clone()
+    }
+
     /// A page opened this window, no page has arrived in it, and the user hasn't done anything in it.
     pub fn untouched_window(&self) -> bool {
         self.from.borrow().is_some() && !self.touched.get() && !self.typed.get()
@@ -596,6 +640,10 @@ pub fn attach(
                 shared.posted.set(shared.posting.take());
                 shared.objects.set(false);
                 shared.leaving.set(None);
+                shared.again.set(false);
+                shared.muted.set(false);
+                post(Ev::NewPage(id));
+                shared.questions.set(0);
                 shared.document.set(shared.document.get().wrapping_add(1));
                 shared.uploads.borrow_mut().clear();
                 shared.sent.set(None);
@@ -706,6 +754,37 @@ pub fn attach(
         })), t)?;
 
         let _ = view.Settings()?.SetAreHostObjectsAllowed(false);
+        // The engine's own boxes lock the whole window. `App::asks` shows what a page asks in its tab instead.
+        view.Settings()?.SetAreDefaultScriptDialogsEnabled(false)?;
+        view.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(Box::new({
+            let shared = shared.clone();
+            move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND::default();
+                args.Kind(&mut kind)?;
+                let kind = match kind {
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD => AskKind::Leave,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM => AskKind::Confirm,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT => AskKind::Text,
+                    _ => AskKind::Tell,
+                };
+                let closing = shared.leaving.get().is_some();
+                if kind != AskKind::Leave && (closing || shared.muted.get()) {
+                    return Ok(()); // for the page the answer is no
+                }
+                let before = shared.questions.get();
+                if kind != AskKind::Leave {
+                    shared.questions.set(before + 1);
+                }
+                let deferral = args.GetDeferral()?;
+                post(Ev::Asks(id, PageQuestion {
+                    kind, closing: closing && kind == AskKind::Leave, again: kind != AskKind::Leave && before >= 2, since: Instant::now(),
+                    host: address::host(&string(|p| args.Uri(p))).map(String::from).unwrap_or_default(),
+                    text: string(|p| args.Message(p)), initial: string(|p| args.DefaultText(p)), args, deferral,
+                }));
+                Ok(())
+            }
+        })), t)?;
         view.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new({
             let (guard, touched) = (guard.clone(), shared.clone());
             move |_, args| {
@@ -1912,6 +1991,13 @@ impl Live {
     pub fn ask_to_close(&self, shared: &Shared) {
         self.wake();
         shared.leaving.set(Some(Instant::now()));
+        shared.again.set(false);
+        self.ask_if_working(shared);
+        tools::ask(&self.view, "Page.close", serde_json::json!({}), |_| {});
+    }
+
+    /// `shared.answers` becomes true once the page has time for it.
+    pub fn ask_if_working(&self, shared: &Shared) {
         shared.answers.set(false);
         let answers = shared.answers.clone();
         unsafe {
@@ -1920,7 +2006,6 @@ impl Live {
                 Ok(())
             })));
         }
-        tools::ask(&self.view, "Page.close", serde_json::json!({}), |_| {});
     }
 
     /// Whether the page would ask before it is left.
@@ -1929,6 +2014,17 @@ impl Live {
         const ASK: &str = "(()=>{const e=document.createEvent('BeforeUnloadEvent');e.initEvent('beforeunload',false,true);dispatchEvent(e);return e.defaultPrevented||e.returnValue!==''})()";
         unsafe {
             let _ = self.view.ExecuteScript(&HSTRING::from(ASK), &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
+                done(answer == "true");
+                Ok(())
+            })));
+        }
+    }
+
+    /// Tells if the page has something in it. A site may write into a window that has no address.
+    pub fn filled(&self, done: impl FnOnce(bool) + 'static) {
+        const LOOK: &str = "!!document.body&&(document.body.childElementCount>0||document.body.innerText.trim()!=='')";
+        unsafe {
+            let _ = self.view.ExecuteScript(&HSTRING::from(LOOK), &ExecuteScriptCompletedHandler::create(Box::new(move |_, answer| {
                 done(answer == "true");
                 Ok(())
             })));

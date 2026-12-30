@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 /// The timer for what must not wait for ever.
 pub(super) const TIMER: usize = 79;
+/// Asks workers what they have to say while the engine has a window of its own.
+pub(super) const ASK: usize = 94;
 /// How long pages wait at most until the extensions are in place.
 const HOLD: Duration = Duration::from_millis(2000);
 /// A press with this command opens or closes the side panel.
@@ -33,6 +35,8 @@ pub enum News {
     /// Tabs of extensions that are gone are to be closed.
     Tidy,
     Time,
+    /// The engine has shown a window of its own, or a second has passed with the developer tools open. Meanwhile service workers can't call.
+    Windows,
 }
 
 /// What the button of an extension shows, as far as it changed that itself.
@@ -469,6 +473,18 @@ impl App {
                 }
             }
             News::Time => self.plugin_time(),
+            News::Windows => self.ask_workers(),
+        }
+    }
+
+    fn ask_workers(&mut self) {
+        // Also once more after the last one closed: something may have been said just before.
+        let view = self.extension_view();
+        unsafe {
+            if view.is_some() && webext::tools_open() { SetTimer(Some(self.hwnd), ASK, 1000, None); } else { let _ = KillTimer(Some(self.hwnd), ASK); }
+        }
+        if let Some(view) = view {
+            self.plugins.ready.iter().filter(|r| r.1.worker).for_each(|(id, _)| webext::collect(&view, id));
         }
     }
 

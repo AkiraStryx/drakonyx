@@ -441,6 +441,21 @@ pub struct DropDown {
     pub selected: Option<usize>,
 }
 
+/// What a page asks.
+#[derive(Default)]
+pub struct Asking {
+    pub title: String,
+    pub text: String,
+    pub buttons: Vec<(Reply, &'static str)>,
+    /// With a box to type in.
+    pub field: bool,
+    pub chosen: usize,
+    pub hover: Option<usize>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reply { Yes, No, Never }
+pub struct AskLayout { pub size: (i32, i32), text: RECT, pub field: RECT, pub buttons: Vec<RECT> }
+
 /// The window with the downloads, above the page.
 #[derive(Default, PartialEq)]
 pub struct Fly {
@@ -1774,6 +1789,55 @@ impl View {
         c.round(r, self.s(8), surface());
     }
 
+    /// `room`: how wide it can be at most.
+    pub fn ask_layout(&self, a: &Asking, room: i32) -> AskLayout {
+        let (pad, width) = (self.s(16), self.s(420).min(room).max(self.s(336)));
+        let mut r = rect(0, 0, width - 2 * pad, 0);
+        if !a.text.is_empty() {
+            let mut wide: Vec<u16> = a.text.encode_utf16().collect();
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                let old = SelectObject(dc, self.fonts.field.into());
+                DrawTextW(dc, &mut wide, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+                SelectObject(dc, old);
+                let _ = DeleteDC(dc);
+            }
+        }
+        let text = rect(pad, self.s(46), width - 2 * pad, r.bottom.min(self.s(320)));
+        let mut y = text.bottom + self.s(14);
+        let field = if a.field { rect(pad + self.s(10), y + self.s(7), width - 2 * pad - self.s(20), self.s(20)) } else { RECT::default() };
+        if a.field {
+            y += self.s(34 + 14);
+        }
+        // From the right: no, yes. What stops them all is on the left.
+        let (w, h) = (self.s(88), self.s(32));
+        let sure = a.buttons.iter().filter(|b| b.0 != Reply::Never).count() as i32;
+        let buttons = a.buttons.iter().enumerate().map(|(i, b)| if b.0 == Reply::Never { rect(pad, y, self.s(104), h) } else {
+            rect(width - pad - (sure - i as i32) * w - (sure - 1 - i as i32) * self.s(8), y, w, h)
+        }).collect();
+        AskLayout { size: (width, y + h + pad), text, field, buttons }
+    }
+
+    pub fn paint_ask(&self, target: HDC, a: &Asking, all: RECT) {
+        let l = self.ask_layout(a, all.right);
+        buffered(target, all, |c, all| {
+            c.fill(all, surface());
+            c.text(&a.title, rect(l.text.left, self.s(14), l.text.right - l.text.left, self.s(24)), self.fonts.bold, text(), DT_PATH_ELLIPSIS);
+            c.lines(&a.text, l.text, self.fonts.field, text());
+            if a.field {
+                let f = l.field;
+                c.round(RECT { left: f.left - self.s(10), top: f.top - self.s(7), right: f.right + self.s(10), bottom: f.bottom + self.s(7) }, self.s(8), field());
+            }
+            for (i, ((_, name), r)) in a.buttons.iter().zip(l.buttons).enumerate() {
+                if a.chosen == i {
+                    self.fly_ring(c, r);
+                }
+                c.round(r, self.s(8), if a.hover == Some(i) { mix(hover(), text(), 20) } else { hover() });
+                c.text(name, r, self.fonts.text, text(), DT_CENTER);
+            }
+        });
+    }
+
     pub fn paint_fly(&self, target: HDC, f: &Fly) {
         let r = self.fly_rect(f);
         buffered(target, rect(0, 0, r.right - r.left, r.bottom - r.top), |c, all| {
@@ -2523,6 +2587,22 @@ impl Canvas {
         size.cx + 2
     }
 
+    /// Text of more than one line.
+    fn lines(&self, s: &str, r: RECT, font: HFONT, rgb: u32) {
+        let mut r = self.at(r);
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            let old = SelectObject(self.dc, font.into());
+            SetTextColor(self.dc, colorref(rgb));
+            DrawTextW(self.dc, &mut wide, &mut r, DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(self.dc, old);
+        }
+    }
+
     fn text(&self, s: &str, r: RECT, font: HFONT, rgb: u32, flags: DRAW_TEXT_FORMAT) {
         let mut r = self.at(r);
         let mut wide: Vec<u16> = s.encode_utf16().take(300).collect();
@@ -2705,6 +2785,51 @@ mod tests {
             let (r, page) = (v.fly_rect(&f), v.page_rect());
             assert!(r.right < page.right && r.top >= page.top && r.left >= page.left);
         }
+    }
+
+    fn asking(field: bool, never: bool, text: &str) -> Asking {
+        let mut buttons = vec![(Reply::Yes, "OK"), (Reply::No, "Cancel")];
+        if never { buttons.push((Reply::Never, "Stop asking")) }
+        Asking { title: "example.com asks".into(), text: text.into(), buttons, field, chosen: 0, hover: None }
+    }
+
+    #[test]
+    fn questions_fit_their_window() {
+        for dpi in [96, 144, 192] {
+            let mut v = view(&[]);
+            (v.dpi, v.fonts) = (dpi, Fonts::new(dpi));
+            for (field, never, text) in [(false, false, ""), (true, true, "Name?"), (false, true, &*"word ".repeat(300)), (true, false, &*"x".repeat(1500))] {
+                for room in [0, 300, 2000] {
+                    let l = v.ask_layout(&asking(field, never, text), room);
+                    let mut from = l.text.bottom.max(l.field.bottom);
+                    for b in &l.buttons {
+                        assert!(b.left >= 0 && b.right <= l.size.0 && b.top >= from && b.bottom <= l.size.1, "{dpi} {room} {b:?}");
+                    }
+                    let mut across: Vec<_> = l.buttons.iter().map(|b| (b.left, b.right)).collect();
+                    across.sort();
+                    assert!(across.windows(2).all(|w| w[0].1 <= w[1].0), "{dpi} {room} {across:?}");
+                    from = l.text.top;
+                    assert!(from >= v.s(38));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn look_at_questions() {
+        let _theme = theme_lock();
+        for (dpi, theme) in [(96, 0), (144, 3)] {
+            set_theme(theme, None);
+            let mut v = view(&[]);
+            (v.dpi, v.fonts) = (dpi, Fonts::new(dpi));
+            let leave = Asking { title: "Close this tab?".into(), text: "Changes you made on example.com may not be saved.".into(), buttons: vec![(Reply::Yes, "Close"), (Reply::No, "Stay")], hover: Some(1), ..Default::default() };
+            for (n, a) in [leave, asking(true, true, "What is your name?\nIt is shown to others.")].iter().enumerate() {
+                let (w, h) = v.ask_layout(a, 2000).size;
+                keep(w, h, &format!("question-{dpi}-{n}"), drawn(w, h, 0, |dc| v.paint_ask(dc, a, rect(0, 0, w, h))));
+            }
+        }
+        set_theme(0, None);
     }
 
     #[test]
